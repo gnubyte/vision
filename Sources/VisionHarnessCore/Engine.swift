@@ -838,7 +838,9 @@ public struct Engine: Sendable {
         // the secret to a model or to disk, so those keep the placeholder.
         let nonExecuting: Set<String> = ["agent", "delegate", "queue_task", "propose_skill", "todo_write", "use_skill",
                                          "vault_search", "agent_status", "agent_stop", "exit_plan_mode"]
-        guard !nonExecuting.contains(call.name) else { return .none }
+        // The browser tools never get one either: a vault value is never typed into a web page (BrowserTool refuses
+        // the placeholder instead).
+        guard !nonExecuting.contains(call.name), !BrowserCatalog.isBrowserTool(call.name) else { return .none }
         let names = VaultPlaceholders.names(in: call.arguments.raw)
         guard !names.isEmpty else { return .none }
         var values: [String: String] = [:]
