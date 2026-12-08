@@ -81,6 +81,7 @@ final class PlainChatTests: XCTestCase {
         try await ask("hi", in: vm)
         XCTAssertTrue(lastSystemPrompt.hasPrefix(AppTransport.defaultSystemPrompt))
         XCTAssertTrue(lastSystemPrompt.contains("Project folder: \(project().path)"))
+        XCTAssertTrue(lastSystemPrompt.contains(WorkingRules.persistence), "the rules for keeping at a task")
     }
 
     func testItsFilesAndCommandsStayInItsFolder() async throws {

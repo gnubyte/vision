@@ -116,9 +116,9 @@ public enum SkillBuiltin {
         - `keyboard(app: "Godot", keys: ["F5"])` runs the scene from the editor;
           ["F8"] stops. Always pass `app` — it focuses first (the reliable
           pattern), and a `screenshot` after verifies.
-        - `mouse(x:, y:)` for in-game UI clicks; coordinates come from the last
-          screenshot's geometry (it is downscaled — scale back to window points
-          from `list_windows`, and say so).
+        - `mouse(x:, y:, coordinates: "picture")` for in-game UI clicks: the
+          position as you see it in the last screenshot (it is downscaled; the
+          tool maps it back to the window, wherever the window is now).
         - `ui_tree(app:)` is for NATIVE dialogs only (file pickers). Godot's
           window is one big metal layer: pixels, not a11y.
 
@@ -158,8 +158,9 @@ public enum SkillBuiltin {
             - The game window title is the project name from project.godot
               (`config/name=...`) — match on that or on "Godot".
             - Screenshots come downscaled to 1600 px long edge: a Retina game
-              window (e.g. 1920×1080 pts) maps pixel→point at the ratio printed
-              by `list_windows`; divide before clicking.
+              window (e.g. 1920×1080 pts) is not 1 px per point. The screenshot
+              result prints the mapping; click what you see with
+              `mouse(coordinates: "picture")` and the tool converts.
             - A window showing the macOS "Godot is not responding" beachball
               belongs to WindowServer, not the game: `screen_watch` sees no
               change; `inspect_process` CPU 0% confirms the wedge.

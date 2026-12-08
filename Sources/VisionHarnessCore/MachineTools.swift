@@ -142,13 +142,17 @@ public struct ScreenshotTool: ToolExecutor {
         description: """
             Capture the screen (or one window, or one area) as a PNG and show it to \
             the model. `window` matches an app or window-title substring (e.g. "Godot") \
-            — the usual way to watch a running game; `area` is x,y,w,h in points. \
-            Big captures are downscaled to keep vision tokens sane. Pair with \
+            — the usual way to watch a running game; `area` is x,y,w,h in points (a \
+            small area is the way to read small text). Big captures are downscaled; the \
+            result says how the picture maps to the screen, and `mouse` takes positions \
+            in the picture (coordinates: "picture"). `question` gets a separate look: \
+            the same model, shown only this picture and the question, answers from what \
+            is visible — use it to check a result or read something specific. Pair with \
             process_start to debug GUI apps: start it, screenshot it, read its output, \
             fix, repeat.
             """,
         parameters: """
-        {"type":"object","properties":{"window":{"type":"string","description":"Capture the window whose app or title contains this text"},"area":{"type":"string","description":"Region as x,y,width,height (points)"},"description":{"type":"string","description":"What you are looking for in the shot"}},"required":[]}
+        {"type":"object","properties":{"window":{"type":"string","description":"Capture the window whose app or title contains this text"},"area":{"type":"string","description":"Region as x,y,width,height (points)"},"description":{"type":"string","description":"What you are looking for in the shot"},"question":{"type":"string","description":"A specific question about the picture (e.g. 'Did the dialog close? Is the Save button enabled, and where is it?'), answered by a separate look that sees only the picture"}},"required":[]}
         """
     )
 
@@ -157,6 +161,11 @@ public struct ScreenshotTool: ToolExecutor {
     public func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
         var captureArgs = ["-x", "-o", "-t", "png"]
         var what = "main display"
+        // The part of the screen the picture will show, in points, so a position in the picture can be clicked.
+        let display = CGDisplayBounds(CGMainDisplayID())
+        var region = (x: Double(display.origin.x), y: Double(display.origin.y),
+                      width: Double(display.width), height: Double(display.height))
+        var windowID: UInt32?
         if let window = Self.string(args, "window"), !window.isEmpty {
             guard let hit = WindowServices.match(window) else {
                 let titles = WindowServices.onScreenWindows().prefix(12)
@@ -167,13 +176,16 @@ public struct ScreenshotTool: ToolExecutor {
             }
             what = "\(hit.owner) — \(hit.title.isEmpty ? "(window \(hit.id))" : hit.title)"
             captureArgs += ["-l", "\(hit.id)"]
+            region = (Double(hit.bounds.x), Double(hit.bounds.y), Double(hit.bounds.w), Double(hit.bounds.h))
+            windowID = hit.id
         } else if let area = Self.string(args, "area"), !area.isEmpty {
             let clean = area.replacingOccurrences(of: " ", with: "")
-            guard clean.split(separator: ",").count == 4 else {
+            guard clean.split(separator: ",").count == 4, let parsed = CaptureGeometry.area(clean) else {
                 return .init(output: "Error: area must be x,y,width,height (e.g. \"100,200,800,600\").")
             }
             what = "region \(clean)"
             captureArgs += ["-R", clean]
+            region = parsed
         }
         let file = tempPNG("shot")
         captureArgs.append(file.path)
@@ -186,8 +198,30 @@ public struct ScreenshotTool: ToolExecutor {
             return .init(output: "Error: \(reason).\nIf nothing was captured: System Settings → Privacy & Security → Screen Recording — enable Vision, then relaunch it.")
         }
         let note = Self.string(args, "description")
-        return .init(output: "Captured \(what) (\(data.count / 1024) KB)\(note.map { " — looking for: \($0)" } ?? ""). It is shown below; describe what you see before deciding the next step.",
-                     images: [MessageAttachment(kind: .image, name: "screenshot-\(what.prefix(30).replacingOccurrences(of: " ", with: "-")).png", data: data)])
+        var output = "Captured \(what) (\(data.count / 1024) KB)\(note.map { " — looking for: \($0)" } ?? ""). It is shown below; describe what you see before deciding the next step."
+        let size = ImageSize.dimensions(of: data)
+        if let size {
+            let geometry = CaptureGeometry(label: what, x: region.x, y: region.y, width: region.width,
+                                           height: region.height, pixelWidth: size.width, pixelHeight: size.height,
+                                           windowID: windowID)
+            CaptureMemory.shared.record(geometry)
+            output += "\n" + geometry.mapping
+        }
+        let picture = MessageAttachment(kind: .image, name: "screenshot-\(what.prefix(30).replacingOccurrences(of: " ", with: "-")).png", data: data)
+        output += await Self.separateLook(args, picture: picture, size: size, in: context)
+        return .init(output: output, images: [picture])
+    }
+
+    /// With a `question`: the answer of a separate look at the picture (see `PictureQuestion`), as a paragraph to
+    /// add to the result. Empty without one.
+    static func separateLook(_ args: JSONString, picture: MessageAttachment, size: (width: Int, height: Int)?,
+                             in context: ToolContext) async -> String {
+        guard let question = Self.string(args, "question")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !question.isEmpty else { return "" }
+        guard context.visionEnabled else { return "\n\n(No separate look: the selected model can't take pictures.)" }
+        let answer = await PictureQuestion.ask(question, picture: picture, size: size, client: context.client,
+                                               model: context.model, maxTokens: context.maxOutputTokens)
+        return "\n\n" + PictureQuestion.report(question: question, answer: answer)
     }
 }
 
@@ -281,8 +315,17 @@ public struct ScreenWatchTool: ToolExecutor {
         var picked: [MessageAttachment] = []
         if let first = changed.first { picked.append(first) }
         picked.append(contentsOf: changed.suffix(4))
-        return .init(output: "Watched \"\(hit.owner) — \(hit.title)\" for \(Int(duration))s: \(changed.count) of \(shots) frames changed (\(identical) identical). Showing \(picked.count) (first + latest).")
-            .withImages(picked)
+        var output = "Watched \"\(hit.owner) — \(hit.title)\" for \(Int(duration))s: \(changed.count) of \(shots) frames changed (\(identical) identical). Showing \(picked.count) (first + latest)."
+        // Every frame is the same window at the same size: the last one is what a click maps through.
+        if let last = picked.last, let size = ImageSize.dimensions(of: last.data) {
+            let geometry = CaptureGeometry(label: "\(hit.owner) — \(hit.title) (last frame)",
+                                           x: Double(hit.bounds.x), y: Double(hit.bounds.y),
+                                           width: Double(hit.bounds.w), height: Double(hit.bounds.h),
+                                           pixelWidth: size.width, pixelHeight: size.height, windowID: hit.id)
+            CaptureMemory.shared.record(geometry)
+            output += "\n" + geometry.mapping
+        }
+        return .init(output: output).withImages(picked)
     }
 }
 
@@ -409,7 +452,7 @@ public struct UITreeTool: ToolExecutor {
             return .init(output: "'\(app)' exposes no UI elements — it almost certainly draws its own pixels (a game engine window). Use screenshot instead.")
         }
         let capped = out.count > 12_000 ? String(out.prefix(12_000)) + "\n… [truncated at 12k chars]" : out
-        return .init(output: "Accessibility tree of '\(app)' (front window, depth \(depth)):\n\(capped)")
+        return .init(output: "Accessibility tree of '\(app)' (front window, depth \(depth)). Positions are [x,y width×height] in screen points — to click an element, give mouse the middle of its box with coordinates \"screen\":\n\(capped)")
     }
 }
 
@@ -461,21 +504,52 @@ public struct MouseTool: ToolExecutor {
     public static let spec = ToolSpec(
         name: name,
         description: """
-            Click at screen coordinates (points, top-left origin): button=left/right/ \
-            middle, clicks=1 or 2 (double), or drag with to_x/to_y (press at x,y, move, \
-            release). Needs Accessibility permission for Vision. Coordinates come from \
-            screenshot/list_windows geometry. Screenshot after clicking to verify.
+            Click or drag: button=left/right/middle, clicks=1 or 2 (double), or drag \
+            with to_x/to_y (press at x,y, move, release). Where x,y are measured: \
+            coordinates="picture" — pixels in the last screenshot (what you see in it); \
+            "normalized" — 0–1000 across and down the last screenshot; "screen" (default) \
+            — screen points, as ui_tree and list_windows report them. Picture positions \
+            are converted to the screen for you. Needs Accessibility permission for \
+            Vision. Screenshot after clicking to verify.
             """,
         parameters: """
-        {"type":"object","properties":{"x":{"type":"integer","description":"Screen x (points)"},"y":{"type":"integer","description":"Screen y (points)"},"button":{"type":"string","enum":["left","right","middle"],"description":"Default left"},"clicks":{"type":"integer","description":"1 default, 2 for double-click"},"to_x":{"type":"integer","description":"Drag release x"},"to_y":{"type":"integer","description":"Drag release y"}},"required":["x","y"]}
+        {"type":"object","properties":{"x":{"type":"number","description":"Horizontal position, measured as `coordinates` says"},"y":{"type":"number","description":"Vertical position, measured as `coordinates` says"},"coordinates":{"type":"string","enum":["screen","picture","normalized"],"description":"picture: pixels in the last screenshot; normalized: 0–1000 of the last screenshot; screen (default): screen points"},"button":{"type":"string","enum":["left","right","middle"],"description":"Default left"},"clicks":{"type":"integer","description":"1 default, 2 for double-click"},"to_x":{"type":"number","description":"Drag release x (same coordinates)"},"to_y":{"type":"number","description":"Drag release y (same coordinates)"}},"required":["x","y"]}
         """
     )
 
     public init() {}
 
+    /// The last capture to map picture positions through — over the region its window covers now, when it was a
+    /// window that has moved or resized since.
+    static func currentCapture() -> CaptureGeometry? {
+        guard let capture = CaptureMemory.shared.latest else { return nil }
+        guard let id = capture.windowID,
+              let now = WindowServices.onScreenWindows(includeChrome: true).first(where: { $0.id == id }),
+              now.bounds.w > 0, now.bounds.h > 0 else { return capture }
+        return capture.over(x: Double(now.bounds.x), y: Double(now.bounds.y),
+                            width: Double(now.bounds.w), height: Double(now.bounds.h))
+    }
+
     public func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
-        let x = Self.double(args, "x", default: -1), y = Self.double(args, "y", default: -1)
-        guard x >= 0, y >= 0 else { return .init(output: "Error: x and y are required (points from screenshot/list_windows).") }
+        let rawX = Self.double(args, "x", default: -1), rawY = Self.double(args, "y", default: -1)
+        guard rawX >= 0, rawY >= 0 else {
+            return .init(output: "Error: x and y are required: a position in the last screenshot with coordinates \"picture\", or screen points from ui_tree/list_windows.")
+        }
+        guard let space = CaptureGeometry.Space(named: Self.string(args, "coordinates")) else {
+            return .init(output: "Error: coordinates must be \"picture\" (pixels in the last screenshot), \"normalized\" (0–1000 of it) or \"screen\" (points).")
+        }
+        let capture = space == .screen ? nil : Self.currentCapture()
+        let x: Double, y: Double
+        switch CaptureGeometry.target(rawX, rawY, in: space, capture: capture) {
+        case .success(let point): x = point.x; y = point.y
+        case .failure(let error): return .init(output: error.message)
+        }
+        // How the position was read, said back so a miss can be traced: "picture (812,430) → screen (731,387)".
+        func described(_ px: Double, _ py: Double, _ sx: Double, _ sy: Double) -> String {
+            space == .screen ? "(\(Int(sx)),\(Int(sy)))"
+                : "\(space.rawValue) (\(CaptureGeometry.number(px)),\(CaptureGeometry.number(py))) → screen (\(Int(sx)),\(Int(sy)))"
+        }
+        let seenIn = capture.map { " in the last screenshot (\($0.label))" } ?? ""
         let button = (Self.string(args, "button") ?? "left").lowercased()
         let clicks = max(1, min(2, Self.int(args, "clicks", default: 1)))
         guard let source = CGEventSource(stateID: .hidSystemState) else {
@@ -492,18 +566,26 @@ public struct MouseTool: ToolExecutor {
                 .post(tap: .cghidEventTap)
         }
 
-        if let toX = Optional(Self.double(args, "to_x", default: -1)), toX >= 0,
-           let toY = Optional(Self.double(args, "to_y", default: -1)), toY >= 0 {
-            // Drag: press, several intermediate moves (some apps track them), release.
+        let rawToX = Self.double(args, "to_x", default: -1), rawToY = Self.double(args, "to_y", default: -1)
+        if rawToX >= 0, rawToY >= 0 {
+            let toX: Double, toY: Double
+            switch CaptureGeometry.target(rawToX, rawToY, in: space, capture: capture) {
+            case .success(let point): toX = point.x; toY = point.y
+            case .failure(let error): return .init(output: error.message)
+            }
+            // Drag: press, several intermediate moves while the button is held (as "dragged" events, which is
+            // what a slider or a window title bar follows), release.
+            let dragged: CGEventType = button == "right" ? .rightMouseDragged
+                : button == "middle" ? .otherMouseDragged : .leftMouseDragged
             post(down, point)
             let steps = 6
             for step in 1...steps {
                 let t = Double(step) / Double(steps)
-                post(.mouseMoved, CGPoint(x: x + (toX - x) * t, y: y + (toY - y) * t))
+                post(dragged, CGPoint(x: x + (toX - x) * t, y: y + (toY - y) * t))
                 try? await Task.sleep(nanoseconds: 15_000_000)
             }
             post(up, CGPoint(x: toX, y: toY))
-            return .init(output: "Dragged (\(Int(x)),\(Int(y))) → (\(Int(toX)),\(Int(toY))).")
+            return .init(output: "Dragged \(described(rawX, rawY, x, y)) → \(described(rawToX, rawToY, toX, toY))\(seenIn). Screenshot to verify.")
         }
 
         post(.mouseMoved, point)
@@ -513,7 +595,7 @@ public struct MouseTool: ToolExecutor {
             post(up, point)
             if click < clicks - 1 { try? await Task.sleep(nanoseconds: 60_000_000) }
         }
-        return .init(output: "Clicked \(button)\(clicks > 1 ? " ×\(clicks)" : "") at (\(Int(x)),\(Int(y))). Screenshot to verify.")
+        return .init(output: "Clicked \(button)\(clicks > 1 ? " ×\(clicks)" : "") at \(described(rawX, rawY, x, y))\(seenIn). Screenshot to verify.")
     }
 }
 
@@ -788,10 +870,11 @@ public struct ViewImageTool: ToolExecutor {
         description: """
             Show an image FILE to the model — a screenshot the user dropped in, a \
             frame a process saved, an art asset under review. Downscaled to ~1600 px \
-            long edge so vision tokens stay sane.
+            long edge so vision tokens stay sane. `question` gets a separate look that \
+            sees only this picture and answers from what is visible.
             """,
         parameters: """
-        {"type":"object","properties":{"file_path":{"type":"string","description":"Image path (png/jpg/gif/webp; may be relative to the project)"}},"required":["file_path"]}
+        {"type":"object","properties":{"file_path":{"type":"string","description":"Image path (png/jpg/gif/webp; may be relative to the project)"},"question":{"type":"string","description":"A specific question about the picture, answered by a separate look that sees only the picture"}},"required":["file_path"]}
         """
     )
 
@@ -819,8 +902,11 @@ public struct ViewImageTool: ToolExecutor {
             try? FileManager.default.removeItem(at: tmp)
             return .init(output: "Error: cannot read \(url.path).")
         }
-        return .init(output: "Loaded \(url.lastPathComponent) (\(data.count / 1024) KB).",
-                     images: [MessageAttachment(kind: .image, name: url.lastPathComponent, data: data)])
+        let picture = MessageAttachment(kind: .image, name: url.lastPathComponent, data: data)
+        let size = ImageSize.dimensions(of: data)
+        let look = await ScreenshotTool.separateLook(args, picture: picture, size: size, in: context)
+        return .init(output: "Loaded \(url.lastPathComponent) (\(data.count / 1024) KB\(size.map { ", \($0.width)×\($0.height) px" } ?? "")).\(look)",
+                     images: [picture])
     }
 }
 
@@ -831,8 +917,12 @@ extension ToolExecutor {
         guard let data = json.raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data),
               let dict = obj as? [String: Any] else { return def }
-        if let d = dict[key] as? Double { return d }
+        if let d = dict[key] as? Double, d.isFinite { return d }
         if let i = dict[key] as? Int { return Double(i) }
+        // Numbers sent as text ("512"), as `JSONArgs.int` reads them: a click must not fail as "x is required"
+        // because the model quoted its coordinates.
+        if let text = dict[key] as? String, let d = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+           d.isFinite { return d }
         return def
     }
 }

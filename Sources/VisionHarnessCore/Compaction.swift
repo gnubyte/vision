@@ -188,9 +188,11 @@ public enum Compaction {
 
         - Task: what the user asked for and the current goal (quote the user's key requirements verbatim)
         - Decisions: important choices, constraints, and why
-        - Work done: files created/edited (with paths), commands run, key results
+        - Work done: files created/edited (with paths), commands run, key results — for each result, whether a tool \
+        output confirmed it (verified) or it was only attempted or said (unverified)
         - Open items: unfinished steps, unresolved errors, pending questions
-        - State: exactly where the conversation stands now and the very next step
+        - State: exactly where the conversation stands now and the very next step. Unless the conversation shows the \
+        task finished and verified, say plainly that it is still in progress
         - Key facts: 0-6 bullets of anything worth remembering across chats — durable facts about the \
         user, people they work with, project conventions, accounts/tools in play, or preferences the \
         user stated. Write each as one standalone sentence. Write "None" if there are none.

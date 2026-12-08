@@ -384,13 +384,14 @@ public struct OpenAIClient: LLMClient {
                          arguments: entry.value.args.isEmpty ? "{}" : entry.value.args)
             }
 
-        // XML tool-call fallback: some backends (Qwen on Ollama without
-        // function-calling, older vLLM) emit tool blocks in the text instead.
-        if calls.isEmpty, XMLToolCalls.containsBlock(stream.text) {
-            let parsed = XMLToolCalls.parse(stream.text)
-            for (i, p) in parsed.enumerated() {
-                calls.append(ToolCall(id: "xml-\(i)", name: p.name,
-                                      arguments: p.argumentsJSON.raw))
+        // Text tool-call fallback: some backends (Qwen on Ollama without
+        // function-calling, llama.cpp without --jinja, vLLM without a tool
+        // parser) leave the model's tool calls in the text — XML blocks or
+        // Qwen's own <tool_call>{json}</tool_call>. Values written as text are
+        // typed by the tool's schema on the way.
+        if calls.isEmpty {
+            for (i, call) in XMLToolCalls.calls(in: stream.text, tools: request.tools).enumerated() {
+                calls.append(ToolCall(id: "xml-\(i)", name: call.name, arguments: call.arguments.raw))
             }
         }
 

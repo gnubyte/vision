@@ -314,6 +314,12 @@ public final class AppTransport {
 
     public var runningSessions: [SessionVM] { sessions.filter(\.running) }
 
+    /// Steps one turn of a chat may take before it pauses for the user ("continue"). Work on the screen costs two
+    /// steps an action — act, then look — so the engine's own default of 30 paused a GUI task after about a dozen
+    /// clicks, which read as the model giving up. A run that goes in circles is still caught by the repeated-failure
+    /// note, and Stop ends any run.
+    static let chatStepLimit = 100
+
     public static let defaultSystemPrompt = """
     You are a capable coding agent running inside a native macOS app, working in the user's project folder.
 
@@ -1123,6 +1129,10 @@ public final class AppTransport {
             """
         }
         if vm.isAgent { prompt += "\n\n" + Self.agentPrompt }
+        // Keeping at a task until it is done, and how to use the screen: rules a frontier model follows anyway,
+        // spelled out for smaller ones (see `WorkingRules`).
+        prompt += "\n\n" + WorkingRules.persistence
+        if config.computerToolsEnabled { prompt += "\n\n" + WorkingRules.screen }
         systemPrompts[sessionID] = prompt
 
         let builtins = ToolRegistry.standard(agents: agentCatalog(for: vm), servers: servers.isEmpty ? nil : servers)
@@ -1203,7 +1213,8 @@ public final class AppTransport {
         }
         let registry = builtins.adding(extra)
 
-        var engineConfig = EngineConfig(model: model,
+        var engineConfig = EngineConfig(maxIterations: Self.chatStepLimit,
+                                        model: model,
                                         temperature: (client as? any ProviderClient)?.profile.temperature,
                                         maxOutputTokens: (client as? any ProviderClient)?.profile.maxOutputTokens,
                                         contextWindow: window,

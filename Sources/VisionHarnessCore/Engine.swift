@@ -335,6 +335,11 @@ public struct Engine: Sendable {
         // what it did, instead of the run ending as if a blank were the answer.
         var ranTools = false
         var emptyReplies = 0
+        // A reply that stops short — it says what it will do next and calls nothing, writes its tool call as text
+        // that didn't parse, or runs into the output limit — is asked to follow through rather than ending the run
+        // (see `FollowThrough`), a bounded number of times.
+        var followUps = 0
+        var followUpsInARow = 0
         // How far the rough size estimate (characters / 4) is under what the server counts. Code and JSON run
         // nearer three characters a token, and the tool list isn't in the estimate at all: every reply's real
         // prompt size corrects it, so compaction starts before the window is full rather than after.
@@ -503,9 +508,11 @@ public struct Engine: Sendable {
             finalText = text
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lastReplyText = text }
 
-            // Nothing came back, in the middle of the work, and the model has said nothing all run: ask again
-            // (the blank itself is left out of the transcript — some servers refuse an empty assistant turn).
-            if calls.isEmpty, ranTools, emptyReplies < 2, lastReplyText.isEmpty,
+            // Nothing came back, in the middle of the work, and the model has said nothing all run — or the last
+            // thing it said was what it would do next: ask again (the blank itself is left out of the transcript —
+            // some servers refuse an empty assistant turn).
+            if calls.isEmpty, ranTools, emptyReplies < 2,
+               lastReplyText.isEmpty || FollowThrough.announcement(in: lastReplyText) != nil,
                text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 emptyReplies += 1
                 messages.append(LLMMessage(
@@ -534,6 +541,26 @@ public struct Engine: Sendable {
             sink(.assistantMessage(id: assistantID, text: text, calls: calls))
 
             if calls.isEmpty {
+                // Stopped short of what it said it would do (or cut off, or a call that didn't parse): one more
+                // turn, asking for the call — or, if the work really is done, the result.
+                if followUpsInARow < FollowThrough.maxInARow, followUps < FollowThrough.maxPerRun,
+                   let gap = FollowThrough.gap(in: text, finishReason: finishReason, workedWithTools: ranTools) {
+                    followUps += 1
+                    followUpsInARow += 1
+                    // A blank turn (the limit hit while it was still thinking) is left out, as above; then the
+                    // note joins a trailing user message rather than stacking a second one after it.
+                    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, messages.last?.role == .assistant {
+                        messages.removeLast()
+                    }
+                    let note = FollowThrough.nudge(for: gap)
+                    if let last = messages.indices.last, messages[last].role == .user {
+                        messages[last].content = (messages[last].content ?? "") + "\n\n" + note
+                    } else {
+                        messages.append(LLMMessage(role: .user, content: note, imageSource: FollowThrough.source))
+                    }
+                    progress?.update(messages)
+                    continue
+                }
                 sink(.finished(usage: usage))
                 return RunResult(messages: messages, usage: usage, deniedCount: denied,
                                  finalText: finalText, lastPromptTokens: lastPromptTokens,
@@ -542,6 +569,7 @@ public struct Engine: Sendable {
 
             // -- Tool turns --
             ranTools = true
+            followUpsInARow = 0
             var toolImages: [(tool: String, images: [MessageAttachment])] = []
 
             // Everything that happens once a call has a result: todos, redaction, images, file
