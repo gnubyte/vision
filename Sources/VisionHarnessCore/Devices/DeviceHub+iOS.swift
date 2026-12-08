@@ -17,20 +17,25 @@ extension DeviceHub {
         if !boot.ok, !boot.problem.contains("current state: Booted") {
             return .failure(DeviceError("couldn't boot \(device.name): \(boot.problem)"))
         }
-        if !headless {
-            _ = await run("/usr/bin/open", ["-a", "Simulator", "--args", "-CurrentDeviceUDID", device.id], timeout: 30)
-        }
-        // Waits until the device has finished booting (SpringBoard is up), not just until it started to.
-        let status = await run(xcrun, ["simctl", "bootstatus", device.id, "-b"], timeout: 300)
+        var windowProblem: String?
+        if !headless { windowProblem = await showSimulator(device.id) }
+        // Waits until the device has finished booting (SpringBoard is up), not just until it started to. The first
+        // boot of a new runtime can take minutes.
+        let status = await run(xcrun, ["simctl", "bootstatus", device.id, "-b"], timeout: 600)
         forget(device.id)
         started.insert(device.id)
         current = device.id
         if status.timedOut {
-            return .success("\(device.name) (device \(device.id)) is still booting after five minutes. It carries on: call device_list in a while to see when it is running.")
+            return .success("\(device.name) (device \(device.id)) is still booting after ten minutes. It carries on: call device_list in a while to see when it is running.")
         }
         let tools = toolbox()
         var text = "Started \(device.name) (\(device.os ?? "iOS"), device \(device.id))"
-            + (headless ? " without a window (the Device pane shows its screen)." : " in the Simulator app.")
+            + (headless ? " without a window (the Device pane shows its screen)." : " in its window.")
+        if let windowProblem { text += " Its window didn't open (\(windowProblem)); the Device pane shows its screen." }
+        // "Status=3 … Data Migration Failed" still ends in success: the device runs, but its data may be odd.
+        if status.text.contains("Data Migration Failed") || status.error.contains("Data Migration Failed") {
+            text += " Warning: simctl said its data migration failed; if apps misbehave, erase it (xcrun simctl erase \(device.id)) and start it again."
+        }
         text += " It is the device in use now. Next: device_install the .app, then device_launch."
         if headless && tools.idb == nil && tools.axe == nil {
             text += " Without a window, taps and typing need idb or AXe (`brew install cameroncooke/axe/axe`); start it with headless false to tap through the Simulator window."
@@ -74,6 +79,37 @@ extension DeviceHub {
         return .success("Installed \(name)\(bundle.map { " (app id \($0))" } ?? "") on \(device.name)\(removed). Start it with device_launch {\"app_id\": \"\(bundle ?? "<bundle id>")\"}.")
     }
 
+    /// Shows a simulator's window: Xcode's Simulator app (to Xcode 26), or Device Hub, which takes its place from
+    /// Xcode 27 (never quit it: that shuts down every simulator). Nil, or what went wrong.
+    func showSimulator(_ udid: String) async -> String? {
+        if let developer = toolbox().developer {
+            let app = developer + "/Applications/Simulator.app"
+            if FileManager.default.fileExists(atPath: app) {
+                let opened = await run("/usr/bin/open", ["-a", app, "--args", "-CurrentDeviceUDID", udid], timeout: 30)
+                return opened.ok ? nil : "the Simulator app didn't open: \(opened.problem)"
+            }
+        }
+        // Xcode 27 and later: Device Hub, by its link (two forms are in use), else by its bundle id.
+        for link in ["devices://device/open?id=\(udid)", "devices:///manage/select?id=\(udid)"] {
+            let opened = await run("/usr/bin/open", [link], timeout: 30)
+            if opened.ok { return nil }
+        }
+        let hub = await run("/usr/bin/open", ["-b", "com.apple.dt.Devices"], timeout: 30)
+        if hub.ok { return nil }
+        let named = await run("/usr/bin/open", ["-a", "Simulator", "--args", "-CurrentDeviceUDID", udid], timeout: 30)
+        return named.ok ? nil : "neither the Simulator app nor Device Hub opened: \(named.problem)"
+    }
+
+    /// Brings the simulator's window to the front for the Mac's mouse and keyboard: opens it only when no window is
+    /// showing, then makes the app frontmost and checks that it is (through the accessibility API).
+    func frontWindow(_ device: DeviceInfo) async -> Bool {
+        if SimulatorWindow.simulatorPID() == nil {
+            guard await showSimulator(device.id) == nil else { return false }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        return await SimulatorWindow.bringToFront()
+    }
+
     /// CFBundleIdentifier from an .app's Info.plist (binary or XML).
     static func bundleID(ofApp path: String) -> String? {
         let plist = URL(fileURLWithPath: path).appendingPathComponent("Info.plist")
@@ -98,9 +134,20 @@ extension DeviceHub {
             return .failure(DeviceError("couldn't launch \(bundleID) on \(device.name): \(why)"))
         }
         launches[device.id] = LaunchRecord(app: bundleID, at: launchedAt, deviceEpoch: nil)
-        // A crash on start shows in a moment or two (the report can take a little longer: device_logs looks again).
+        // A crash on start shows in a moment or two. A simulator's app is a process on this Mac: when it is gone, its
+        // report can still be being written, so look a few more times.
         try? await Task.sleep(nanoseconds: 2_500_000_000)
-        let crashes = iosCrashes(udid: device.id, bundleID: bundleID, since: launchedAt.addingTimeInterval(-2))
+        let since = launchedAt.addingTimeInterval(-2)
+        var crashes = iosCrashes(udid: device.id, bundleID: bundleID, since: since)
+        if crashes.isEmpty, let launched = DeviceParsers.launchedPID(result.text), Self.processIsGone(launched) {
+            for _ in 0..<4 where crashes.isEmpty {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                crashes = iosCrashes(udid: device.id, bundleID: bundleID, since: since)
+            }
+            if crashes.isEmpty {
+                return .success("Launched \(bundleID) on \(device.name), but it quit within seconds and left no crash report yet. Read device_logs to see why, and look with device_screenshot.")
+            }
+        }
         if !crashes.isEmpty {
             return .success("Launched \(bundleID) on \(device.name), and it crashed:\n"
                             + crashes.map(\.report).joined(separator: "\n\n")
@@ -108,6 +155,12 @@ extension DeviceHub {
         }
         let pid = DeviceParsers.launchedPID(result.text)
         return .success("Launched \(bundleID) on \(device.name)\(pid.map { " (pid \($0))" } ?? ""); no crash in the first seconds. Look with device_screenshot or device_ui, and read device_logs after you act.")
+    }
+
+    /// Whether a process has ended (ESRCH; one this app may not signal is still running).
+    static func processIsGone(_ pid: Int) -> Bool {
+        guard pid > 0, pid < Int(Int32.max) else { return false }
+        return kill(pid_t(pid), 0) != 0 && errno == ESRCH
     }
 
     // MARK: Screen
@@ -186,11 +239,16 @@ extension DeviceHub {
                 problems.append("idb: \(result.problem)")
             }
             if let axe = tools.axe {
-                // A long press is a swipe that doesn't move.
-                let args: [String] = isTap && seconds <= 0.05
-                    ? ["tap", "-x", x1, "-y", y1, "--udid", device.id]
-                    : ["swipe", "--start-x", x1, "--start-y", y1, "--end-x", x2, "--end-y", y2,
-                       "--duration", Self.duration(max(seconds, 0.1)), "--udid", device.id]
+                // A long press is a touch held down for a while (AXe refuses a swipe that doesn't move).
+                let args: [String]
+                if isTap && seconds <= 0.05 {
+                    args = ["tap", "-x", x1, "-y", y1, "--udid", device.id]
+                } else if isTap {
+                    args = ["touch", "-x", x1, "-y", y1, "--down", "--up", "--delay", Self.duration(seconds), "--udid", device.id]
+                } else {
+                    args = ["swipe", "--start-x", x1, "--start-y", y1, "--end-x", x2, "--end-y", y2,
+                            "--duration", Self.duration(max(seconds, 0.1)), "--udid", device.id]
+                }
                 let result = await run(axe, args, timeout: 30)
                 if result.ok { return .success(" (AXe, at \(x1),\(y1) points)") }
                 problems.append("AXe: \(result.problem)")
@@ -204,7 +262,7 @@ extension DeviceHub {
         case .failure(let error): return .failure(error)
         }
         guard geometry.deviceWidth > 0, geometry.deviceHeight > 0 else { return .failure(DeviceError("no screen size for \(device.name)")) }
-        guard await SimulatorWindow.bringToFront(udid: device.id) else {
+        guard await frontWindow(device) else {
             return .failure(DeviceError("the Simulator app didn't come to the front, so nothing was clicked. (AXe — `brew install cameroncooke/axe/axe` — taps without the window.)"))
         }
         let placement: SimulatorWindow.Placement
@@ -281,7 +339,7 @@ extension DeviceHub {
             return .failure(DeviceError("typing on \(device.name) failed: \(problems.joined(separator: "; "))"))
         }
         let plan = DeviceInput.macKeys(for: line)
-        guard await SimulatorWindow.bringToFront(udid: device.id) else {
+        guard await frontWindow(device) else {
             return .failure(DeviceError("the Simulator app didn't come to the front, so nothing was typed"))
         }
         guard await SimulatorWindow.press(plan.keys) else {
@@ -302,7 +360,9 @@ extension DeviceHub {
             problems.append("idb: \(result.problem)")
         }
         if let axe = tools.axe {
-            let result = await run(axe, ["key-sequence", "--keycodes", codes.joined(separator: ","), "--udid", device.id], timeout: 60)
+            // 20 ms apart: at AXe's own 0.1 s the hundred keys would take ten seconds.
+            let result = await run(axe, ["key-sequence", "--keycodes", codes.joined(separator: ","), "--delay", "0.02",
+                                         "--udid", device.id], timeout: 60)
             if result.ok { return .success("AXe") }
             problems.append("AXe: \(result.problem)")
         }
@@ -312,7 +372,7 @@ extension DeviceHub {
         guard let a = KeyboardTool.keyCodes["a"], let delete = KeyboardTool.keyCodes["delete"] else {
             return .failure(DeviceError("no key codes for ⌘A"))
         }
-        guard await SimulatorWindow.bringToFront(udid: device.id) else {
+        guard await frontWindow(device) else {
             return .failure(DeviceError("the Simulator app didn't come to the front, so nothing was cleared"))
         }
         guard await SimulatorWindow.press([DeviceInput.MacKey(code: a, command: true), DeviceInput.MacKey(code: delete)]) else {
@@ -368,7 +428,7 @@ extension DeviceHub {
         if !problems.isEmpty {
             return .failure(DeviceError("couldn't press \(key) on \(device.name): \(problems.joined(separator: "; "))"))
         }
-        guard await SimulatorWindow.bringToFront(udid: device.id) else {
+        guard await frontWindow(device) else {
             return .failure(DeviceError("the Simulator app didn't come to the front, so no key was pressed"))
         }
         guard await SimulatorWindow.press([mac]) else {

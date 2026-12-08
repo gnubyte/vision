@@ -292,4 +292,62 @@ final class DeviceParsingTests: XCTestCase {
                              state: "stopped", avd: "Tablet_API_34")
         XCTAssertEqual(avd.line, "avd:Tablet_API_34: Tablet API 34 — Android emulator, stopped")
     }
+
+    // MARK: Edge cases the programs really print
+
+    func testARuntimeMadeForOneDeviceKeepsItsVersion() {
+        let parsed = DeviceParsers.runtimeName("com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4")
+        XCTAssertEqual(parsed?.platform, "iOS")
+        XCTAssertEqual(parsed?.version, "27.2", "not 27.2.iPhone19.4")
+        XCTAssertNil(DeviceParsers.runtimeName("com.apple.CoreSimulator.SimRuntime.iOS"))
+    }
+
+    func testTheSimulatorListIsReadPastAWarningBeforeIt() {
+        let warned = Data(("objc[123]: Class X is implemented in both A and B.\n" + Self.simctlList).utf8)
+        XCTAssertEqual(DeviceParsers.simulators(json: warned).count, DeviceParsers.simulators(json: Data(Self.simctlList.utf8)).count)
+        XCTAssertFalse(DeviceParsers.simulators(json: warned).isEmpty)
+        XCTAssertTrue(DeviceParsers.simulators(json: Data("no json here".utf8)).isEmpty)
+    }
+
+    func testAndroidsChooserIsNotAnActivityToStart() {
+        XCTAssertNil(DeviceParsers.resolvedActivity("priority=0 preferredOrder=0\nandroid/com.android.internal.app.ResolverActivity\n"))
+    }
+
+    func testAWholePNGEndsWithIEND() {
+        let whole = FakeDevicePrograms.pngHeader(width: 10, height: 20)
+        XCTAssertTrue(DeviceParsers.isCompletePNG(whole))
+        XCTAssertFalse(DeviceParsers.isCompletePNG(whole.dropLast(4)), "cut short")
+        XCTAssertFalse(DeviceParsers.isCompletePNG(Data("WARNING: linker: something\n".utf8) + whole), "a warning before it")
+        XCTAssertFalse(DeviceParsers.isCompletePNG(Data()))
+    }
+
+    func testAnEmulatorsNamePortAndFailures() {
+        XCTAssertEqual(DeviceHub.avdProperty("Pixel_8_API_35\n"), "Pixel_8_API_35")
+        XCTAssertNil(DeviceHub.avdProperty("\n"))
+        XCTAssertNil(DeviceHub.avdProperty("two words"))
+
+        XCTAssertEqual(DeviceHub.freeEmulatorPort(running: []), 5554)
+        XCTAssertEqual(DeviceHub.freeEmulatorPort(running: ["emulator-5554", "R58M123ABC"]), 5556)
+        XCTAssertEqual(DeviceHub.freeEmulatorPort(running: ["emulator-5555"]), 5558, "5555 and 5556 are taken")
+        let all = stride(from: 5554, through: 5584, by: 2).map { "emulator-\($0)" }
+        XCTAssertNil(DeviceHub.freeEmulatorPort(running: all))
+
+        XCTAssertTrue(DeviceHub.emulatorFailure("PANIC: Missing emulator engine program", after: 2))
+        XCTAssertTrue(DeviceHub.emulatorFailure("ERROR | Unknown AVD name [Nope]", after: 2))
+        XCTAssertFalse(DeviceHub.emulatorFailure("ERROR | something it gets over", after: 4), "too early to tell")
+        XCTAssertTrue(DeviceHub.emulatorFailure("ERROR | something it gets over", after: 30))
+        XCTAssertFalse(DeviceHub.emulatorFailure("INFO | Boot completed", after: 60))
+    }
+
+    func testKeyCombinationsNeedAndroid12() {
+        XCTAssertEqual(DeviceInput.keyCombinationAPI, 31)
+        XCTAssertEqual(DeviceInput.androidKeyCommand("ctrl+a")?.hasPrefix("input keycombination"), true)
+    }
+
+    func testASimulatorWindowIsFoundByItsExactName() {
+        XCTAssertTrue(SimulatorWindow.titleShows("iPhone 16 \u{2013} iOS 18.2", deviceName: "iPhone 16"))
+        XCTAssertTrue(SimulatorWindow.titleShows("iPhone 16", deviceName: "iphone 16"))
+        XCTAssertFalse(SimulatorWindow.titleShows("iPhone 16 Pro \u{2013} iOS 18.2", deviceName: "iPhone 16"))
+        XCTAssertFalse(SimulatorWindow.titleShows("iPhone 16 Pro", deviceName: "iPhone 16"))
+    }
 }

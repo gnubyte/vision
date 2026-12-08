@@ -245,7 +245,14 @@ struct DevicePane: View {
     // MARK: Keeping it current
 
     private func refreshLoop() async {
+        // Screenshots one after another, a second apart; further apart while they fail (2, 4, 8 then 16 s).
+        var failures = 0
         while !Task.isCancelled {
+            // Nothing is read while Vision isn't the app in front (the loop stops with the pane: it is its task).
+            guard NSApplication.shared.isActive else {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
             let now = Date()
             if now.timeIntervalSince(lastListed) > 10 || (devices.isEmpty && now.timeIntervalSince(lastListed) > 3) {
                 await reloadDevices()
@@ -259,7 +266,7 @@ struct DevicePane: View {
                 shownID = devices.first(where: { $0.isRunning })?.id ?? devices.first?.id
             }
             if let device = shown, device.isRunning {
-                await capture(device)
+                failures = await capture(device) ? 0 : min(failures + 1, 4)
                 tapsMoveMouse = await hub.usesSimulatorWindow(device)
                 if now.timeIntervalSince(lastCrashCheck) > 4 {
                     lastCrashCheck = now
@@ -268,8 +275,10 @@ struct DevicePane: View {
             } else {
                 screen = nil
                 crashes = []
+                failures = 0
             }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            let seconds = UInt64(1) << UInt64(failures)
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
         }
     }
 
@@ -278,16 +287,24 @@ struct DevicePane: View {
         devices = await hub.list()
     }
 
-    private func capture(_ device: DeviceInfo) async {
+    /// A fresh picture of the screen, decoded at the pane's size (a phone's full screenshot is several times larger);
+    /// taps still map to the device's own pixels. Whether it worked.
+    @discardableResult
+    private func capture(_ device: DeviceInfo) async -> Bool {
         switch await hub.look(device) {
         case .success(let shot):
-            guard shownID == device.id else { return }
-            screen = NSImage(data: shot.png)
+            guard shownID == device.id else { return true }
+            screen = ImageThumbnails.image(from: shot.png, maxEdge: Self.pictureEdge) ?? NSImage(data: shot.png)
             screenPixels = CGSize(width: shot.width, height: shot.height)
+            return true
         case .failure(let error):
             if shownID == device.id { status = error.message }
+            return false
         }
     }
+
+    /// The longest side the pane's picture is decoded at: enough for its width on a Retina screen.
+    static let pictureEdge = 1400
 
     // MARK: Acting
 

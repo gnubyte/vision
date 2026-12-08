@@ -34,21 +34,22 @@ public enum SimulatorWindow {
     /// Find the window that shows `deviceName` and where its screen is. `aspect` is the device screen's width over its
     /// height (from a screenshot). Nil with the reason when it can't be found.
     public static func locate(deviceName: String, aspect: Double) -> Result<Placement, DeviceError> {
-        guard AXIsProcessTrusted() else {
+        guard trusted(prompt: true) else {
             return .failure(DeviceError("Vision needs Accessibility permission to tap on the Simulator: System Settings → Privacy & Security → Accessibility → Vision. (Or install AXe — `brew install cameroncooke/axe/axe` — which taps without the mouse.)"))
         }
         guard let pid = simulatorPID() else {
             return .failure(DeviceError("the Simulator app isn't showing a window: start the device with device_start (headless false)"))
         }
         let app = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(app, 2)
         let windows = elements(app, kAXWindowsAttribute)
         guard !windows.isEmpty else { return .failure(DeviceError("the Simulator app has no windows")) }
-        let wanted = deviceName.lowercased()
-        let titled = windows.map { (window: $0, title: (string($0, kAXTitleAttribute) ?? "").lowercased()) }
-        guard let match = titled.first(where: { $0.title == wanted })
-                ?? titled.first(where: { $0.title.hasPrefix(wanted) })
-                ?? titled.first(where: { $0.title.contains(wanted) })
-                ?? (windows.count == 1 ? titled.first : nil) else {
+        let titled = windows.map { (window: $0, title: string($0, kAXTitleAttribute) ?? "") }
+        let matches = titled.filter { titleShows($0.title, deviceName: deviceName) }
+        guard matches.count < 2 else {
+            return .failure(DeviceError("more than one Simulator window shows \(deviceName): close the others"))
+        }
+        guard let match = matches.first else {
             let titles = titled.map { $0.title }.joined(separator: ", ")
             return .failure(DeviceError("no Simulator window shows \(deviceName) (windows: \(titles))"))
         }
@@ -60,6 +61,26 @@ public enum SimulatorWindow {
             return .success(Placement(window: window, screen: screen, exact: true))
         }
         return .success(Placement(window: window, screen: fitted(window: window, aspect: aspect), exact: false))
+    }
+
+    /// Whether a window's title is this device's: its name alone, or "name – runtime" (an en dash). "iPhone 16" is
+    /// not "iPhone 16 Pro – iOS 18".
+    static func titleShows(_ title: String, deviceName: String) -> Bool {
+        let title = title.lowercased(), name = deviceName.lowercased()
+        return title == name || title.hasPrefix(name + " \u{2013} ") || title.hasPrefix(name + " - ")
+    }
+
+    /// Whether this app may use the accessibility API; `prompt` asks the user once (System Settings opens).
+    static func trusted(prompt: Bool) -> Bool {
+        if AXIsProcessTrusted() { return true }
+        guard prompt else { return false }
+        // The option's name as a literal: the kAXTrustedCheckOptionPrompt global isn't concurrency-safe in Swift 6.
+        return AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+
+    /// Whether this app may post mouse and keyboard events (asked for once).
+    static func mayPostEvents() -> Bool {
+        CGPreflightPostEventAccess() || CGRequestPostEventAccess()
     }
 
     /// The device's screen worked out from the window: as wide as the window and at its bottom (below the title bar),
@@ -109,20 +130,31 @@ public enum SimulatorWindow {
     // MARK: Bringing it to the front
 
     /// Bring the Simulator app forward and say whether it is now the frontmost app (nothing is clicked otherwise).
-    public static func bringToFront(udid: String) async -> Bool {
-        _ = await DeviceProcess.run("/usr/bin/open", ["-a", "Simulator", "--args", "-CurrentDeviceUDID", udid], 15, nil)
+    /// Through the accessibility API: no AppleScript, so no Automation consent to wait on.
+    public static func bringToFront() async -> Bool {
+        guard trusted(prompt: true), let pid = simulatorPID() else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(app, 2)
+        if isFrontmost(app) { return true }
+        _ = AXUIElementSetAttributeValue(app, "AXFrontmost" as CFString, NSNumber(value: true))
         for _ in 0..<10 {
             try? await Task.sleep(nanoseconds: 150_000_000)
-            if let front = await KeyboardTool.frontmostProcess(), front.name == "Simulator" { return true }
+            if isFrontmost(app) { return true }
         }
         return false
+    }
+
+    static func isFrontmost(_ app: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, "AXFrontmost" as CFString, &value) == .success else { return false }
+        return (value as? Bool) == true
     }
 
     // MARK: Events
 
     /// Click (or press, hold and drag) on the Mac's screen, then put the pointer back.
     public static func drag(from start: CGPoint, to end: CGPoint, seconds: Double) async -> Bool {
-        guard let source = CGEventSource(stateID: .hidSystemState) else { return false }
+        guard mayPostEvents(), let source = CGEventSource(stateID: .hidSystemState) else { return false }
         let previous = CGEvent(source: nil)?.location
         func post(_ type: CGEventType, _ at: CGPoint) {
             CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: at, mouseButton: .left)?
@@ -153,7 +185,7 @@ public enum SimulatorWindow {
 
     /// Press keys in the frontmost app (the Simulator, checked by the caller).
     public static func press(_ keys: [DeviceInput.MacKey]) async -> Bool {
-        guard let source = CGEventSource(stateID: .hidSystemState) else { return false }
+        guard mayPostEvents(), let source = CGEventSource(stateID: .hidSystemState) else { return false }
         for key in keys {
             var flags = CGEventFlags(rawValue: 0)
             if key.shift { flags.insert(.maskShift) }
@@ -164,7 +196,8 @@ public enum SimulatorWindow {
                     event.post(tap: .cghidEventTap)
                 }
             }
-            try? await Task.sleep(nanoseconds: 12_000_000)
+            // About 20 ms apart, or the Simulator drops some.
+            try? await Task.sleep(nanoseconds: 20_000_000)
         }
         return true
     }
@@ -176,6 +209,7 @@ public enum SimulatorWindow {
     public static func elements(placement: Placement, pointWidth: Double) -> DeviceUISnapshot? {
         guard AXIsProcessTrusted(), let pid = simulatorPID(), placement.screen.width > 0 else { return nil }
         let app = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(app, 2)
         let scale = pointWidth / Double(placement.screen.width)
         var nodes: [DeviceUINode] = []
         var visited = 0

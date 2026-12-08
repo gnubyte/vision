@@ -351,10 +351,13 @@ final class DeviceHubTests: XCTestCase {
     // MARK: Finding the programs
 
     func testTheProgramsAreFoundInTheSDKAndOnPath() {
-        let present: Set<String> = ["/usr/bin/xcrun", "/sdk/platform-tools/adb", "/sdk/emulator/emulator", "/opt/homebrew/bin/axe"]
+        let xcode = "/Applications/Xcode.app/Contents/Developer"
+        let present: Set<String> = ["/usr/bin/xcrun", xcode + "/usr/bin/simctl", "/sdk/platform-tools/adb",
+                                    "/sdk/emulator/emulator", "/opt/homebrew/bin/axe"]
         let box = DeviceToolbox.find(environment: ["ANDROID_HOME": "/sdk/", "PATH": "/usr/bin:/bin"], home: "/Users/me",
-                                     isExecutable: { present.contains($0) })
+                                     selectedDeveloper: { xcode + "/" }, isExecutable: { present.contains($0) })
         XCTAssertEqual(box.xcrun, "/usr/bin/xcrun")
+        XCTAssertEqual(box.developer, xcode)
         XCTAssertEqual(box.adb, "/sdk/platform-tools/adb")
         XCTAssertEqual(box.androidSDK, "/sdk")
         XCTAssertEqual(box.emulator, "/sdk/emulator/emulator")
@@ -362,20 +365,58 @@ final class DeviceHubTests: XCTestCase {
         XCTAssertNil(box.idb)
         XCTAssertTrue(box.summary.contains("AXe"), box.summary)
 
-        let none = DeviceToolbox.find(environment: ["PATH": "/usr/bin"], home: "/Users/me", isExecutable: { _ in false })
+        let none = DeviceToolbox.find(environment: ["PATH": "/usr/bin"], home: "/Users/me", selectedDeveloper: { nil },
+                                      isExecutable: { _ in false })
         XCTAssertTrue(none.summary.contains("install Xcode"), none.summary)
         XCTAssertTrue(none.summary.contains("no adb"), none.summary)
         XCTAssertEqual(DeviceToolbox.androidSDKCandidates(environment: ["ANDROID_SDK_ROOT": "~/Android/sdk"], home: "/Users/me"),
                        ["/Users/me/Android/sdk", "/Users/me/Library/Android/sdk"])
     }
 
+    func testXcrunAloneIsNotTheSimulator() {
+        // Every Mac has /usr/bin/xcrun; with only the command line tools selected there is no simctl.
+        let tools = DeviceToolbox.find(environment: ["PATH": "/usr/bin"], home: "/Users/me",
+                                       selectedDeveloper: { "/Library/Developer/CommandLineTools" },
+                                       isExecutable: { $0 == "/usr/bin/xcrun" })
+        XCTAssertNil(tools.xcrun)
+        XCTAssertNil(tools.developer)
+        XCTAssertTrue(tools.summary.contains("install Xcode"), tools.summary)
+
+        // DEVELOPER_DIR wins over xcode-select, and may name the app rather than its Developer folder.
+        let app = DeviceToolbox.find(environment: ["DEVELOPER_DIR": "/Applications/Xcode-beta.app", "PATH": "/usr/bin"],
+                                     home: "/Users/me", selectedDeveloper: { XCTFail("not asked"); return nil },
+                                     isExecutable: { ["/usr/bin/xcrun", "/Applications/Xcode-beta.app/Contents/Developer/usr/bin/simctl"].contains($0) })
+        XCTAssertEqual(app.xcrun, "/usr/bin/xcrun")
+        XCTAssertEqual(app.developer, "/Applications/Xcode-beta.app/Contents/Developer")
+    }
+
     func testTheProgramsGetHomebrewAndTheSDKOnPath() {
-        let env = DeviceProcess.environment(base: ["PATH": "/usr/bin:/bin"], home: "/Users/me")
+        let env = DeviceProcess.environment(base: ["PATH": "/usr/bin:/bin"], home: "/Users/me", isDirectory: { _ in false })
         let path = env["PATH"]?.components(separatedBy: ":") ?? []
         XCTAssertEqual(Array(path.prefix(2)), ["/usr/bin", "/bin"])
         XCTAssertTrue(path.contains("/opt/homebrew/bin"))
         XCTAssertTrue(path.contains("/Users/me/Library/Android/sdk/platform-tools"))
         XCTAssertEqual(env["HOME"], "/Users/me")
+        XCTAssertNil(env["ANDROID_HOME"], "no SDK there")
+    }
+
+    func testTheSDKsAdbComesFirstAndADeviceChoiceInTheEnvironmentIsLeftOut() {
+        let sdk = "/Users/me/Library/Android/sdk"
+        let env = DeviceProcess.environment(base: ["PATH": "/opt/homebrew/bin:/usr/bin", "ANDROID_SERIAL": "emulator-5556",
+                                                   "ANDROID_LOG_TAGS": "*:S"],
+                                            home: "/Users/me", isDirectory: { $0 == sdk })
+        let path = env["PATH"]?.components(separatedBy: ":") ?? []
+        XCTAssertEqual(Array(path.prefix(3)), [sdk + "/platform-tools", sdk + "/emulator", "/opt/homebrew/bin"],
+                       "Homebrew's adb, of another version, would restart the adb server")
+        XCTAssertEqual(path.filter { $0 == sdk + "/platform-tools" }.count, 1)
+        XCTAssertEqual(env["ANDROID_HOME"], sdk)
+        XCTAssertNil(env["ANDROID_SERIAL"])
+        XCTAssertNil(env["ANDROID_LOG_TAGS"])
+
+        let chosen = DeviceProcess.environment(base: ["PATH": "/usr/bin", "ANDROID_HOME": "/elsewhere/sdk"], home: "/Users/me",
+                                               isDirectory: { _ in true })
+        XCTAssertEqual(chosen["ANDROID_HOME"], "/elsewhere/sdk", "the user's own setting stays")
+        XCTAssertEqual(chosen["PATH"]?.components(separatedBy: ":").first, "/elsewhere/sdk/platform-tools")
     }
 
     // MARK: The real runner
@@ -396,5 +437,14 @@ final class DeviceHubTests: XCTestCase {
         XCTAssertTrue(slow.timedOut)
         XCTAssertFalse(slow.ok)
         XCTAssertEqual(slow.problem, "it took too long and was stopped")
+
+        // A program that never reads its input is still stopped in time (the input is written on its own thread).
+        let deaf = await DeviceProcess.run("/bin/sleep", ["5"], 1, Data(repeating: 65, count: 1_000_000))
+        XCTAssertTrue(deaf.timedOut)
+
+        let failed = await DeviceProcess.run("/bin/sh", ["-c", "exit 3"], 10, nil)
+        XCTAssertEqual(failed.status, 3)
+        let killed = await DeviceProcess.run("/bin/sh", ["-c", "kill -9 $$"], 10, nil)
+        XCTAssertEqual(killed.status, 137, "128 + SIGKILL, as a shell reports it")
     }
 }

@@ -45,6 +45,17 @@ final class DeviceCrashTests: XCTestCase {
         XCTAssertNil(DeviceCrashes.ips("not a report"))
     }
 
+    func testTheSimulatorIsKnownByItsCoalitionInAnyCaseAndAHalfWrittenReportWaits() throws {
+        let moved = Self.swiftTrap
+            .replacingOccurrences(of: "/Users/me/Library/Developer/CoreSimulator/Devices/AAAA-1111/data", with: "/private/var/x")
+            .replacingOccurrences(of: #""pid" : 4321,"#, with: #""pid" : 4321, "coalitionName" : "com.apple.CoreSimulator.SimDevice.AAAA-1111","#)
+        XCTAssertNotNil(DeviceCrashes.ips(moved, udid: "aaaa-1111"), "the coalition names the simulator")
+        XCTAssertNil(DeviceCrashes.ips(moved, udid: "BBBB-2222"))
+        XCTAssertNotNil(DeviceCrashes.ips(Self.swiftTrap, udid: "aaaa-1111"), "its path, in any case")
+        let half = String(Self.swiftTrap.dropLast(40))
+        XCTAssertNil(DeviceCrashes.ips(half, udid: "AAAA-1111"), "still being written")
+    }
+
     func testAnUncaughtExceptionsBacktraceIsTheStack() throws {
         let text = #"""
         {"app_name":"Other","timestamp":"2026-11-01 11:00:00.00 +0000","bug_type":"309"}

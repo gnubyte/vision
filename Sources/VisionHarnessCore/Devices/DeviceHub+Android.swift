@@ -11,8 +11,15 @@ extension DeviceHub {
             let result = await run(adb, ["devices", "-l"], timeout: 30)
             for var device in DeviceParsers.adbDevices(result.text) {
                 if device.kind == .emulator, device.isRunning {
-                    let named = await run(adb, ["-s", device.id, "emu", "avd", "name"], timeout: 5)
-                    if let avd = DeviceParsers.avdName(emuOutput: named.text) {
+                    // The emulator's own property first: `emu avd name` says nothing when its console needs a token
+                    // (and on recent emulators), and a running AVD would then look stopped.
+                    let property = await run(adb, ["-s", device.id, "shell", "getprop", "ro.boot.qemu.avd_name"], timeout: 5)
+                    var name = property.ok ? Self.avdProperty(property.text) : nil
+                    if name == nil {
+                        let named = await run(adb, ["-s", device.id, "emu", "avd", "name"], timeout: 5)
+                        name = DeviceParsers.avdName(emuOutput: named.text)
+                    }
+                    if let avd = name {
                         device.avd = avd
                         device.name = avd.replacingOccurrences(of: "_", with: " ")
                         runningAVDs.insert(avd)
@@ -40,6 +47,35 @@ extension DeviceHub {
         return devices
     }
 
+    /// An AVD name as `getprop ro.boot.qemu.avd_name` prints it, or nil when it printed none.
+    static func avdProperty(_ text: String) -> String? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value.count < 200,
+              value.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "." || $0 == "-") }) else { return nil }
+        return value
+    }
+
+    /// The console port for a new emulator: even, from 5554 to 5584, with it and the next one not used by a running
+    /// emulator. Its serial is then emulator-PORT.
+    static func freeEmulatorPort(running serials: [String]) -> Int? {
+        var used = Set<Int>()
+        for serial in serials where serial.hasPrefix("emulator-") {
+            if let port = Int(serial.dropFirst("emulator-".count)) {
+                used.insert(port)
+                used.insert(port + 1)
+            }
+        }
+        return stride(from: 5554, through: 5584, by: 2).first { !used.contains($0) && !used.contains($0 + 1) }
+    }
+
+    /// What in an emulator's output means it won't come up. Some errors it prints are only warnings, so an ERROR
+    /// line counts once it has had a while to show up in adb.
+    static func emulatorFailure(_ log: String, after seconds: TimeInterval) -> Bool {
+        let fatal = ["PANIC", "FATAL", "Unknown AVD name", "Running multiple emulators"]
+        if fatal.contains(where: { log.contains($0) }) { return true }
+        return seconds > 20 && log.contains("ERROR")
+    }
+
     /// A package name as Android writes them (com.example.app). Checked because adb runs its arguments through the
     /// device's shell.
     static func isPackageName(_ name: String) -> Bool {
@@ -59,43 +95,56 @@ extension DeviceHub {
         guard let emulator = tools.emulator, let adb = tools.adb, let avd = device.avd else {
             return .failure(DeviceError("starting an emulator needs the Android SDK's emulator and adb. " + tools.summary))
         }
-        let before = Set(DeviceParsers.adbDevices(await run(adb, ["devices"], timeout: 15).text).map(\.id))
+        // An emulator needs room for its data and snapshots.
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        if let free = (try? home.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity,
+           free < 5_000_000_000 {
+            return .failure(DeviceError("there is only \(free / 1_000_000_000) GB free on this Mac's disk: an emulator needs at least 5 GB. Free some space first."))
+        }
+        let running = DeviceParsers.adbDevices(await run(adb, ["devices"], timeout: 15).text).map(\.id)
+        guard let port = Self.freeEmulatorPort(running: running) else {
+            return .failure(DeviceError("sixteen emulators are running already: stop one first (device_stop)"))
+        }
+        // A fixed console port gives a known serial, whatever other emulators start meanwhile.
+        let serial = "emulator-\(port)"
         let log = scratchFile("emulator-\(avd)", ext: "log")
-        var arguments = ["-avd", avd]
+        var arguments = ["-avd", avd, "-port", String(port), "-no-snapshot-save"]
         if headless { arguments += ["-no-window", "-no-audio", "-no-boot-anim"] }
         if let problem = launcher(emulator, arguments, log) {
             return .failure(DeviceError("the emulator didn't start: \(problem)"))
         }
         listedAt = nil
+        started.insert(serial)
         // It shows up in adb within seconds, and finishes booting within a minute or two.
         let began = Date()
         let deadline = began.addingTimeInterval(240)
-        var serial: String?
+        var seen = false
         while Date() < deadline {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            if serial == nil {
-                let listed = DeviceParsers.adbDevices(await run(adb, ["devices"], timeout: 15).text)
-                serial = listed.first(where: { $0.kind == .emulator && !before.contains($0.id) })?.id
-                if let serial { started.insert(serial) }
-            }
-            if let serial {
-                let booted = await run(adb, ["-s", serial, "shell", "getprop", "sys.boot_completed"], timeout: 10)
-                if booted.text.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
-                    forget(serial)
-                    current = serial
-                    let seconds = Int(Date().timeIntervalSince(began))
-                    return .success("Started the emulator \(device.name) (device \(serial)) in \(seconds) s\(headless ? " without a window (the Device pane shows its screen)" : ""). It is the device in use now. Next: device_install the APK, then device_launch.")
-                }
-            } else if let text = try? String(contentsOf: log, encoding: .utf8),
-                      text.contains("PANIC") || text.contains("FATAL") {
+            if !seen, let text = try? String(contentsOf: log, encoding: .utf8),
+               Self.emulatorFailure(text, after: Date().timeIntervalSince(began)) {
+                started.remove(serial)
                 return .failure(DeviceError("the emulator stopped while starting:\n" + Self.tail(text, lines: 8)
                                             + "\n(Its whole output: \(log.path))"))
             }
+            let booted = await run(adb, ["-s", serial, "shell", "getprop", "sys.boot_completed"], timeout: 10)
+            if booted.ok { seen = true }
+            if booted.text.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+                // Awake, unlocked and kept awake, so screenshots and taps meet the app, not a dark lock screen.
+                _ = await run(adb, ["-s", serial, "shell", "input", "keyevent", "224"], timeout: 10)
+                _ = await run(adb, ["-s", serial, "shell", "wm", "dismiss-keyguard"], timeout: 10)
+                _ = await run(adb, ["-s", serial, "shell", "svc", "power", "stayon", "true"], timeout: 10)
+                forget(serial)
+                current = serial
+                let seconds = Int(Date().timeIntervalSince(began))
+                return .success("Started the emulator \(device.name) (device \(serial)) in \(seconds) s\(headless ? " without a window (the Device pane shows its screen)" : ""). It is the device in use now. Next: device_install the APK, then device_launch.")
+            }
         }
-        if let serial {
+        if seen {
             current = serial
             return .success("\(device.name) (\(serial)) is still booting after four minutes. It carries on: call device_list in a while to see when it is ready (its state becomes device).")
         }
+        started.remove(serial)
         return .failure(DeviceError("\(device.name) didn't show up in adb in four minutes (its output: \(log.path))"))
     }
 
@@ -244,9 +293,12 @@ extension DeviceHub {
         let file = "/data/local/tmp/vision-ui.xml"
         var problem = ""
         for attempt in 0..<2 {
+            // An old dump left behind must not pass for this one.
+            _ = await run(adb, ["-s", device.id, "shell", "rm", "-f", file], timeout: 15)
             let dump = await run(adb, ["-s", device.id, "shell", "uiautomator", "dump", file], timeout: 45)
             let said = dump.text + dump.error
-            if dump.ok, said.contains("dumped to") {
+            // "UI hierchary dumped to: …" (Android's spelling) is the only sign it worked.
+            if dump.ok, said.contains("dumped to"), !said.contains("ERROR") {
                 let read = await run(adb, ["-s", device.id, "exec-out", "cat", file], timeout: 20)
                 if let snapshot = DeviceParsers.uiautomator(read.text) { return .success((snapshot, 1, "uiautomator")) }
                 problem = "the dump couldn't be read"
@@ -315,6 +367,9 @@ extension DeviceHub {
         guard let adb = toolbox().adb else { return .failure(DeviceError("adb isn't there")) }
         guard let command = DeviceInput.androidKeyCommand(key, longPress: longPress) else {
             return .failure(DeviceError("\"\(key)\" isn't a key. Android keys: \(DeviceInput.androidKnownKeys), a letter or digit, KEYCODE_… or a number; combinations with +"))
+        }
+        if command.hasPrefix("input keycombination"), let api = device.api, api < DeviceInput.keyCombinationAPI {
+            return .failure(DeviceError("key combinations need Android 12 (API 31) or later; \(device.name) has API \(api). Press the keys one at a time, or use device_type."))
         }
         let result = await run(adb, ["-s", device.id, "shell", command], timeout: 30)
         guard result.ok, !result.text.contains("Exception") else {

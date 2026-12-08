@@ -9,8 +9,7 @@ public enum DeviceParsers {
     /// The available iOS simulators in `xcrun simctl list devices --json`, running ones first, then the newest iOS.
     /// (watchOS, tvOS and visionOS simulators are left out.)
     public static func simulators(json: Data) -> [DeviceInfo] {
-        guard let root = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
-              let runtimes = root["devices"] as? [String: Any] else { return [] }
+        guard let root = jsonObject(json), let runtimes = root["devices"] as? [String: Any] else { return [] }
         var found: [(device: DeviceInfo, version: [Int])] = []
         for (runtime, value) in runtimes {
             guard let parsed = runtimeName(runtime), parsed.platform == "iOS",
@@ -33,12 +32,20 @@ public enum DeviceParsers {
         return found.map { $0.device }
     }
 
-    /// "com.apple.CoreSimulator.SimRuntime.iOS-18-2" → ("iOS", "18.2").
+    /// The JSON object in a program's output, read from its first "{" (a warning line can come before it).
+    static func jsonObject(_ data: Data) -> [String: Any]? {
+        guard let start = data.firstIndex(of: UInt8(ascii: "{")) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(data[start...]))) as? [String: Any]
+    }
+
+    /// "com.apple.CoreSimulator.SimRuntime.iOS-18-2" → ("iOS", "18.2"). A runtime made for one device
+    /// ("…iOS-27-2-iPhone19-4") keeps only its version's numbers.
     static func runtimeName(_ identifier: String) -> (platform: String, version: String)? {
         guard let range = identifier.range(of: "SimRuntime.") else { return nil }
         let parts = identifier[range.upperBound...].split(separator: "-").map(String.init)
-        guard parts.count >= 2 else { return nil }
-        return (parts[0], parts.dropFirst().joined(separator: "."))
+        let numbers = parts.dropFirst().prefix { Int($0) != nil }
+        guard let platform = parts.first, !numbers.isEmpty else { return nil }
+        return (platform, numbers.joined(separator: "."))
     }
 
     /// The pid in `simctl launch`'s "com.example.App: 12345".
@@ -158,6 +165,9 @@ public enum DeviceParsers {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .last { !$0.isEmpty }
         guard let last, last.contains("/"), !last.contains(" ") else { return nil }
+        // Android's chooser ("…/com.android.internal.app.ResolverActivity"): the app has more than one way in, or
+        // none that resolved; the caller starts it another way.
+        if last.contains("ResolverActivity") { return nil }
         return last
     }
 
@@ -197,6 +207,13 @@ public enum DeviceParsers {
     }
 
     // MARK: Pictures
+
+    /// Whether this is a whole PNG: the signature at its first byte and the IEND chunk at its end (a picture cut
+    /// short, or with a warning printed before it, is neither).
+    public static func isCompletePNG(_ data: Data) -> Bool {
+        let end: [UInt8] = [0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]
+        return pngSize(data) != nil && data.count >= 32 && [UInt8](data.suffix(8)) == end
+    }
 
     /// A PNG's width and height, from its header.
     public static func pngSize(_ data: Data) -> (width: Int, height: Int)? {

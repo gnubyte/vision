@@ -70,15 +70,19 @@ public enum DeviceProcess {
         process.executableURL = URL(fileURLWithPath: program)
         process.arguments = arguments
         process.environment = environment()
+        process.currentDirectoryURL = FileManager.default.temporaryDirectory
         process.standardInput = FileHandle.nullDevice
         FileManager.default.createFile(atPath: log.path, contents: nil)
-        if let handle = try? FileHandle(forWritingTo: log) {
+        let handle = try? FileHandle(forWritingTo: log)
+        if let handle {
             process.standardOutput = handle
             process.standardError = handle
         } else {
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
         }
+        // The program has its own copy of the log's file once it runs; this one is closed either way.
+        defer { try? handle?.close() }
         do {
             try process.run()
             return nil
@@ -88,18 +92,35 @@ public enum DeviceProcess {
     }
 
     /// This app's environment with the folders where Homebrew, pip and the Android SDK put their programs on PATH (an
-    /// app opened from the Finder gets only /usr/bin:/bin:/usr/sbin:/sbin, and idb needs to find idb_companion).
+    /// app opened from the Finder gets only /usr/bin:/bin:/usr/sbin:/sbin, and idb needs to find idb_companion). The
+    /// Android SDK's own adb comes first (another adb, of another version, restarts the adb server), ANDROID_HOME is
+    /// set when it isn't, and ANDROID_SERIAL and ANDROID_LOG_TAGS are left out: they would quietly pick the device or
+    /// filter the logs the tools read.
     static func environment(base: [String: String] = ProcessInfo.processInfo.environment,
-                            home: String = NSHomeDirectory()) -> [String: String] {
+                            home: String = NSHomeDirectory(),
+                            isDirectory: (String) -> Bool = { DeviceProcess.isDirectory($0) }) -> [String: String] {
         var env = base
+        env.removeValue(forKey: "ANDROID_SERIAL")
+        env.removeValue(forKey: "ANDROID_LOG_TAGS")
         var directories = (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
             .split(separator: ":", omittingEmptySubsequences: true).map(String.init)
+        if let sdk = DeviceToolbox.androidSDKCandidates(environment: env, home: home).first(where: { isDirectory($0) }) {
+            if (env["ANDROID_HOME"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty { env["ANDROID_HOME"] = sdk }
+            let own = [sdk + "/platform-tools", sdk + "/emulator"]
+            directories.removeAll { own.contains($0) }
+            directories.insert(contentsOf: own, at: 0)
+        }
         for extra in DeviceToolbox.extraDirectories(home: home) where !directories.contains(extra) {
             directories.append(extra)
         }
         env["PATH"] = directories.joined(separator: ":")
         if (env["HOME"] ?? "").isEmpty { env["HOME"] = home }
         return env
+    }
+
+    static func isDirectory(_ path: String) -> Bool {
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue
     }
 
     /// Output gathered from both pipes as it arrives (reading as it comes keeps a large screenshot from filling the
@@ -136,12 +157,54 @@ public enum DeviceProcess {
         }
     }
 
+    /// A program's input, written on a thread of its own: a program that never reads it can still be stopped in time.
+    private final class InputFeed: @unchecked Sendable {
+        private let handle: FileHandle
+        private let data: Data
+
+        init(handle: FileHandle, data: Data) {
+            self.handle = handle
+            self.data = data
+        }
+
+        func write() {
+            let fd = handle.fileDescriptor
+            // A program that exited before reading must fail the write with EPIPE, not kill the app with SIGPIPE.
+            _ = fcntl(fd, F_SETNOSIGPIPE, 1)
+            data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                guard let base = raw.baseAddress else { return }
+                var offset = 0
+                while offset < raw.count {
+                    let written = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                    if written > 0 {
+                        offset += written
+                    } else if written < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        break
+                    }
+                }
+            }
+            try? handle.close()
+        }
+    }
+
+    /// Signals a program, and the process group it leads when it leads one (so what it started goes too). No other
+    /// group can have that id while the program lives, and killpg fails harmlessly when there is no such group.
+    private static func send(_ sig: Int32, to pid: Int32) {
+        guard pid > 0 else { return }
+        _ = killpg(pid, sig)
+        _ = kill(pid, sig)
+    }
+
     static func runBlocking(_ program: String, _ arguments: [String], timeout: TimeInterval,
                             input: Data?) -> DeviceCommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: program)
         process.arguments = arguments
         process.environment = environment()
+        // An app opened from the Finder runs in /, where nothing may be written.
+        process.currentDirectoryURL = FileManager.default.temporaryDirectory
         let outPipe = Pipe()
         let errPipe = Pipe()
         process.standardOutput = outPipe
@@ -181,39 +244,33 @@ public enum DeviceProcess {
             return DeviceCommandResult(status: -1, error: "\(URL(fileURLWithPath: program).lastPathComponent) didn't start: \(error.localizedDescription)")
         }
         if let inPipe, let input {
-            // Small inputs only (text for the pasteboard). A program that exited before reading must fail the write
-            // with EPIPE, not kill the app with SIGPIPE.
-            let fd = inPipe.fileHandleForWriting.fileDescriptor
-            _ = fcntl(fd, F_SETNOSIGPIPE, 1)
-            input.withUnsafeBytes { raw in
-                var offset = 0
-                while offset < raw.count {
-                    let written = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
-                    if written > 0 { offset += written; continue }
-                    if written < 0 && errno == EINTR { continue }
-                    break
-                }
-            }
-            try? inPipe.fileHandleForWriting.close()
+            let feed = InputFeed(handle: inPipe.fileHandleForWriting, data: input)
+            Thread.detachNewThread { feed.write() }
         }
         var timedOut = false
         if finished.wait(timeout: .now() + max(1, timeout)) == .timedOut {
             timedOut = true
-            process.terminate()
+            let pid = process.processIdentifier
+            send(SIGTERM, to: pid)
             if finished.wait(timeout: .now() + 2) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
+                send(SIGKILL, to: pid)
                 _ = finished.wait(timeout: .now() + 2)
             }
         }
-        // The rest of the output: a moment for the pipes to reach their end. A daemon the program started (adb's
-        // server) can keep them open for good, so this doesn't wait for that.
-        let deadline = Date().addingTimeInterval(0.5)
+        // The rest of the output: both pipes reach their end once everything holding them has let go. A daemon the
+        // program started could hold them for good, so this waits a few seconds at most.
+        let deadline = Date().addingTimeInterval(timedOut ? 1 : 5)
         while !collector.bothClosed && Date() < deadline { usleep(10_000) }
         outPipe.fileHandleForReading.readabilityHandler = nil
         errPipe.fileHandleForReading.readabilityHandler = nil
         let (out, err) = collector.result
-        return DeviceCommandResult(status: timedOut ? -1 : process.terminationStatus, output: out,
-                                   error: String(decoding: err, as: UTF8.self), timedOut: timedOut)
+        // A program killed by a signal reports 128 + the signal, as a shell does. (A program still running after the
+        // timeout has no status to read.)
+        var status: Int32 = -1
+        if !timedOut {
+            status = process.terminationReason == .uncaughtSignal ? 128 + process.terminationStatus : process.terminationStatus
+        }
+        return DeviceCommandResult(status: status, output: out, error: String(decoding: err, as: UTF8.self), timedOut: timedOut)
     }
 }
 
@@ -223,6 +280,7 @@ public enum DeviceProcess {
 /// AXe, which tap and read the screen without moving the mouse. Android: adb and the emulator from the SDK
 /// (ANDROID_HOME, ANDROID_SDK_ROOT, or where Android Studio puts it: ~/Library/Android/sdk), or an adb on PATH.
 public struct DeviceToolbox: Sendable, Equatable {
+    /// /usr/bin/xcrun, when Xcode's simctl is there to run through it.
     public var xcrun: String?
     public var adb: String?
     public var emulator: String?
@@ -230,15 +288,19 @@ public struct DeviceToolbox: Sendable, Equatable {
     public var axe: String?
     /// The Android SDK the adb came from (nil for an adb found on PATH).
     public var androidSDK: String?
+    /// Xcode's developer folder in use (DEVELOPER_DIR, else what `xcode-select -p` prints): simctl and, up to Xcode
+    /// 26, the Simulator app are in it.
+    public var developer: String?
 
     public init(xcrun: String? = nil, adb: String? = nil, emulator: String? = nil, idb: String? = nil,
-                axe: String? = nil, androidSDK: String? = nil) {
+                axe: String? = nil, androidSDK: String? = nil, developer: String? = nil) {
         self.xcrun = xcrun
         self.adb = adb
         self.emulator = emulator
         self.idb = idb
         self.axe = axe
         self.androidSDK = androidSDK
+        self.developer = developer
     }
 
     /// Folders a GUI app doesn't have on PATH but developer tools live in.
@@ -247,12 +309,26 @@ public struct DeviceToolbox: Sendable, Equatable {
          home + "/Library/Android/sdk/platform-tools", home + "/Library/Android/sdk/emulator"]
     }
 
-    /// Look on this Mac.
+    /// Look on this Mac. `selectedDeveloper` is what `xcode-select -p` prints (asked only when DEVELOPER_DIR isn't set).
     public static func find(environment: [String: String] = ProcessInfo.processInfo.environment,
                             home: String = NSHomeDirectory(),
+                            selectedDeveloper: () -> String? = { DeviceToolbox.selectedDeveloperFolder() },
                             isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }) -> DeviceToolbox {
         var box = DeviceToolbox()
-        box.xcrun = isExecutable("/usr/bin/xcrun") ? "/usr/bin/xcrun" : nil
+        // /usr/bin/xcrun is on every Mac (a stand-in that offers to install the command line tools), so it proves
+        // nothing: simctl in the developer folder in use is what counts. The command line tools alone have none.
+        if isExecutable("/usr/bin/xcrun") {
+            let set = (environment["DEVELOPER_DIR"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let chosen: String? = set.isEmpty ? selectedDeveloper() : set
+            if var folder = chosen {
+                while folder.count > 1, folder.hasSuffix("/") { folder.removeLast() }
+                for candidate in [folder, folder + "/Contents/Developer"] where isExecutable(candidate + "/usr/bin/simctl") {
+                    box.xcrun = "/usr/bin/xcrun"
+                    box.developer = candidate
+                    break
+                }
+            }
+        }
         for root in androidSDKCandidates(environment: environment, home: home) {
             let adb = root + "/platform-tools/adb"
             if isExecutable(adb) {
@@ -269,6 +345,14 @@ public struct DeviceToolbox: Sendable, Equatable {
         box.idb = firstExecutable("idb", in: path, isExecutable: isExecutable)
         box.axe = firstExecutable("axe", in: path, isExecutable: isExecutable)
         return box
+    }
+
+    /// The developer folder `xcode-select -p` names, or nil (no Xcode or command line tools selected).
+    public static func selectedDeveloperFolder() -> String? {
+        let result = DeviceProcess.runBlocking("/usr/bin/xcode-select", ["-p"], timeout: 10, input: nil)
+        guard result.ok else { return nil }
+        let path = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return path.hasPrefix("/") ? path : nil
     }
 
     /// Where an Android SDK may be, in the order they are tried.
@@ -308,7 +392,7 @@ public struct DeviceToolbox: Sendable, Equatable {
     public var summary: String {
         var lines: [String] = []
         if xcrun == nil {
-            lines.append("iOS: xcrun isn't there — install Xcode (and run it once) for the iOS Simulator.")
+            lines.append("iOS: Xcode's simctl isn't there — install Xcode, open it once, and select it (`sudo xcode-select -s /Applications/Xcode.app`) for the iOS Simulator.")
         } else {
             let helper = idb != nil ? "idb (taps, typing and the UI tree without the mouse)"
                 : axe != nil ? "AXe (taps, typing and the UI tree without the mouse)"

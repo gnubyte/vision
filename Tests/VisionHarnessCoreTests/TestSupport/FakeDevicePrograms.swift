@@ -84,13 +84,15 @@ final class FakeDevicePrograms: @unchecked Sendable {
         return .text("")
     }
 
-    /// The first bytes of a PNG this size: all `DeviceParsers.pngSize` reads.
+    /// The first bytes of a PNG this size (all `DeviceParsers.pngSize` reads) and its IEND chunk (what
+    /// `DeviceParsers.isCompletePNG` looks for at the end).
     static func pngHeader(width: Int, height: Int) -> Data {
         var bytes: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52]
         for value in [width, height] {
             bytes += [UInt8((value >> 24) & 0xFF), UInt8((value >> 16) & 0xFF), UInt8((value >> 8) & 0xFF), UInt8(value & 0xFF)]
         }
         bytes += [0x08, 0x06, 0x00, 0x00, 0x00]
+        bytes += [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]
         return Data(bytes)
     }
 

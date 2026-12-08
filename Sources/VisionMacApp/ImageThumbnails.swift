@@ -20,6 +20,19 @@ enum ImageThumbnails {
         CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
         return CGImageDestinationFinalize(dest) ? out as Data : nil
     }
+
+    /// The picture decoded at most `maxEdge` pixels on its long side (ImageIO decodes it at that size, without the
+    /// full-size bitmap), shown at that pixel size.
+    static func image(from data: Data, maxEdge: Int) -> NSImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxEdge,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
 }
 
 struct EnlargedImage: Identifiable {

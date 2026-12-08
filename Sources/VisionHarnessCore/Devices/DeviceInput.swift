@@ -160,8 +160,11 @@ public enum DeviceInput {
         return nil
     }
 
-    /// The shell command for a key, a combination ("ctrl+a", Android 13 and later) or a long press; nil when a part
-    /// isn't a key.
+    /// The first API level whose `input` has `keycombination` (Android 12).
+    public static let keyCombinationAPI = 31
+
+    /// The shell command for a key, a combination ("ctrl+a", `keyCombinationAPI` and later) or a long press; nil when
+    /// a part isn't a key.
     public static func androidKeyCommand(_ key: String, longPress: Bool = false) -> String? {
         let parts = key.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         guard !parts.isEmpty else { return nil }

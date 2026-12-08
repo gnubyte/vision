@@ -235,15 +235,17 @@ public actor DeviceHub {
     }
 
     public func stop(_ device: DeviceInfo) async -> Result<String, DeviceError> {
-        forget(device.id)
-        started.remove(device.id)
         switch device.platform {
         case .ios:
             guard let xcrun = toolbox().xcrun else { return .failure(DeviceError("xcrun isn't there")) }
             let result = await run(xcrun, ["simctl", "shutdown", device.id], timeout: 60)
-            guard result.ok || result.problem.contains("current state: Shutdown") else {
+            // 149: it was already shut down. 148 "Invalid device": the list is out of date.
+            if result.status == 148 { listedAt = nil }
+            guard result.ok || result.status == 149 || result.problem.contains("current state: Shutdown") else {
                 return .failure(DeviceError("couldn't shut down \(device.name): \(result.problem)"))
             }
+            forget(device.id)
+            started.remove(device.id)
             return .success("Shut down \(device.name).")
         case .android:
             guard device.kind == .emulator else {
@@ -252,6 +254,8 @@ public actor DeviceHub {
             guard let adb = toolbox().adb else { return .failure(DeviceError("adb isn't there")) }
             let result = await run(adb, ["-s", device.id, "emu", "kill"], timeout: 30)
             guard result.ok else { return .failure(DeviceError("couldn't stop \(device.name): \(result.problem)")) }
+            forget(device.id)
+            started.remove(device.id)
             return .success("Stopped the emulator \(device.name).")
         }
     }
@@ -357,7 +361,8 @@ public actor DeviceHub {
         case .ios:
             guard let xcrun = toolbox().xcrun else { return .failure(DeviceError("xcrun isn't there")) }
             let result = await run(xcrun, ["simctl", "terminate", device.id, app], timeout: 30)
-            guard result.ok || result.problem.lowercased().contains("found nothing to terminate") else {
+            let said = result.problem.lowercased()
+            guard result.ok || said.contains("found nothing to terminate") || said.contains("not currently running") else {
                 return .failure(DeviceError("couldn't stop \(app): \(result.problem)"))
             }
         case .android:
@@ -431,16 +436,26 @@ public actor DeviceHub {
             guard let xcrun = toolbox().xcrun else { return .failure(DeviceError("xcrun isn't there")) }
             let file = scratchFile("shot", ext: "png")
             defer { try? FileManager.default.removeItem(at: file) }
-            let result = await run(xcrun, ["simctl", "io", device.id, "screenshot", "--type=png", file.path], timeout: 30)
+            var result = await run(xcrun, ["simctl", "io", device.id, "screenshot", "--type=png", file.path], timeout: 30)
+            if result.status == 60 {
+                // 60: the screen wasn't ready to be read (it is just booting or rotating); once more is usually enough.
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                result = await run(xcrun, ["simctl", "io", device.id, "screenshot", "--type=png", file.path], timeout: 30)
+            }
             guard result.ok, let data = try? Data(contentsOf: file), DeviceParsers.pngSize(data) != nil else {
                 return .failure(DeviceError("couldn't take a screenshot of \(device.name): \(result.problem)"))
             }
             return .success(data)
         case .android:
             guard let adb = toolbox().adb else { return .failure(DeviceError("adb isn't there")) }
-            let result = await run(adb, ["-s", device.id, "exec-out", "screencap", "-p"], timeout: 30)
-            guard result.ok, DeviceParsers.pngSize(result.output) != nil else {
-                return .failure(DeviceError("couldn't take a screenshot of \(device.name): \(result.problem)"))
+            var result = await run(adb, ["-s", device.id, "exec-out", "screencap", "-p"], timeout: 30)
+            if result.ok, !DeviceParsers.isCompletePNG(result.output) {
+                // A warning the device printed can come before the picture: again, with its errors kept out.
+                result = await run(adb, ["-s", device.id, "exec-out", "screencap -p 2>/dev/null"], timeout: 30)
+            }
+            guard result.ok, DeviceParsers.isCompletePNG(result.output) else {
+                let why = result.ok ? "what came back isn't a whole picture" : result.problem
+                return .failure(DeviceError("couldn't take a screenshot of \(device.name): \(why)"))
             }
             return .success(result.output)
         }

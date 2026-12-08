@@ -40,6 +40,8 @@ public enum DeviceCrashes {
     /// for anything that isn't an app crash (hangs, resource reports), or for a report from another simulator when
     /// `udid` is given.
     public static func ips(_ text: String, file: String? = nil, udid: String? = nil) -> DeviceCrash? {
+        // A report still being written doesn't end its JSON yet: it is read on a later look.
+        guard text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("}") else { return nil }
         guard let newline = text.firstIndex(of: "\n") else { return nil }
         let headerText = String(text[..<newline])
         let bodyText = String(text[text.index(after: newline)...])
@@ -49,8 +51,13 @@ public enum DeviceCrashes {
         guard bugType == "309" || bugType == "109" else { return nil }
         let body = (try? JSONSerialization.jsonObject(with: Data(bodyText.utf8))) as? [String: Any] ?? [:]
         if let udid {
-            let path = body["procPath"] as? String ?? ""
-            guard path.contains("/CoreSimulator/Devices/\(udid)/") else { return nil }
+            // The simulator's coalition names it; else the app's path does (in any case: ids are written both ways).
+            let id = udid.lowercased()
+            let coalition = (body["coalitionName"] as? String ?? "").lowercased()
+            let path = (body["procPath"] as? String ?? "").lowercased()
+            guard coalition == "com.apple.coresimulator.simdevice.\(id)" || path.contains("/coresimulator/devices/\(id)/") else {
+                return nil
+            }
         }
         let bundle = (header["bundleID"] as? String)
             ?? ((body["bundleInfo"] as? [String: Any])?["CFBundleIdentifier"] as? String)
