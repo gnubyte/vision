@@ -14,12 +14,11 @@ final class DeviceToolsTests: XCTestCase {
         init(allow: Bool) { self.allow = allow }
 
         var questions: [String] {
-            lock.lock(); defer { lock.unlock() }
-            return asked
+            lock.withLock { asked }
         }
 
         func ask(_ detail: String) -> Bool {
-            lock.lock(); asked.append(detail); lock.unlock()
+            lock.withLock { asked.append(detail) }
             return allow
         }
     }

@@ -23,12 +23,11 @@ final class BrowserToolTests: XCTestCase {
 
         /// The tools called, in order.
         var calls: [String] {
-            lock.lock(); defer { lock.unlock() }
-            return made
+            lock.withLock { made }
         }
 
         func call(_ call: BrowserCall) async -> BrowserResult {
-            lock.lock(); made.append(call.tool); lock.unlock()
+            lock.withLock { made.append(call.tool) }
             return answers[call.tool] ?? .ok("did \(call.tool)")
         }
 
@@ -44,12 +43,11 @@ final class BrowserToolTests: XCTestCase {
         init(allow: Bool) { self.allow = allow }
 
         var questions: [String] {
-            lock.lock(); defer { lock.unlock() }
-            return asked
+            lock.withLock { asked }
         }
 
         func ask(_ detail: String) -> Bool {
-            lock.lock(); asked.append(detail); lock.unlock()
+            lock.withLock { asked.append(detail) }
             return allow
         }
     }
