@@ -245,6 +245,7 @@ public struct AgentTool: ToolExecutor {
                                                  QueueAddTool.name, "goal_complete", "goal_blocked")
         if let allowed = definition.tools, !allowed.isEmpty { registry = registry.only(allowed) }
         if let denied = definition.disallowedTools, !denied.isEmpty { registry = registry.removing(denied) }
+        let screenTools = registry.names.contains("screenshot")
         registry = registry.mapping { WatchedTool(inner: $0, trace: trace) }
 
         let window = target.contextWindow ?? context.contextWindow
@@ -281,7 +282,7 @@ public struct AgentTool: ToolExecutor {
             registry: registry,
             systemPrompt: Self.subagentPrompt(workspace: context.workspace,
                                               permissionPreset: context.policy.preset,
-                                              definition: definition),
+                                              definition: definition, screenTools: screenTools),
             config: config,
             workspace: context.workspace,
             policy: context.policy,
@@ -329,7 +330,7 @@ public struct AgentTool: ToolExecutor {
     }
 
     static func subagentPrompt(workspace: URL, permissionPreset: PermissionPreset,
-                               definition: AgentDefinition? = nil) -> String {
+                               definition: AgentDefinition? = nil, screenTools: Bool = false) -> String {
         var text = """
         You are a focused subagent. Work autonomously: read and run tools as needed to answer \
         the task in the user message. Do not ask questions — make reasonable assumptions and \
@@ -339,6 +340,9 @@ public struct AgentTool: ToolExecutor {
         Permission preset: \(permissionPreset.rawValue). If a tool is denied, do not retry the \
         same action; note the limitation in your report instead.
         """
+        // The same rules as the chat's: keep at it until it is done, and (with the screen tools) how to look.
+        text += "\n\n" + WorkingRules.persistence
+        if screenTools { text += "\n\n" + WorkingRules.screen }
         if let prompt = definition?.prompt, !prompt.isEmpty { text += "\n\n" + prompt }
         return text
     }
