@@ -154,6 +154,34 @@ final class ConversationalTurnTests: XCTestCase {
         XCTAssertEqual(transport.imageLimit(for: route), 1)
     }
 
+    func testARoutesOwnPictureSettingWins() {
+        var route = ProviderProfile(kind: .openAICompat, name: "stub", baseURL: "http://stub.test/v1", model: "stub-model")
+        route.imagesPerRequest = 3
+        XCTAssertEqual(transport.imageLimit(for: route), 3, "N per request, whatever the app's setting")
+        config.maxImagesPerRequest = 1
+        XCTAssertEqual(transport.imageLimit(for: route), 3)
+        // A server that says it takes fewer still lowers it.
+        transport.learnImageLimit(2, routeID: route.routeID)
+        XCTAssertEqual(transport.imageLimit(for: route), 2)
+        // None: no pictures, and the model works from text.
+        route.imagesPerRequest = 0
+        XCTAssertEqual(transport.imageLimit(for: route), 0)
+        XCTAssertFalse(transport.visionOn(for: route))
+        // Auto, with a server that said it takes no pictures at all.
+        route.imagesPerRequest = nil
+        transport.learnImageLimit(0, routeID: route.routeID)
+        XCTAssertEqual(transport.imageLimit(for: route), 0)
+        XCTAssertFalse(transport.visionOn(for: route))
+    }
+
+    func testThePictureSettingBeforeAnythingIsLearned() {
+        XCTAssertEqual(AppTransport.imageSetting(route: nil, app: 8), 8)
+        XCTAssertEqual(AppTransport.imageSetting(route: nil, app: 0), 1, "Auto sends at least one")
+        XCTAssertEqual(AppTransport.imageSetting(route: 0, app: 8), 0)
+        XCTAssertEqual(AppTransport.imageSetting(route: 12, app: 8), 12)
+        XCTAssertEqual(AppTransport.imageSetting(route: -4, app: 8), 0)
+    }
+
     // MARK: The editor pane
 
     func testTheEditorPaneIsOptional() {

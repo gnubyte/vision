@@ -2828,30 +2828,39 @@ public final class AppTransport {
     /// Routes whose server rejected an image (learned at runtime).
     @ObservationIgnored private var noVisionRoutes: Set<String> = []
 
-    /// How many pictures a request to this route may carry: what its server said, else the setting.
+    /// How many pictures a request to this route may carry: the route's own "Images per request" (0 = none),
+    /// else the app's setting — either lowered to what its server said it takes.
     func imageLimit(for profile: ProviderProfile?) -> Int {
-        let setting = max(1, config.maxImagesPerRequest)
+        let setting = Self.imageSetting(route: profile?.imagesPerRequest, app: config.maxImagesPerRequest)
+        guard setting > 0 else { return 0 }
         guard let learned = profile.flatMap({ config.learnedImageLimits[$0.routeID] }) else { return setting }
         return min(setting, max(0, learned))
     }
 
-    /// A server refused a request for carrying too many pictures and the engine carried on with fewer: keep
-    /// the number for the route, and say so once in the chats that use it.
+    /// The picture limit before anything is learned: the route's own setting when it has one (0 = none), else the
+    /// app's (at least one).
+    nonisolated static func imageSetting(route: Int?, app: Int) -> Int {
+        if let route { return max(0, route) }
+        return max(1, app)
+    }
+
+    /// A server refused a request for carrying too many pictures (or any picture) and the engine carried on with
+    /// fewer: keep the number for the route, and say so once in the chats that use it.
     func learnImageLimit(_ limit: Int, routeID: String) {
         guard config.learnedImageLimits[routeID] != limit else { return }
         config.learnedImageLimits[routeID] = limit
         let name = routeID.split(separator: "|").last.map(String.init) ?? routeID
-        let text = limit > 0
-            ? "`\(name)` takes \(limit) picture\(limit == 1 ? "" : "s") per request. Vision keeps the newest in view and rolls older ones off — they stay on disk, and the model can ask to see one again."
-            : "`\(name)` refused pictures, so they are no longer sent to it."
+        let text = ImageLimit.notice(limit: limit, model: name)
         for vm in sessions where vm.running && engineKeys[vm.id]?.profile.routeID == routeID {
-            vm.note(text)
+            recordNote(text, in: vm)
         }
     }
 
     func visionOn(for profile: ProviderProfile?) -> Bool {
         guard let profile else { return true }
         if noVisionRoutes.contains(profile.routeID) { return false }
+        // Set to send no pictures, or its server said it takes none: the model works from text.
+        if imageLimit(for: profile) == 0 { return false }
         return profile.vision ?? true
     }
 

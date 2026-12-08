@@ -156,6 +156,7 @@ public enum ImageLimit {
     /// The limit a server's refusal names, when it names one:
     ///   vLLM            "At most 8 image(s) may be provided in one request."
     ///   older vLLM      "You set image=1 (or defaulted to 1) in `--limit-mm-per-prompt`, but found 3 items"
+    ///                   "You set image=2 (or defaulted to 2) in `--limit-mm-per-prompt`, but passed 5 image items"
     ///   hosted APIs     "Too many images: a maximum of 20 images is allowed" / "up to 10 images"
     public static func parse(_ text: String) -> Int? {
         let patterns = [
@@ -188,10 +189,31 @@ public enum ImageLimit {
                 "maximum", "limit"].contains { t.contains($0) }
     }
 
+    /// Whether a refusal says the model takes no pictures at all, whatever the number:
+    ///   llama.cpp       "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj"
+    ///   LM Studio       "Model does not support images. Please use a model that does."
+    ///   OpenAI          "Invalid content type. image_url is only supported by certain models."
+    ///   vLLM            "At most 0 image(s) may be provided in one prompt." (a text-only model)
+    public static func refusesPictures(_ text: String) -> Bool {
+        if parse(text) == 0 { return true }
+        let t = text.lowercased()
+        return [
+            "image input is not supported", "image inputs are not supported", "images are not supported",
+            "image is not supported", "does not support image", "doesn't support image", "do not support image",
+            "not support image input", "image_url is only supported", "image_url is not supported",
+            "image content is not supported", "vision is not supported", "does not support vision",
+            "multimodal input is not supported", "not a multimodal model", "not a vision model",
+        ].contains { t.contains($0) }
+    }
+
     /// The server refused a request that carried `sent` pictures: the limit to use from now on, or nil when the
-    /// refusal is about something else. With no number in it, half of what was sent (never below one).
+    /// refusal is about something else. With no number in it, half of what was sent (never below one). A server
+    /// that takes no pictures at all teaches 0.
     public static func learned(from error: Error, sent: Int) -> Int? {
-        guard sent > 0, let text = refusalText(error), isAboutImageCount(text) else { return nil }
+        guard sent > 0 else { return nil }
+        // llama.cpp without its projector answers 500 rather than 400: the wording is what counts here.
+        if let text = errorText(error), refusesPictures(text) { return 0 }
+        guard let text = refusalText(error), isAboutImageCount(text) else { return nil }
         if let stated = parse(text) { return stated < sent ? max(0, stated) : max(1, sent / 2) }
         return sent > 1 ? sent / 2 : nil
     }
@@ -205,6 +227,24 @@ public enum ImageLimit {
             return (400..<500).contains(status) ? message + "\n" + body : nil
         default: return nil
         }
+    }
+
+    /// The body of any error the server answered with (4xx or 5xx); nil for anything else.
+    static func errorText(_ error: Error) -> String? {
+        guard let error = error as? LLMError else { return nil }
+        switch error {
+        case .http(let code, let body): return (400..<600).contains(code) ? body : nil
+        case .rejected(let status, let message, let body, _):
+            return (400..<600).contains(status) ? message + "\n" + body : nil
+        default: return nil
+        }
+    }
+
+    /// The note a chat shows once when a route's server names its picture limit.
+    public static func notice(limit: Int, model: String) -> String {
+        limit > 0
+            ? "`\(model)` takes at most \(limit) picture\(limit == 1 ? "" : "s") per request. Vision keeps the newest in view and leaves older ones out — they stay on disk, and the model can ask to see one again."
+            : "`\(model)` doesn't take pictures, so they are no longer sent to it; the model works from text (screenshots become a note)."
     }
 }
 

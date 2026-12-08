@@ -177,6 +177,34 @@ final class VisionBudgetTests: XCTestCase {
         XCTAssertEqual(ImageLimit.learned(from: vllm, sent: 8), 4)
     }
 
+    func testVLLMsPassedItemsWordingTeachesTheLimit() {
+        let text = "You set image=2 (or defaulted to 2) in `--limit-mm-per-prompt`, but passed 5 image items in the same prompt."
+        XCTAssertEqual(ImageLimit.parse(text), 2)
+        XCTAssertEqual(ImageLimit.learned(from: LLMError.http(400, text), sent: 5), 2)
+    }
+
+    func testAServerThatTakesNoPicturesTeachesZero() {
+        // llama.cpp started without its projector answers 500 with this.
+        let llama = #"{"error":{"code":500,"message":"image input is not supported - hint: if this is unexpected, you may need to provide the mmproj","type":"server_error"}}"#
+        XCTAssertTrue(ImageLimit.refusesPictures(llama))
+        XCTAssertEqual(ImageLimit.learned(from: LLMError.http(500, llama), sent: 3), 0)
+        XCTAssertEqual(ImageLimit.learned(from: LLMError.http(400, llama), sent: 1), 0)
+        XCTAssertEqual(ImageLimit.learned(from: LLMError.http(400, "Model does not support images. Please use a model that does."), sent: 2), 0)
+        XCTAssertEqual(ImageLimit.learned(from: LLMError.http(400, "Invalid content type. image_url is only supported by certain models."), sent: 1), 0)
+        XCTAssertEqual(ImageLimit.learned(from: LLMError.http(400, "At most 0 image(s) may be provided in one prompt."), sent: 1), 0)
+        // Nothing was sent: nothing to learn.
+        XCTAssertNil(ImageLimit.learned(from: LLMError.http(500, llama), sent: 0))
+        // Other complaints are not about pictures.
+        XCTAssertFalse(ImageLimit.refusesPictures("This model does not support tools"))
+        XCTAssertNil(ImageLimit.learned(from: LLMError.http(400, "This model does not support tools"), sent: 2))
+    }
+
+    func testTheNoticeSaysWhatTheServerTakes() {
+        XCTAssertTrue(ImageLimit.notice(limit: 1, model: "qwen").contains("at most 1 picture per request"))
+        XCTAssertTrue(ImageLimit.notice(limit: 4, model: "qwen").contains("at most 4 pictures"))
+        XCTAssertTrue(ImageLimit.notice(limit: 0, model: "qwen").contains("doesn't take pictures"))
+    }
+
     func testOtherErrorsTeachNothing() {
         XCTAssertNil(ImageLimit.learned(from: LLMError.http(400, "context length exceeded"), sent: 5))
         XCTAssertNil(ImageLimit.learned(from: LLMError.http(503, "At most 8 image(s) may be provided"), sent: 9),

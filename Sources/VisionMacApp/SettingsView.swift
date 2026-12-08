@@ -341,6 +341,7 @@ struct ProviderEditor: View {
                     Text(detected ?? "Leave blank to auto-detect from the server (vLLM/SGLang report max_model_len). Only set it to force a smaller window.")
                         .font(.caption).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    imagesPerRequestRow
                     Picker("Default thinking", selection: $reasoning) {
                         Text("Server default").tag("")
                         ForEach(ThinkingLevel.allCases, id: \.self) { level in
@@ -392,6 +393,45 @@ struct ProviderEditor: View {
         }
         .frame(width: 480)
         .onAppear { apiKey = model.config.apiKey(for: original) }
+    }
+
+    /// The choices the "Images per request" menu offers: Auto (-1), none (0), and counts — the stored one too.
+    static func imageChoices(including current: Int?) -> [Int] {
+        var choices = [-1, 0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 32]
+        if let current, current > 0, !choices.contains(current) {
+            choices.append(current)
+            choices.sort()
+        }
+        return choices
+    }
+
+    /// "Images per request": Auto, none, or a number — and what the server said, when it said something.
+    @ViewBuilder
+    private var imagesPerRequestRow: some View {
+        Picker("Images per request", selection: Binding(
+            get: { draft.imagesPerRequest ?? -1 },
+            set: { draft.imagesPerRequest = $0 < 0 ? nil : $0 })) {
+            ForEach(Self.imageChoices(including: draft.imagesPerRequest), id: \.self) { count in
+                switch count {
+                case -1: Text("Auto").tag(count)
+                case 0: Text("None (text only)").tag(count)
+                default: Text("\(count)").tag(count)
+                }
+            }
+        }
+        let learned = model.config.learnedImageLimits[original.routeID]
+        if let learned {
+            LabeledContent("The server said") {
+                HStack {
+                    Text(learned == 0 ? "no pictures" : "at most \(learned)")
+                        .foregroundStyle(.secondary)
+                    Button("Forget") { model.config.learnedImageLimits[original.routeID] = nil }
+                }
+            }
+        }
+        Text("Auto sends up to \(model.config.maxImagesPerRequest) (General settings) and learns a lower limit the first time the server refuses a request for its pictures — vLLM's --limit-mm-per-prompt, llama.cpp without its projector, SGLang. None sends text only; screenshots become a note.")
+            .font(.caption).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// The self-signed certificate this route trusts, with a way to forget it — or, when the server showed one
@@ -485,6 +525,12 @@ struct ProviderEditor: View {
             .reduce(into: [String: String]()) { $0[$1.key] = $1.value }
         profile.customHeaders = headers.isEmpty ? nil : headers
         profile.reasoningEffort = reasoning.isEmpty ? nil : reasoning
+        // A new picture setting starts over: what the server said before (perhaps under another launch flag)
+        // no longer holds it down.
+        if profile.imagesPerRequest != original.imagesPerRequest {
+            config.learnedImageLimits[original.routeID] = nil
+            config.learnedImageLimits[profile.routeID] = nil
+        }
         // A new address may change what "private" means for this route (see `AppConfig.privacy(after:was:)`).
         profile.isPrivate = AppConfig.privacy(after: profile, was: original)
 
