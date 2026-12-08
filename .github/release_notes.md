@@ -9,6 +9,35 @@ prompt on first launch — right-click the app and choose **Open**, or run:
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.21.0 — talk to the agent while it works, earlier prompts on a key, a new look
+
+- **Send while the agent works.** ↩ while a turn runs sends into it: the agent
+  reads the message at its next step (after the step it is on) and changes
+  course. The bubble says "Sent while working — read at the agent's next step",
+  then "Read by the agent". A message that arrives as the answer is being
+  written keeps the turn going; one sent to a `/goal` outranks the round's
+  verdict. If the turn ends by itself first, the message goes as the next
+  prompt; after Stop it comes back to the box.
+- **Earlier prompts on a key.** ⌃↑ / ⌃↓ (or ⌥⌘↑ / ⌥⌘↓) in the composer walk
+  this chat's prompts, then the other chats', newest first. Past the newest,
+  what you were typing comes back; typing over a recalled prompt keeps it.
+  (macOS gives ⌃↑ / ⌃↓ to Mission Control by default — use ⌥⌘↑ / ⌥⌘↓, or turn
+  those off in System Settings ▸ Keyboard ▸ Keyboard Shortcuts.)
+- **A context meter.** The composer shows a ring, the percentage used and
+  "41K / 256K"; amber from 70%, red from 90%. Its tooltip has the exact figures
+  and where the window size came from. llama.cpp's served window (`n_ctx`) is
+  read instead of the model's training length, and Qwen 4 models are known to
+  be 256K.
+- **A calmer look.** A warm palette and accent, a centred transcript, your
+  messages in soft bubbles on the right, replies as plain text, and a large
+  rounded composer with a round send button that becomes Stop. Code mode opens
+  on the conversation; the tree (⌘B), editor (⌥⌘E) and terminal (⌃`) are a key
+  away.
+- **A VS Code layout** (⌥⌘L, the toolbar's layout button, or **View ▸ VS Code
+  Layout**; remembered): activity bar, explorer, tabbed editor, terminal panel,
+  the agent on the right, and a status bar with the folder, branch, Ln/Col,
+  model and context.
+
 ## What's new in 0.20.0 — pictures that fit, plain answers, an optional editor, Vision for iPhone
 
 - **Pictures roll off instead of sticking the chat.** A request carries at most

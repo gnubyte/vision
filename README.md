@@ -422,6 +422,46 @@ see on the screen. The separate look at a picture and several of the rules below
 - **Deleting a chat asks first** (and offers Archive); a chat waiting for permission shows a shield in the
   sidebar; the transcript follows new output only while you are at the bottom.
 
+### Since 0.21
+
+- **Send while the agent works** (0.21). The composer stays open while a turn runs, and ↩ sends into it: the
+  agent reads the message at its next step — after every tool call of the step it is on has its answer — and
+  takes it as the user changing course. The bubble stays at the bottom with "Sent while working — read at the
+  agent's next step" and becomes "Read by the agent" when it is; several sent in one step go as one message. A
+  message that arrives while the final answer is being written keeps the turn going for another step, and
+  one sent to a `/goal` outranks that round's verdict (the goal goes another round, which reads it first). If
+  the turn ends by itself before reading it, it goes as the next prompt; after **Stop** (or an error) it comes
+  back to the box. The model reads it wrapped in a short note saying it arrived mid-task; the transcript, on
+  screen and on disk, shows your words. Task-queue runs and compaction don't take messages; the box says so.
+  (The core's `SteeringInbox`; Vision for iPhone streams the model without the agent loop, so it doesn't apply
+  there.)
+- **Earlier prompts on a key** (0.21). In the composer **⌃↑** / **⌃↓** — or **⌥⌘↑** / **⌥⌘↓** — walk the
+  prompts sent before: this chat's first, then every other chat's, newest first, each text once. Past the
+  newest, what you were typing comes back; typing over a recalled prompt ends the walk and keeps it. A line
+  over the box says where you are ("Earlier prompt 3 of 41"). macOS gives ⌃↑ / ⌃↓ to Mission Control by
+  default: use ⌥⌘↑ / ⌥⌘↓, or turn those off in **System Settings ▸ Keyboard ▸ Keyboard Shortcuts ▸ Mission
+  Control**.
+- **A context meter** (0.21). The composer's gauge is a ring with the percentage used and "41K / 256K" beside
+  it — the accent while there is room, amber from 70%, red from 90%. The tooltip has the exact token counts,
+  what is left, where the window size came from (set in Settings, reported by the server, the built-in table,
+  or a default) and when auto-compaction starts. It follows a model switch and a newly learned window at once.
+  A llama.cpp server's window is now read from what it serves (`meta.n_ctx`, e.g. 262,144 on a Spark) rather
+  than the model's training length, and Qwen 4 models (`qwen4…`) are known to be 256K, like Qwen 3.8.
+- **A calmer look** (0.21). A warm palette — paper-white in light (#FAF9F5), warm charcoal in dark (#262624,
+  #30302E) — with a terracotta accent (#D97757). The transcript is centred; your messages are soft bubbles on
+  the right, replies are plain text with no marker column; the composer is a large rounded card with the
+  prompt on top, a row inside for attachments, permissions, model, thinking, skills and the context meter,
+  and a round send button that becomes **Stop** while the agent works (with **Send** beside it once you have
+  typed something). Code mode now opens on the conversation alone: the file tree (**⌘B**), the editor
+  (**⌥⌘E**, or open a file) and the terminal (**⌃`**) are a key away, and each project still remembers its
+  own.
+- **A VS Code layout** (0.21). **⌥⌘L**, the toolbar's layout button or **View ▸ VS Code Layout** switches code
+  mode to the arrangement VS Code users know: an activity bar (explorer, agent, terminal, prompt history,
+  settings), the explorer, the tabbed editor with the terminal panel under it, the agent as a panel on the
+  right, and a status bar with the folder, the branch (the chat's worktree branch, or the project's), the
+  caret's line and column, the file's language, the model and the context meter. The choice is remembered;
+  the same keys switch back to the chat-first layout.
+
 ### Since 0.20
 
 - **Pictures that fit the model** (0.20). A vision model takes only so many pictures in one request — a
@@ -498,13 +538,16 @@ see on the screen. The separate look at a picture and several of the rules below
 
 ## Code mode
 
-**⌘2** switches the window from chat to a VS Code-shaped workspace, with the agent in the panel:
+**⌘2** switches the window to code mode. It opens on the conversation; the tree (**⌘B**), the editor
+(**⌥⌘E**) and the terminal (**⌃`**) come in beside it when wanted. **⌥⌘L** (or **View ▸ VS Code Layout**)
+switches to a VS Code-shaped workspace instead — activity bar, explorer, tabbed editor, terminal panel, the
+agent as a panel on the right, and a status bar (folder, branch, Ln/Col, model, context) — and is remembered:
 
 - **Project tree** — lazy, filterable, FSEvents-backed. New files from a build or from the agent show
   up without a refresh. Right-click for reveal, rename, new file/folder, trash, open a terminal here,
   or drop the path into the chat composer as `@path`.
-- **Editor** — optional: shown while a file is open, hidden when none is, and toggled with the toolbar's
-  editor button or **⌥⌘E** (opening a file from the tree brings it back). Tabbed `NSTextView` with a line-number gutter, soft tabs, indent-preserving newlines,
+- **Editor** — optional: hidden until you open a file, and toggled with the toolbar's editor button or
+  **⌥⌘E** (opening a file from the tree brings it back). Tabbed `NSTextView` with a line-number gutter, soft tabs, indent-preserving newlines,
   find bar, and a syntax highlighter covering the usual languages. Highlighting is scoped to the
   visible range, so a 20 000-line file opens as fast as a short one.
 - **Live reload** — when the agent rewrites a file you have open, a clean buffer just follows it. A
@@ -523,8 +566,10 @@ between the text that preceded it and the text that followed, expandable to its 
 renders with headings, fenced code (with copy), lists, task lists, quotes, and tables, including an
 unterminated fence while a response is still streaming.
 
-The composer sends on ↩ and inserts a newline on ⇧↩. The **+** menu attaches an image or a file.
-Files the turn touched appear as chips that jump straight to the editor.
+The composer sends on ↩ and inserts a newline on ⇧↩; while the agent works, ↩ sends into the running turn
+(the agent reads it at its next step). **⌃↑** / **⌃↓** (or **⌥⌘↑** / **⌥⌘↓**) bring back earlier prompts —
+this chat's, then the other chats'. The **+** menu attaches an image or a file. The ring at the right of the
+composer is the context window in use. Files the turn touched appear as chips that jump straight to the editor.
 
 ### Chats without a project
 
