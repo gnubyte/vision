@@ -120,6 +120,81 @@ public struct PromptHistoryRecord: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+// MARK: - Recalling a prompt into the composer
+
+/// Earlier prompts, stepped through from the composer (⌃↑ / ⌃↓, or ⌥⌘↑ / ⌥⌘↓ where Mission Control has ⌃↑) the way
+/// a shell walks its history: newest first going up — this chat's prompts, then other chats' recent ones — and past
+/// the newest the draft that was there before comes back. Typing ends the walk: what is in the box is the new draft.
+public struct PromptRecall: Equatable, Sendable {
+    /// The prompts, newest first, each text once.
+    public private(set) var items: [String]
+    /// Which item is in the box (0 = the newest); nil while not walking the history.
+    public private(set) var position: Int?
+    /// What was in the box when the walk began; it comes back past the newest.
+    public private(set) var draft = ""
+
+    public init(items: [String] = []) {
+        self.items = items
+    }
+
+    /// The candidates in the order they are walked: `chat` (this chat's, newest first), then `others` (other chats',
+    /// newest first). Blank texts go, and a text seen before is not repeated.
+    public static func candidates(chat: [String], others: [String], limit: Int = 300) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for text in chat + others {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            out.append(trimmed)
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    public var isBrowsing: Bool { position != nil }
+
+    /// The text the walk has in the box now (nil while not walking).
+    public var shown: String? { position.map { items[$0] } }
+
+    /// One step older (up). Returns the text to put in the box, or nil when there is nothing older (the box stays).
+    public mutating func older(current: String) -> String? {
+        guard !items.isEmpty else { return nil }
+        guard let position else {
+            draft = current
+            // The newest prompt is what is already in the box: start one further back.
+            let start = items[0] == current.trimmingCharacters(in: .whitespacesAndNewlines) && items.count > 1 ? 1 : 0
+            self.position = start
+            return items[start]
+        }
+        guard position + 1 < items.count else { return nil }
+        self.position = position + 1
+        return items[position + 1]
+    }
+
+    /// One step newer (down). Past the newest the walk ends and the draft comes back. Nil when not walking.
+    public mutating func newer() -> String? {
+        guard let position else { return nil }
+        if position == 0 {
+            self.position = nil
+            return draft
+        }
+        self.position = position - 1
+        return items[position - 1]
+    }
+
+    /// The box was edited (or sent): the walk is over, and what is there stays.
+    public mutating func end() {
+        position = nil
+        draft = ""
+    }
+
+    /// New candidates (another chat, a prompt sent). Ends any walk.
+    public mutating func reset(items: [String]) {
+        self.items = items
+        end()
+    }
+}
+
 // MARK: - Reading the history: order, and getting it out
 
 /// The order a list of prompts is shown or exported in.

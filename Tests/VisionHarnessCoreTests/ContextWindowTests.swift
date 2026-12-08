@@ -26,6 +26,30 @@ final class ContextWindowTests: XCTestCase {
         XCTAssertEqual(FallbackContextWindow.limit(for: "qwen3:60b"), 32_768)
     }
 
+    func testQwen4IsA256kWindowNotTheDefault() {
+        // Qwen 4 35B-A3B on the Spark: 256K native on every engine the Swapper runs it with. Before this entry an
+        // unreported window fell to the 32K default.
+        XCTAssertEqual(FallbackContextWindow.limit(for: "qwen4-35b-a3b"), 262_144)
+        XCTAssertEqual(FallbackContextWindow.limit(for: "Qwen/Qwen4-35B-A3B-FP8"), 262_144)
+        XCTAssertEqual(FallbackContextWindow.limit(for: "qwen4:35b"), 262_144)
+        // Qwen3 keeps its own figure.
+        XCTAssertEqual(FallbackContextWindow.limit(for: "qwen3-30b-a3b"), 32_768)
+    }
+
+    func testLlamaCppOnTheSparkReportsItsServedWindow() throws {
+        // What the Spark's llama.cpp serve of qwen4-35b-a3b answered on /v1/models (2026-12-08): n_ctx is the 256K it
+        // serves, n_ctx_train the 1M it was trained to.
+        let json = #"""
+            {"id":"qwen4-35b-a3b","aliases":["qwen4-35b-a3b"],"object":"model","owned_by":"llamacpp",
+             "meta":{"vocab_type":2,"n_vocab":248320,"n_ctx":262144,"n_ctx_train":1048576,"n_embd":2048}}
+            """#
+        let entry = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        XCTAssertEqual(OpenAIClient.contextWindow(from: entry), 262_144)
+        // Only the trained figure: not a window the server has room for.
+        XCTAssertNil(OpenAIClient.contextWindow(from: ["meta": ["n_ctx_train": 1_048_576]]))
+        XCTAssertNil(OpenAIClient.contextWindow(from: ["meta": ["n_ctx": 0]]))
+    }
+
     func testMatchesModelToleratesVendorAndTags() {
         XCTAssertTrue(OpenAIClient.matchesModel("qwen3:8b", "qwen3:8b"))
         XCTAssertTrue(OpenAIClient.matchesModel("meta-llama/Llama-3.3-70B-Instruct",

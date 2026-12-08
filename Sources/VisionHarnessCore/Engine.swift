@@ -34,6 +34,9 @@ public enum EngineEvent: Sendable {
     case retrying(attempt: Int, delay: TimeInterval, reason: String)
     /// A model call succeeded after `attempts` failed tries.
     case recovered(attempts: Int)
+    /// Messages the user sent mid-run reached the model (see `SteeringInbox`), oldest first. They went as one
+    /// user message.
+    case steered([SteerMessage])
 }
 
 /// Everything a run returns to its caller.
@@ -238,6 +241,9 @@ public struct Engine: Sendable {
     public let agentTypes: AgentCatalog?
     /// What this chat's agent has read and written (persists across engine rebuilds when the host passes one in).
     public let fileLedger: FileLedger
+    /// Messages the user sends while this engine runs: read before each model call, so the model can change course
+    /// mid-run instead of the message waiting for the run to end. Nil: no steering.
+    public let steering: SteeringInbox?
 
     public init(client: any LLMClient,
                 registry: ToolRegistry,
@@ -256,8 +262,10 @@ public struct Engine: Sendable {
                 fleet: AgentFleet? = nil,
                 roster: AgentRoster? = nil,
                 agentTypes: AgentCatalog? = nil,
-                fileLedger: FileLedger = FileLedger()) {
+                fileLedger: FileLedger = FileLedger(),
+                steering: SteeringInbox? = nil) {
         self.fileLedger = fileLedger
+        self.steering = steering
         self.client = client
         self.registry = registry
         self.systemPrompt = systemPrompt
@@ -368,8 +376,23 @@ public struct Engine: Sendable {
                         unattended: config.unattended, fileLedger: fileLedger)
         }
 
+        // What the user sent while the run works joins the conversation here, between steps — never between a tool
+        // call and its result: every call of the previous step has its answer by now.
+        func deliverSteering() {
+            guard let inbox = steering, inbox.hasWaiting else { return }
+            let taken = inbox.deliver()
+            guard !taken.isEmpty else { return }
+            messages.append(steeringMessage(for: taken))
+            // A new instruction is progress: the same call failing before it is not "again" after it.
+            repeatedFailure = ""
+            repeatedFailures = 0
+            progress?.update(messages)
+            sink(.steered(taken))
+        }
+
         for iteration in 0..<config.maxIterations {
             if Task.isCancelled { throw CancellationError() }
+            deliverSteering()
 
             // -- Model turn (retried while the server is unavailable) --
             var text = ""
@@ -561,6 +584,9 @@ public struct Engine: Sendable {
                     progress?.update(messages)
                     continue
                 }
+                // The user wrote while this answer streamed: answer that too before the run ends. (Not on the last
+                // step the budget allows: the message then waits for the caller, who sends it as the next turn.)
+                if steering?.hasWaiting == true, iteration + 1 < config.maxIterations { continue }
                 sink(.finished(usage: usage))
                 return RunResult(messages: messages, usage: usage, deniedCount: denied,
                                  finalText: finalText, lastPromptTokens: lastPromptTokens,
@@ -727,6 +753,21 @@ public struct Engine: Sendable {
         return RunResult(messages: messages, usage: usage, deniedCount: denied,
                          finalText: finalText, lastPromptTokens: lastPromptTokens,
                          hitIterationLimit: true, lastReplyText: lastReplyText)
+    }
+
+    /// One user message for the steering messages taken at a step: their words wrapped (see `SteeringInbox.wrap`),
+    /// their attachments made ready the way the run's own prompt's are (files to text, pictures scaled).
+    private func steeringMessage(for taken: [SteerMessage]) -> LLMMessage {
+        let words = taken.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let attachments = taken.flatMap(\.attachments)
+        guard !attachments.isEmpty else { return .user(SteeringInbox.wrap([words])) }
+        let digest = config.nativeFileAttachments
+            ? AttachmentDigest.Result(text: words, attachments: attachments.map {
+                $0.kind == .image ? AttachmentDigest.downscaled($0, longEdge: 1_568) : $0 })
+            : AttachmentDigest.prepare(text: words, attachments: attachments,
+                                       options: .init(vision: config.visionEnabled))
+        return .user(SteeringInbox.wrap([digest.text]),
+                     attachments: digest.attachments.isEmpty ? nil : digest.attachments)
     }
 
     private static let wrapUpNotice =

@@ -274,6 +274,10 @@ public struct OpenAIClient: LLMClient {
         if let v = entry["context_len"] as? Int, v > 0 { return v }             // SGLang (echoed on /models)
         if let v = entry["max_context_len"] as? Int, v > 0 { return v }         // SGLang
         if let v = entry["max_model_len"] as? Int, v > 0 { return v }           // vLLM / SGLang / llama.cpp
+        // llama.cpp's own `/v1/models` entry: `meta.n_ctx` is the window it serves (`--ctx-size`). Not
+        // `meta.n_ctx_train` — what the model was trained to, which the server may not have room for (the Spark's
+        // qwen4-35b-a3b serve says n_ctx 262144, n_ctx_train 1048576).
+        if let meta = entry["meta"] as? [String: Any], let v = meta["n_ctx"] as? Int, v > 0 { return v }
         // Not `max_total_tokens`: that is SGLang's KV-pool size, not a window.
         return nil
     }
@@ -794,6 +798,9 @@ public enum FallbackContextWindow {
         // replaces this with the served figure (e.g. 1M under YaRN).
         ("qwen3.5", 262_144), ("qwen3.6", 262_144), ("qwen3.7", 262_144), ("qwen3.8", 262_144),
         ("qwen3.9", 262_144), ("qwen3-next", 262_144), ("qwen3-coder", 262_144),
+        // Qwen4 (qwen4-35b-a3b and its family): 256K native, as the Spark Swapper serves it on every engine (vLLM,
+        // SGLang, llama.cpp); the probe reports a YaRN-stretched window when one is configured.
+        ("qwen4", 262_144), ("qwen-4", 262_144),
         ("qwen3", 32_768), ("qwen2.5", 32_768), ("qwen2-72b", 131_072),
         ("deepseek-r1", 65_536), ("deepseek-v3", 131_072), ("deepseek", 65_536),
         ("gpt-4o", 128_000), ("gpt-4.1", 1_048_576), ("gpt-4", 128_000),
