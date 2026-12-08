@@ -99,6 +99,14 @@ public final class AppTransport {
     @ObservationIgnored private var gates: [String: (cont: CheckedContinuation<Bool, Never>, sessionID: String)] = [:]
     /// Screen/computer approvals per chat, kept across engine rebuilds.
     @ObservationIgnored private var computerGrants: [String: ComputerGrants] = [:]
+    /// The iOS simulators, Android emulators and phones the device tools and the Device pane use: one for the app.
+    public let deviceHub = DeviceHub()
+    /// Per chat, what the user allowed the device tools (a phone, acting in Plan mode, the Simulator window).
+    @ObservationIgnored private var deviceGrants: [String: DeviceGrants] = [:]
+    /// While the Device pane is open, every chat gets the device tools (as a phone app's project does).
+    @ObservationIgnored public var devicePaneOpen = false
+    /// The phone apps found in each workspace folder, and when (looked for again after a minute).
+    @ObservationIgnored private var mobileProjectCache: [String: (at: Date, projects: [MobileProject])] = [:]
     @ObservationIgnored private var fileLedgers: [String: FileLedger] = [:]
     /// Messages sent into a running turn, per chat (see `steer`).
     @ObservationIgnored private var steeringInboxes: [String: SteeringInbox] = [:]
@@ -206,6 +214,8 @@ public final class AppTransport {
         var agentSkills = false
         /// How many pictures a request to this route may carry (the setting, or what the server said).
         var imageLimit = ImageBudget.defaultMaxImages
+        /// The device tools and what the prompt says about testing on a device (nil = none for this chat).
+        var devices: String? = nil
     }
 
     /// Everything about skills one turn needs: what exists, what's on, and the prompt text.
@@ -431,6 +441,7 @@ public final class AppTransport {
         engines[id] = nil
         engineKeys[id] = nil
         computerGrants[id] = nil
+        deviceGrants[id] = nil
         fileLedgers[id] = nil
         vaultGrants[id] = nil
         backgroundPools.removeValue(forKey: id)?.stopAll()
@@ -1150,6 +1161,9 @@ public final class AppTransport {
         // spelled out for smaller ones (see `WorkingRules`).
         prompt += "\n\n" + WorkingRules.persistence
         if config.computerToolsEnabled { prompt += "\n\n" + WorkingRules.screen }
+        // A phone app's project, or the Device pane open: the device tools, and how to test on a device.
+        let devices = deviceBlock(for: vm)
+        if let devices { prompt += "\n\n" + devices }
         systemPrompts[sessionID] = prompt
 
         let builtins = ToolRegistry.standard(agents: agentCatalog(for: vm), servers: servers.isEmpty ? nil : servers)
@@ -1227,6 +1241,10 @@ public final class AppTransport {
         // each first use in a chat still asks (Engine.computerGate).
         if config.computerToolsEnabled {
             extra.append(contentsOf: ToolRegistry.machineTools())
+        }
+        // The iOS Simulator and Android emulators and phones (see `deviceBlock`).
+        if devices != nil {
+            extra.append(contentsOf: ToolRegistry.deviceTools(hub: deviceHub, grants: deviceGrants(for: sessionID)))
         }
         let registry = builtins.adding(extra)
 
@@ -1525,6 +1543,32 @@ public final class AppTransport {
         let fresh = ComputerGrants()
         computerGrants[sessionID] = fresh
         return fresh
+    }
+
+    private func deviceGrants(for sessionID: String) -> DeviceGrants {
+        if let existing = deviceGrants[sessionID] { return existing }
+        let fresh = DeviceGrants()
+        deviceGrants[sessionID] = fresh
+        return fresh
+    }
+
+    // MARK: - Devices
+
+    /// The phone apps in a chat's project (none for a chat without one, or an Agent thread).
+    func mobileProjects(for vm: SessionVM) -> [MobileProject] {
+        guard !vm.isAgent, let root = vm.workspaceURL else { return [] }
+        let key = root.standardizedFileURL.path
+        if let cached = mobileProjectCache[key], Date().timeIntervalSince(cached.at) < 60 { return cached.projects }
+        let found = MobileProjects.detect(root)
+        mobileProjectCache[key] = (Date(), found)
+        return found
+    }
+
+    /// What the prompt says about testing on a device, when the chat has the device tools: its project is a phone
+    /// app, or the Device pane is open. Nil otherwise.
+    func deviceBlock(for vm: SessionVM) -> String? {
+        if let block = DeviceRules.block(for: mobileProjects(for: vm)) { return block }
+        return devicePaneOpen ? DeviceRules.header + "\n" + DeviceRules.steps : nil
     }
 
     /// Bridge `Engine.permissionGate` to the UI: publish the gate on the
@@ -2619,7 +2663,8 @@ public final class AppTransport {
                             vision: visionOn(for: profile), vault: vault.revision, agents: agentsStamp(for: vm),
                             backups: backups, servers: subagentServerEntries, unattended: unattended,
                             folders: vm.additionalFolders, agentMode: vm.isAgent,
-                            agentSkills: config.agentSavesSkills, imageLimit: imageLimit(for: profile))
+                            agentSkills: config.agentSavesSkills, imageLimit: imageLimit(for: profile),
+                            devices: deviceBlock(for: vm))
         if let previous = engineKeys[sessionID], previous.profile.model != profile.model {
             vm.note("The server is now serving `\(profile.model)` (was `\(previous.profile.model)`) — switched to it, \(window.formatted())-token window.")
         }

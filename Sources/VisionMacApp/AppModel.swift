@@ -82,6 +82,9 @@ final class AppModel {
     var showMemoryAndSkills = false
     /// The task-queue side panel.
     var showQueuePanel = false
+    /// The Device pane (⇧⌘D): a simulator's, emulator's or phone's screen beside the work. While it is open, every
+    /// chat has the device tools.
+    var showDevicePane = false
     /// The credential vault window.
     var showVault = false
     /// The durable prompt-history viewer (all modes).
@@ -283,6 +286,13 @@ final class AppModel {
                 if config.planPanelOpen { showQueuePanel = false }
             }
         }
+    }
+
+    /// Show or hide the Device pane; the device tools come and go with it (for a chat whose project isn't a phone
+    /// app, which has them anyway).
+    func toggleDevicePane() {
+        withAnimation(.easeInOut(duration: 0.18)) { showDevicePane.toggle() }
+        transport.devicePaneOpen = showDevicePane
     }
 
     /// Show or hide code mode's editor pane (the toolbar's editor button, ⌥⌘E).

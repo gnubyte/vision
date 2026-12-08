@@ -2,8 +2,8 @@ import XCTest
 @testable import VisionMacApp
 @testable import VisionHarnessCore
 
-/// Per-chat folders, Agent mode, worktree chats and the archive, through the
-/// real transport and engine against a fake model server.
+/// Per-chat folders, Agent mode, worktree chats, the archive and the device block, through
+/// the real transport and engine against a fake model server.
 @MainActor
 final class AgentModeHostTests: XCTestCase {
     private var dir: URL!
@@ -69,6 +69,41 @@ final class AgentModeHostTests: XCTestCase {
 
     private func systemPrompt(of seen: SeenRequest) -> String {
         seen.messages.first { $0["role"] == "system" }?["content"] ?? ""
+    }
+
+    // MARK: Devices
+
+    func testAPhoneAppsChatIsToldHowToTestOnADevice() async throws {
+        let app = folder("todo")
+        let pubspec = ["name: todo", "dependencies:", "  flutter:", "    sdk: flutter", "flutter:", "  uses-material-design: true"]
+        try pubspec.joined(separator: "\n")
+            .write(to: app.appendingPathComponent("pubspec.yaml"), atomically: true, encoding: .utf8)
+        FakeModelServer.reset { _, _ in .text("Finished.") }
+
+        let phone = transport.newSession(cwd: app.path)
+        try await send("one", in: phone)
+        let prompt = systemPrompt(of: FakeModelServer.seen.last!)
+        XCTAssertTrue(prompt.contains(DeviceRules.header))
+        XCTAssertTrue(prompt.contains("This workspace is a Flutter app"))
+        XCTAssertTrue(prompt.contains("flutter build apk --debug"))
+
+        let plain = transport.newSession(cwd: folder("alpha").path)
+        try await send("two", in: plain)
+        XCTAssertFalse(systemPrompt(of: FakeModelServer.seen.last!).contains(DeviceRules.header))
+    }
+
+    func testOpeningTheDevicePaneGivesAChatTheDeviceSteps() async throws {
+        FakeModelServer.reset { _, _ in .text("Finished.") }
+        let vm = transport.newSession(cwd: folder("alpha").path)
+        XCTAssertNil(transport.deviceBlock(for: vm))
+        try await send("one", in: vm)
+        XCTAssertFalse(systemPrompt(of: FakeModelServer.seen.last!).contains(DeviceRules.header))
+
+        transport.devicePaneOpen = true
+        defer { transport.devicePaneOpen = false }
+        XCTAssertEqual(transport.deviceBlock(for: vm), DeviceRules.header + "\n" + DeviceRules.steps)
+        try await send("two", in: vm)
+        XCTAssertTrue(systemPrompt(of: FakeModelServer.seen.last!).contains(DeviceRules.steps))
     }
 
     // MARK: Folders

@@ -214,6 +214,8 @@ struct AppCommands: Commands {
             Divider()
             Button(model.config.planPanelOpen ? "Hide Plan" : "Show Plan") { model.togglePlan() }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
+            Button(model.showDevicePane ? "Hide Device" : "Show Device") { model.toggleDevicePane() }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
             Button("Toggle File Tree") { model.code.showTree.toggle() }
                 .keyboardShortcut("b", modifiers: .command)
             Button("Toggle Editor") {
@@ -266,12 +268,20 @@ struct RootView: View {
                 let planOpen = model.config.planPanelOpen && !model.showQueuePanel
                 // Beside the work when there is room for both; over it when the window is too small — never
                 // squeezing the chat until its edges are cut off.
-                let beside = planOpen && Self.planFitsBeside(width: proxy.size.width,
+                let deviceWidth: CGFloat = model.showDevicePane ? DevicePane.width + 1 : 0
+                let beside = planOpen && Self.planFitsBeside(width: proxy.size.width - deviceWidth,
                                                              planWidth: model.config.planPanelWidth,
                                                              codeMode: model.mode == .code)
                 HStack(spacing: 0) {
                     detail
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if model.showDevicePane {
+                        Rectangle()
+                            .fill(Theme.hairline)
+                            .frame(width: 1)
+                        DevicePane()
+                            .transition(.move(edge: .trailing))
+                    }
                     if beside {
                         PlanPanelColumn()
                             .transition(.move(edge: .trailing))
@@ -483,6 +493,16 @@ struct RootView: View {
             .help(model.config.windowLayout == .vscode
                   ? "Back to the chat-first layout: the conversation, with the tree, editor and terminal a key away (⌥⌘L)"
                   : "VS Code layout: explorer, tabbed editor, terminal panel, the agent on the right, a status bar (⌥⌘L)")
+        }
+
+        ToolbarItem {
+            Button {
+                model.toggleDevicePane()
+            } label: {
+                Label("Device", systemImage: "iphone")
+            }
+            .help(model.showDevicePane ? "Hide the Device pane (⇧⌘D)"
+                  : "Show the Device pane (⇧⌘D): an iOS simulator's or Android device's screen, live — click it to tap")
         }
 
         ToolbarItem {
