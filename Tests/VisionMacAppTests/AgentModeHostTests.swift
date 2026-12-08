@@ -45,9 +45,10 @@ final class AgentModeHostTests: XCTestCase {
     }
 
     /// Send, and wait for the turn to finish with the marker word.
-    private func send(_ text: String, in vm: SessionVM, until reply: String = "Finished.") async throws {
+    private func send(_ text: String, in vm: SessionVM, folders: [String] = [],
+                      until reply: String = "Finished.") async throws {
         let before = vm.entries.filter { $0.message?.role == .assistant && $0.message?.text.contains(reply) == true }.count
-        transport.send(text, sessionID: vm.id)
+        transport.send(text, sessionID: vm.id, folders: folders)
         let deadline = Date().addingTimeInterval(20)
         while vm.running || vm.entries.filter({ $0.message?.role == .assistant && $0.message?.text.contains(reply) == true }).count == before {
             if Date() > deadline { XCTFail("timed out; gates: \(vm.pendingGates) running: \(vm.running) tools: \(vm.entries.compactMap(\.tool).map { "\($0.name) ok=\(String(describing: $0.isOk)) \($0.output ?? "")" }) texts: \(vm.entries.compactMap { $0.message?.text })"); return }
@@ -111,6 +112,56 @@ final class AgentModeHostTests: XCTestCase {
         try await send("two", in: vm)
         XCTAssertFalse(systemPrompt(of: FakeModelServer.seen.last!).contains("THE-BETA-RULE"))
         XCTAssertEqual(transport.log.session(vm.id)?.additionalFolders, [])
+    }
+
+    func testFolderChipsJoinTheChatAndTheMessageNamesThem() async throws {
+        let extra = folder("beta")
+        try "THE-BETA-RULE".write(to: extra.appendingPathComponent("AGENTS.md"), atomically: true, encoding: .utf8)
+        FakeModelServer.reset { _, _ in .text("Finished.") }
+        let vm = transport.newSession(cwd: folder("alpha").path)
+
+        try await send("Merge the two", in: vm, folders: [extra.path])
+        XCTAssertEqual(vm.additionalFolders, [extra.path])
+        XCTAssertEqual(transport.log.session(vm.id)?.additionalFolders, [extra.path])
+        let seen = FakeModelServer.seen.last!
+        let sent = "Merge the two\n\nAttached folder: \(extra.path)"
+        XCTAssertEqual(seen.lastUser, sent)
+        XCTAssertTrue(systemPrompt(of: seen).contains("THE-BETA-RULE"))
+        // The chat shows (and ⌃↑ recalls) the same words.
+        XCTAssertTrue(vm.entries.contains { $0.message?.role == .user && $0.message?.text == sent })
+
+        // Sent again with its chip (a recalled prompt): one line, one folder.
+        try await send(sent, in: vm, folders: [extra.path])
+        XCTAssertEqual(FakeModelServer.seen.last!.lastUser, sent)
+        XCTAssertEqual(vm.additionalFolders, [extra.path])
+    }
+
+    func testAPlainChatsEnvironmentNamesItsFolders() async throws {
+        let extra = folder("notes")
+        FakeModelServer.reset { _, _ in .text("Finished.") }
+        let vm = transport.newSession(cwd: nil)
+        try await send("Sort these", in: vm, folders: [extra.path])
+        let prompt = systemPrompt(of: FakeModelServer.seen.last!)
+        XCTAssertTrue(prompt.contains("Also this chat's folders"), prompt)
+        XCTAssertTrue(prompt.contains("- \(extra.path)"), prompt)
+    }
+
+    func testALineTypedIntoTheTextAddsNoFolder() async throws {
+        let extra = folder("beta")
+        FakeModelServer.reset { _, _ in .text("Finished.") }
+        let vm = transport.newSession(cwd: folder("alpha").path)
+        try await send("Look\n\nAttached folder: \(extra.path)", in: vm)
+        XCTAssertEqual(vm.additionalFolders, [])
+    }
+
+    func testAFolderTooWideToWorkInDoesntJoin() {
+        let vm = transport.newSession(cwd: folder("alpha").path)
+        XCTAssertEqual(transport.addFolders([URL(fileURLWithPath: NSHomeDirectory()), URL(fileURLWithPath: "/")], to: vm), [])
+        XCTAssertEqual(vm.additionalFolders, [])
+        XCTAssertTrue(vm.entries.contains { $0.message?.text.contains("whole home folder") == true })
+        // One inside the chat's project is covered by it already.
+        transport.addFolders([folder("alpha").appendingPathComponent("src")], to: vm)
+        XCTAssertEqual(vm.additionalFolders, [])
     }
 
     // MARK: Agent mode

@@ -694,15 +694,17 @@ final class AppModel {
 
     /// Returns whether the prompt was taken (see `AppTransport.send`).
     @discardableResult
-    func send(_ text: String, in session: SessionVM, attachments: [MessageAttachment] = []) -> Bool {
-        transport.send(text, sessionID: session.id, attachments: attachments)
+    func send(_ text: String, in session: SessionVM, attachments: [MessageAttachment] = [],
+              folders: [String] = []) -> Bool {
+        transport.send(text, sessionID: session.id, attachments: attachments, folders: folders)
     }
 
     /// Send into the turn that is running (the agent reads it at its next step); an idle chat sends it as a prompt.
     /// Returns whether it was taken (see `AppTransport.steer`).
     @discardableResult
-    func steer(_ text: String, in session: SessionVM, attachments: [MessageAttachment] = []) -> Bool {
-        transport.steer(text, sessionID: session.id, attachments: attachments)
+    func steer(_ text: String, in session: SessionVM, attachments: [MessageAttachment] = [],
+               folders: [String] = []) -> Bool {
+        transport.steer(text, sessionID: session.id, attachments: attachments, folders: folders)
     }
 
     /// Steps the composer's prompt history should take (positive: older), for a caller other than the keyboard (the

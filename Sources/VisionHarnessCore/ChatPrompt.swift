@@ -42,16 +42,22 @@ public enum ChatPrompt {
         appSupport.appendingPathComponent("Chats", isDirectory: true).appendingPathComponent(chatID, isDirectory: true)
     }
 
-    /// Machine facts for a chat without a project (no project folder, no branch).
-    public static func environment(scratch: URL, model: String, preset: PermissionPreset) -> String {
-        [
+    /// Machine facts for a chat without a project (no project folder, no branch). `folders` are the ones the person
+    /// added to this chat (`ChatFolders`): it works in them as in its own.
+    public static func environment(scratch: URL, model: String, preset: PermissionPreset,
+                                   folders: [String] = []) -> String {
+        var lines = [
             "--- Environment ---",
             "Chat folder (scratch): \(scratch.path)",
+        ]
+        lines += ChatFolders.environmentLines(folders)
+        lines += [
             "Platform: macOS",
             "Today's date: \(ProjectContext.dayStamp())",
             "Model: \(model)",
             "Permission preset: \(preset.rawValue)",
-        ].joined(separator: "\n")
+        ]
+        return lines.joined(separator: "\n")
     }
 
     /// The user's own instruction files (in their home folder), for a chat without a project.

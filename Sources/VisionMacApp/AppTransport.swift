@@ -256,9 +256,21 @@ public final class AppTransport {
             return coding + "\n\n" + context.promptSupplement(environment: environment, includeSkills: false)
         }
         var prompt = ChatPrompt.base(project: nil, scratch: workspace, codingPrompt: coding)
-        prompt += "\n\n" + ChatPrompt.environment(scratch: workspace, model: model, preset: vm.preset)
+        prompt += "\n\n" + ChatPrompt.environment(scratch: workspace, model: model, preset: vm.preset,
+                                                  folders: additionalRoots.map(\.path))
         if let own = ChatPrompt.userInstructions(ProjectContext.instructionFiles(root: home)) {
             prompt += "\n\n" + own
+        }
+        // Folders added to the chat bring their own instruction files, as a project's do.
+        for folder in additionalRoots {
+            for file in ProjectContext.instructionFiles(root: folder, labelPrefix: folder.lastPathComponent + "/") {
+                prompt += """
+
+
+                --- \(file.label) (project instructions — follow these) ---
+                \(file.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                """
+            }
         }
         return prompt
     }
@@ -1099,7 +1111,8 @@ public final class AppTransport {
         // The project's extra folders, then the ones added to this chat alone.
         // An Agent thread isn't in a project, so it gets only its own.
         var extras = vm.isAgent ? [] : additionalRoots
-        for path in vm.additionalFolders {
+        // (A folder too wide to work in without asking never counts, whatever an older chat stored: see ChatFolders.)
+        for path in vm.additionalFolders where ChatFolders.refusal(path) == nil {
             let url = URL(fileURLWithPath: path)
             if url.standardizedFileURL != workspace.standardizedFileURL,
                !extras.contains(where: { $0.standardizedFileURL == url.standardizedFileURL }) {
@@ -1295,11 +1308,13 @@ public final class AppTransport {
     /// Send a message into the turn that is running in this chat: it goes to the model at the agent's next step
     /// (after every tool call of the current one has its answer), and its bubble says so until it has been read.
     /// A chat that isn't working takes it as an ordinary prompt. Returns whether it was taken (see `send`).
+    /// Folder chips sent with it join the chat for its next turn (this one's permissions are already set).
     @discardableResult
-    public func steer(_ text: String, sessionID: String, attachments: [MessageAttachment] = []) -> Bool {
+    public func steer(_ text: String, sessionID: String, attachments: [MessageAttachment] = [],
+                      folders: [String] = []) -> Bool {
         guard let vm = sessions.first(where: { $0.id == sessionID }) else { return false }
         guard vm.running, runTasks[sessionID] != nil else {
-            return send(text, sessionID: sessionID, attachments: attachments)
+            return send(text, sessionID: sessionID, attachments: attachments, folders: folders)
         }
         guard vm.acceptsSteering else {
             vm.note("This kind of work can't take messages while it runs; your message is still in the box — send it when this is done.")
@@ -1314,7 +1329,9 @@ public final class AppTransport {
             vm.note("Commands wait until the agent is done; your message is still in the box.")
             return false
         }
-        let message = steeringInbox(for: sessionID).post(text, attachments: attachments)
+        let joined = addFolders(folders.map { URL(fileURLWithPath: $0) }, to: vm)
+        let message = steeringInbox(for: sessionID).post(ChatFolders.compose(text, folders: joined),
+                                                         attachments: attachments)
         // (Not a row of its own in the prompt ledger: it is part of the turn it was sent into, whose row the turn's
         // outcome lands on. The composer's history keys find it in the chat itself.)
         vm.appendSteer(id: message.id, text: message.text)
@@ -1572,9 +1589,11 @@ public final class AppTransport {
     /// Send a prompt. Returns whether it was taken: false means nothing was sent (the agent is still working, or
     /// the model's server is switching), a note in the chat says why, and the caller keeps what the user typed —
     /// the composer once cleared the prompt and its attachments first, and "send again" meant typing it again.
+    /// `folders` are the composer's folder chips: once the prompt is taken they join the chat (`addFolders`), and the
+    /// message ends with a line for each ("Attached folder: /path", see `ChatFolders`).
     @discardableResult
     public func send(_ text: String, sessionID: String,
-                     attachments: [MessageAttachment] = []) -> Bool {
+                     attachments: [MessageAttachment] = [], folders: [String] = []) -> Bool {
         guard let vm = sessions.first(where: { $0.id == sessionID }) else { return false }
         guard !vm.running, runTasks[sessionID] == nil else {
             vm.note("The agent is still working; your message is still in the box — send it when this is done.")
@@ -1582,6 +1601,7 @@ public final class AppTransport {
         }
         autoContinuations[sessionID] = 0
         if attachments.isEmpty, let command = SlashCommand.parse(text) {
+            if !folders.isEmpty { addFolders(folders.map { URL(fileURLWithPath: $0) }, to: vm) }
             runCommand(command, vm: vm)
             return true
         }
@@ -1592,15 +1612,19 @@ public final class AppTransport {
                 vm.note("The main model's server is switching models right now. Your message is still in the box — send it once the chat says the model is ready.")
                 return false
             }
-            let display = "/\(skill.slug)" + (args.isEmpty ? "" : " \(args)")
-            runTasks[sessionID] = Task { await runTurn(vm, text: display, modelText: expanded) }
+            let joined = addFolders(folders.map { URL(fileURLWithPath: $0) }, to: vm)
+            let display = ChatFolders.compose("/\(skill.slug)" + (args.isEmpty ? "" : " \(args)"), folders: joined)
+            let modelText = ChatFolders.compose(expanded, folders: joined)
+            runTasks[sessionID] = Task { await runTurn(vm, text: display, modelText: modelText) }
             return true
         }
         if isServerSwitching?() == true {
             vm.note("The main model's server is switching models right now (usually a few minutes). Your message is still in the box — send it once the chat says the model is ready.")
             return false
         }
-        runTasks[sessionID] = Task { await runTurn(vm, text: text, attachments: attachments) }
+        let joined = addFolders(folders.map { URL(fileURLWithPath: $0) }, to: vm)
+        let sent = ChatFolders.compose(text, folders: joined)
+        runTasks[sessionID] = Task { await runTurn(vm, text: sent, attachments: attachments) }
         return true
     }
 
@@ -2417,14 +2441,26 @@ public final class AppTransport {
 
     // MARK: - Worktrees and per-chat folders
 
-    /// Add folders to one chat, taking effect on its next turn.
-    public func addFolders(_ urls: [URL], to vm: SessionVM) {
-        var folders = vm.additionalFolders
-        for url in urls where url.path != vm.cwd && !folders.contains(url.path) {
-            folders.append(url.path)
+    /// Add folders to one chat, taking effect on its next turn (see `ChatFolders.merge`: one inside the project or a
+    /// folder already listed is covered by it). A folder too wide to work in without asking — the whole disk, the home
+    /// folder, the system's own — doesn't join, and the chat says why. Returns the folders that were accepted.
+    @discardableResult
+    public func addFolders(_ urls: [URL], to vm: SessionVM) -> [String] {
+        var accepted: [String] = []
+        for url in urls {
+            if let reason = ChatFolders.refusal(url.path) {
+                vm.note(reason)
+                continue
+            }
+            let folder = ChatFolders.normalize(url.path)
+            if !accepted.contains(folder) { accepted.append(folder) }
         }
-        vm.additionalFolders = folders
-        log.updateMeta(vm.id) { $0.additionalFolders = folders }
+        let folders = ChatFolders.merge(vm.additionalFolders, adding: accepted, project: vm.workspaceURL?.path)
+        if folders != vm.additionalFolders {
+            vm.additionalFolders = folders
+            log.updateMeta(vm.id) { $0.additionalFolders = folders }
+        }
+        return accepted
     }
 
     public func removeFolder(_ path: String, from vm: SessionVM) {

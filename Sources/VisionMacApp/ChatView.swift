@@ -23,6 +23,11 @@ struct ChatView: View {
     @State private var restoredDraft = false
     /// Attachments queued in other chats, kept while this view shows a different one.
     @State private var attachmentStash: [String: [MessageAttachment]] = [:]
+    /// Folders waiting in the box as chips ("Add Folder…"): they join the chat with the next message, which ends with
+    /// a line for each (see `ChatFolders`).
+    @State private var folders: [String] = []
+    /// Folder chips waiting in other chats' boxes.
+    @State private var folderStash: [String: [String]] = [:]
     /// Whether the end of the transcript is on screen. New output follows the bottom only then: someone who
     /// scrolled up to read is left where they are.
     @State private var atBottom = true
@@ -103,9 +108,11 @@ struct ChatView: View {
             draftSaveTask?.cancel()
             transport.saveDraft(oldID, draft)
             attachmentStash[oldID] = attachments.isEmpty ? nil : attachments
+            folderStash[oldID] = folders.isEmpty ? nil : folders
             let saved = transport.savedDraft(newID)
             draft = saved
             attachments = attachmentStash[newID] ?? []
+            folders = folderStash[newID] ?? []
             restoredDraft = !saved.isEmpty
             atBottom = true
             recall.reset(items: [])
@@ -291,7 +298,7 @@ struct ChatView: View {
 
             // The card: the prompt on top, and inside it a row with how it runs and the send button.
             VStack(alignment: .leading, spacing: 4) {
-                if !attachments.isEmpty {
+                if !attachments.isEmpty || !folders.isEmpty {
                     attachChips
                 }
 
@@ -391,7 +398,7 @@ struct ChatView: View {
     }
 
     private var canSend: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || !folders.isEmpty
     }
 
     private var placeholder: String {
@@ -408,8 +415,7 @@ struct ChatView: View {
             Button("Attach Image…") { attachImage() }
             Button("Attach File…") { attachFile() }
             Divider()
-            Button("Add Folder to This Chat…") { model.addFolder(to: session) }
-                .disabled(session.running)
+            Button("Add Folder…") { pickFolders() }
             if model.guardian.isSignedIn {
                 Button("Send to Guardian…") { model.sendingToGuardian = session }
                     .disabled(session.running)
@@ -422,7 +428,7 @@ struct ChatView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .frame(width: 28)
-        .help("Attach an image, a file or a PDF; add a folder to this chat")
+        .help("Attach an image, a file or a PDF; add folders this chat works in")
         .accessibilityLabel("Attach an image or file")
         .disabled(!composerEnabled)
     }
@@ -526,28 +532,54 @@ struct ChatView: View {
 
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !attachments.isEmpty else { return }
+        guard !text.isEmpty || !attachments.isEmpty || !folders.isEmpty else { return }
         // Only a prompt that was taken leaves the box: when the model's server is switching (or the agent is
         // busy after all), the chat says so and what was typed — and attached — stays put.
         if session.running {
             // While the agent works, Return sends into its turn: it reads the message at its next step.
-            guard model.steer(text, in: session, attachments: attachments) else { return }
+            guard model.steer(text, in: session, attachments: attachments, folders: folders) else { return }
         } else {
-            guard model.send(text, in: session, attachments: attachments) else { return }
+            guard model.send(text, in: session, attachments: attachments, folders: folders) else { return }
         }
         recall.end()
         draftSaveTask?.cancel()
         draft = ""
         attachments = []
+        folders = []
         transport.clearDraft(session.id)
         restoredDraft = false
         atBottom = true
     }
 
-    /// The queued attachments as removable chips.
+    /// The queued attachments and folders as removable chips.
     private var attachChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                ForEach(folders, id: \.self) { folder in
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(URL(fileURLWithPath: folder).lastPathComponent)
+                            .font(Theme.mono(11))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+                    .help("\(folder) — joins this chat with your message")
+                    Button {
+                        folders.removeAll { $0 == folder }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove folder")
+                    .accessibilityLabel("Remove folder \(URL(fileURLWithPath: folder).lastPathComponent)")
+                }
                 ForEach(attachments, id: \.self) { attachment in
                     HStack(spacing: 5) {
                         Image(systemName: attachment.kind == .image ? "photo" : "doc")
@@ -589,14 +621,45 @@ struct ChatView: View {
         for url in panel.urls { stage(url, kind: .image) }
     }
 
-    /// Pick a file (or folder) from disk and stage it as an attachment.
+    /// Pick a file (or folder) from disk and stage it as an attachment; a folder becomes a folder chip.
     private func attachFile() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         guard panel.runModal() == .OK else { return }
-        for url in panel.urls { stage(url, kind: .file) }
+        for url in panel.urls {
+            if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+                stageFolders([url.path])
+            } else {
+                stage(url, kind: .file)
+            }
+        }
+    }
+
+    /// Pick folders this chat also works in: they wait in the box as chips and join the chat with the next message.
+    private func pickFolders() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add"
+        panel.message = "Folders this chat also works in. They join it with your next message."
+        if let project = session.workspaceURL { panel.directoryURL = project.deletingLastPathComponent() }
+        guard panel.runModal() == .OK else { return }
+        stageFolders(panel.urls.map(\.path))
+    }
+
+    /// Folder chips, each once; one too wide to work in (the whole disk, the home folder…) is refused with a note.
+    private func stageFolders(_ paths: [String]) {
+        for path in paths {
+            if let reason = ChatFolders.refusal(path) {
+                session.note(reason)
+                continue
+            }
+            let folder = ChatFolders.normalize(path)
+            if !folders.contains(folder) { folders.append(folder) }
+        }
     }
 
     /// Read the file and, for images, re-encode to PNG so any model can see
