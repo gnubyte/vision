@@ -9,11 +9,11 @@ enum CodePaneWidths {
     static let chat: CGFloat = 290
 }
 
-/// Code mode: the project navigator and the agent, with a tabbed editor and an
-/// integrated terminal between them when they are wanted. The editor is optional:
-/// by default it is there while a file is open and gone when none is, so the
-/// agent has the room instead of an empty "No file open" pane; the toolbar's
-/// editor button (⌥⌘E) hides it outright or brings it back.
+/// Code mode: the agent, with the project navigator, a tabbed editor and an
+/// integrated terminal beside it when they are wanted. By default only the
+/// conversation shows — the tree (⌘B), the editor (⌥⌘E) and the terminal (⌃`)
+/// are a key away, and opening a file brings the editor. The other arrangement,
+/// the VS Code layout (⌥⌘L, `VSCodeLayoutView`), has them all on screen.
 struct CodeModeView: View {
     @Environment(AppModel.self) private var model
     @State private var chatVisible = true
@@ -51,8 +51,22 @@ struct CodeModeView: View {
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            panes(showTree: code.showTree && Self.treeFits(width: proxy.size.width, centerVisible: centerVisible))
+        Group {
+            // The VS Code layout (⌥⌘L) is the other arrangement of the same panes.
+            if model.config.windowLayout == .vscode {
+                VSCodeLayoutView()
+            } else {
+                GeometryReader { proxy in
+                    panes(showTree: code.showTree && Self.treeFits(width: proxy.size.width, centerVisible: centerVisible))
+                }
+            }
+        }
+        .alert("Something went wrong",
+               isPresented: Binding(get: { code.errorMessage != nil },
+                                    set: { if !$0 { code.errorMessage = nil } })) {
+            Button("OK") { code.errorMessage = nil }
+        } message: {
+            Text(code.errorMessage ?? "")
         }
     }
 
@@ -128,13 +142,6 @@ struct CodeModeView: View {
                 .help("Show or hide the agent")
                 .disabled(!centerVisible)
             }
-        }
-        .alert("Something went wrong",
-               isPresented: Binding(get: { code.errorMessage != nil },
-                                    set: { if !$0 { code.errorMessage = nil } })) {
-            Button("OK") { code.errorMessage = nil }
-        } message: {
-            Text(code.errorMessage ?? "")
         }
     }
 

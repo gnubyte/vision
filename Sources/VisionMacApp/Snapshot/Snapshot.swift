@@ -19,7 +19,8 @@ import VisionHarnessCore
 //
 //   --snapshot <folder>         where the PNGs go (or VISION_SNAPSHOT_DIR)
 //   --snapshot-scenes a,b       only these scenes (chat, code, code-agent, code-narrow, chat-new, prompt-history,
-//                               setup, settings-models, settings-general)
+//                               setup, settings-models, settings-general, code-focus, code-vscode, chat-steering,
+//                               composer-history)
 //   --snapshot-live <profile>   run the chat for real first, on Amazon Bedrock with this AWS profile, and save what
 //                               happened as chat-transcript.json (the seeded chat is made from such a run)
 //   --snapshot-region <region>  the live run's Region (default us-west-2)
@@ -40,7 +41,19 @@ enum Snapshot {
         case codeNarrow = "code-narrow"
         /// Settings ▸ General.
         case general = "settings-general"
+        /// Code mode as it opens by default: the conversation alone, the tree, editor and terminal a key away.
+        case codeFocus = "code-focus"
+        /// Code mode's VS Code layout: activity bar, explorer, tabbed editor, terminal panel, the agent on the
+        /// right, the status bar.
+        case codeVSCode = "code-vscode"
+        /// A turn at work with two messages sent into it: one the agent has read, one waiting for its next step.
+        case chatSteering = "chat-steering"
+        /// The composer walking the prompt history (⌃↑).
+        case composerHistory = "composer-history"
     }
+
+    /// The rows the `chat-steering` scene added to the main chat, from this index on (taken away again after).
+    private static var steeringRowsFrom: Int?
 
     /// The small window the `code-narrow` scene uses.
     static let narrowWindowSize = NSSize(width: 980, height: 640)
@@ -231,7 +244,7 @@ enum Snapshot {
             await stage(scene, model, window: window)
             NSApp.activate()
             window.makeKeyAndOrderFront(nil)
-            await pause(scene == .code ? 3.0 : 1.5)
+            await pause(scene == .code || scene == .codeVSCode ? 3.0 : 1.5)
             let file = options.output.appendingPathComponent("\(scene.rawValue).png")
             do {
                 let image = try await capture(window)
@@ -270,6 +283,10 @@ enum Snapshot {
             model.config.planPanelOpen = true
         case .code:
             model.config.planPanelOpen = false
+            // The picture of every pane at work: the tree and the editor on (code mode opens without them).
+            model.config.windowLayout = .focus
+            model.config.editorPane = .whenFileOpen
+            model.code.showTree = true
             showMainChat(chatID, model)
             model.mode = .code
             // The file tree stands in for the chat list here.
@@ -334,7 +351,76 @@ enum Snapshot {
             model.mode = .chat
             model.settingsTab = .general
             model.showSettings = true
+        case .codeFocus:
+            model.config.planPanelOpen = false
+            model.config.windowLayout = .focus
+            model.config.editorPane = .hidden
+            model.code.showTree = false
+            model.code.terminalVisible = false
+            showMainChat(chatID, model)
+            model.mode = .code
+            setSidebarCollapsed(true, in: window)
+        case .codeVSCode:
+            model.config.planPanelOpen = false
+            model.config.windowLayout = .vscode
+            model.code.showTree = true
+            showMainChat(chatID, model)
+            model.mode = .code
+            setSidebarCollapsed(true, in: window)
+            if let project = model.project {
+                for file in SnapshotSeed.codeSceneFiles {
+                    model.code.reveal(project.appendingPathComponent(file))
+                }
+                await pause(1.0)
+                if let last = SnapshotSeed.codeSceneFiles.last { model.code.reveal(project.appendingPathComponent(last)) }
+                if model.code.terminals.isEmpty {
+                    model.code.newTerminal()
+                } else {
+                    model.code.terminalVisible = true
+                }
+                await pause(0.5)
+                arrangeCodeSplits(in: window)
+                scrollEditor(in: window, toLineContaining: SnapshotSeed.codeSceneAnchor)
+            }
+        case .chatSteering:
+            model.mode = .chat
+            model.config.planPanelOpen = false
+            showMainChat(chatID, model)
+            if let vm = model.transport.sessions.first(where: { $0.id == chatID }) {
+                stageSteering(vm)
+            }
+        case .composerHistory:
+            model.mode = .chat
+            model.config.planPanelOpen = false
+            showMainChat(chatID, model)
+            _ = seedPromptHistory(chatID, model)
+            await pause(0.5)
+            // Two presses of ⌃↑: the chat's newest prompt, then the one before it.
+            model.pendingHistorySteps = 2
         }
+    }
+
+    /// The main chat as if a turn were at work with two messages sent into it — one the agent has read (it changed
+    /// course), one still waiting for its next step. Only the chat's rows and flags: no turn runs.
+    private static func stageSteering(_ vm: SessionVM) {
+        steeringRowsFrom = vm.entries.count
+        vm.running = true
+        vm.acceptsSteering = true
+        vm.appendSteer(id: "snapshot-steer-read", text: "Keep the old column order — only add the totals row at the bottom.")
+        vm.markSteersRead(ids: ["snapshot-steer-read"])
+        vm.appendMessage(.assistant, "Understood — the columns stay as they were; I'm adding just the totals row and running the tests again.")
+        vm.startTool(id: "snapshot-steer-tool", name: "run_shell_command", preview: "python3 -m pytest -q")
+        vm.appendSteer(id: "snapshot-steer-waiting", text: "And mention the totals row in the README when you're done.")
+    }
+
+    /// Take the `chat-steering` scene's rows and flags away again.
+    private static func unstageSteering(_ model: AppModel) {
+        let chatID = liveChatID ?? SnapshotSeed.mainChatID
+        guard let from = steeringRowsFrom, let vm = model.transport.sessions.first(where: { $0.id == chatID }) else { return }
+        if from < vm.entries.count { vm.entries.removeSubrange(from...) }
+        vm.running = false
+        vm.acceptsSteering = false
+        steeringRowsFrom = nil
     }
 
     /// A few prompts for the main chat's history (the seeded chat has none on record), one of them carrying a
@@ -406,11 +492,20 @@ enum Snapshot {
             model.mode = .chat
             window.setContentSize(windowSize)
             window.center()
-        case .code, .codeAgent:
+        case .code, .codeAgent, .codeFocus:
+            model.mode = .chat
+            setSidebarCollapsed(false, in: window)
+        case .codeVSCode:
+            model.config.windowLayout = .focus
             model.mode = .chat
             setSidebarCollapsed(false, in: window)
         case .history: model.showPromptHistory = false
         case .chat: break
+        case .chatSteering: unstageSteering(model)
+        case .composerHistory:
+            // Back past the newest prompt: the box holds what it held before.
+            model.pendingHistorySteps = -10
+            await pause(0.3)
         }
     }
 

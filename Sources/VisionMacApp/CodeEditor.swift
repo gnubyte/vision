@@ -190,6 +190,13 @@ struct CodeEditorView: NSViewRepresentable {
             textView.scheduleHighlight()
             scrollView?.verticalRulerView?.needsDisplay = true
         }
+
+        /// The caret moved (typing, a click, the arrow keys): the status bar's "Ln, Col" follows.
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView = notification.object as? EditorTextView else { return }
+            let caret = EditorBuffer.Caret.at(textView.selectedRange().location, in: textView.string)
+            if buffer.caret != caret { buffer.caret = caret }
+        }
     }
 }
 

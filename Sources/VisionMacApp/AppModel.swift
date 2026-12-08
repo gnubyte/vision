@@ -173,6 +173,11 @@ final class AppModel {
 
         let spark = spark
         let config = config, transport = transport
+        // Code mode opens without the editor; a file opened by hand (the tree, a "files changed" chip in a chat)
+        // brings it, even when code mode wasn't on screen to see it happen.
+        code.onOpenByHand = {
+            if config.editorPane == .hidden { config.editorPane = .whenFileOpen }
+        }
         config.onShieldChanged = {
             policy.current = config.shield
             // Clients are made with the engines: the next turn makes them again.
@@ -691,6 +696,29 @@ final class AppModel {
     @discardableResult
     func send(_ text: String, in session: SessionVM, attachments: [MessageAttachment] = []) -> Bool {
         transport.send(text, sessionID: session.id, attachments: attachments)
+    }
+
+    /// Send into the turn that is running (the agent reads it at its next step); an idle chat sends it as a prompt.
+    /// Returns whether it was taken (see `AppTransport.steer`).
+    @discardableResult
+    func steer(_ text: String, in session: SessionVM, attachments: [MessageAttachment] = []) -> Bool {
+        transport.steer(text, sessionID: session.id, attachments: attachments)
+    }
+
+    /// Steps the composer's prompt history should take (positive: older), for a caller other than the keyboard (the
+    /// screenshot mode). ChatView takes them and sets this back to nil.
+    var pendingHistorySteps: Int?
+
+    /// Code mode's arrangement: the focused, chat-first look or the VS Code-style layout (remembered). Turning the
+    /// VS Code layout on shows it (it is code mode's), explorer open.
+    func toggleVSCodeLayout() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            config.windowLayout = config.windowLayout == .vscode ? .focus : .vscode
+        }
+        if config.windowLayout == .vscode {
+            code.showTree = true
+            if mode != .code { mode = .code }
+        }
     }
 
     // MARK: - Stopping

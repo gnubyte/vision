@@ -19,10 +19,15 @@ final class CodeWorkspace {
     var activeTerminalID: String?
     var terminalVisible = false
 
-    var showTree = true
+    /// Off until asked for (⌘B): code mode opens on the conversation, with the tree, the editor and the terminal
+    /// one key away. A project remembers its own choice.
+    var showTree = false
     /// Counts the files opened by hand. Code mode watches it: opening a file while the editor pane is hidden
     /// brings the pane back.
     private(set) var editorRequests = 0
+    /// Told when a file is opened by hand, wherever the window is (the app shows the editor pane for it: code mode
+    /// may not be on screen to see `editorRequests` change).
+    @ObservationIgnored var onOpenByHand: (() -> Void)?
     /// How a click in the file tree opens a file. True (the default): a
     /// single click opens it, like today. False: a single click only selects
     /// and a double-click opens — for those who navigate a lot and edit
@@ -126,7 +131,10 @@ final class CodeWorkspace {
 
     func openFile(_ url: URL) {
         selection = url
-        if !restoring { editorRequests += 1 }
+        if !restoring {
+            editorRequests += 1
+            onOpenByHand?()
+        }
         if let existing = buffers.first(where: { $0.url == url }) {
             activeBufferID = existing.id
             return
@@ -294,7 +302,7 @@ final class CodeWorkspace {
         var files: [String] = []
         var active: String?
         var terminal = false
-        var tree = true
+        var tree = false
     }
 
     private func stateKey(_ root: URL) -> String { "code.state.\(root.path)" }

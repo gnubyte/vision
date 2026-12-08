@@ -48,6 +48,7 @@ public final class AppConfig {
         static let sidebarByRecent = "sidebar.byRecent.v1"
         static let sidebarCollapsed = "sidebar.collapsed.v1"
         static let editorPane = "code.editorPane.v1"
+        static let windowLayout = "window.layout.v1"
         static let turnStyle = "turn.style.v1"
         static let maxImages = "images.perRequest.v1"
         static let learnedImageLimits = "images.learnedLimits.v1"
@@ -135,7 +136,9 @@ public final class AppConfig {
 
     // Code mode's editor pane.
     /// When the editor shows in code mode (see `EditorPaneMode`): only while a file is open, always, or never.
-    public var editorPane: EditorPaneMode = .whenFileOpen { didSet { persist() } }
+    public var editorPane: EditorPaneMode = .hidden { didSet { persist() } }
+    /// How code mode is arranged: chat-first (the default) or the VS Code-style layout (see `WindowLayout`).
+    public var windowLayout: WindowLayout = .focus { didSet { persist() } }
 
     // How a turn is presented.
     /// Whether a turn gets the Planning → Execution → Results card (see `TurnStyle`).
@@ -523,7 +526,8 @@ public final class AppConfig {
         agentSavesSkills = defaults.object(forKey: Keys.agentSavesSkills) as? Bool ?? true
         sidebarByRecent = defaults.bool(forKey: Keys.sidebarByRecent)
         sidebarCollapsed = Set(defaults.stringArray(forKey: Keys.sidebarCollapsed) ?? [])
-        editorPane = EditorPaneMode(rawValue: defaults.string(forKey: Keys.editorPane) ?? "") ?? .whenFileOpen
+        editorPane = EditorPaneMode(rawValue: defaults.string(forKey: Keys.editorPane) ?? "") ?? .hidden
+        windowLayout = WindowLayout(rawValue: defaults.string(forKey: Keys.windowLayout) ?? "") ?? .focus
         turnStyle = TurnStyle(rawValue: defaults.string(forKey: Keys.turnStyle) ?? "") ?? .automatic
         maxImagesPerRequest = defaults.object(forKey: Keys.maxImages) as? Int ?? ImageBudget.defaultMaxImages
         learnedImageLimits = defaults.dictionary(forKey: Keys.learnedImageLimits) as? [String: Int] ?? [:]
@@ -565,6 +569,7 @@ public final class AppConfig {
         defaults.set(planPanelWidth, forKey: Keys.planPanelWidth)
         defaults.set(planPanelAutoOpen, forKey: Keys.planPanelAutoOpen)
         defaults.set(editorPane.rawValue, forKey: Keys.editorPane)
+        defaults.set(windowLayout.rawValue, forKey: Keys.windowLayout)
         defaults.set(turnStyle.rawValue, forKey: Keys.turnStyle)
         defaults.set(maxImagesPerRequest, forKey: Keys.maxImages)
         defaults.set(learnedImageLimits, forKey: Keys.learnedImageLimits)
@@ -586,6 +591,23 @@ public enum EditorPaneMode: String, CaseIterable, Sendable {
         case .whenFileOpen: "When a file is open"
         case .always: "Always"
         case .hidden: "Hidden"
+        }
+    }
+}
+
+/// How code mode is arranged.
+public enum WindowLayout: String, CaseIterable, Sendable {
+    /// The conversation is the window: a centred transcript and the composer, with the file tree, the editor and
+    /// the terminal there only when asked for.
+    case focus
+    /// The VS Code arrangement: an activity bar, the explorer, tabbed editors, the terminal panel underneath, the
+    /// agent as a panel on the right and a status bar.
+    case vscode
+
+    public var label: String {
+        switch self {
+        case .focus: "Chat first"
+        case .vscode: "VS Code layout"
         }
     }
 }

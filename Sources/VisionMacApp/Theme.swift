@@ -9,13 +9,27 @@ enum Theme {
 
     static let corner: CGFloat = 8
     static let rowSpacing: CGFloat = 18
-    static let gutter: CGFloat = 26      // role marker column in the transcript
+    /// Indent of the cards under a reply. The transcript reads as a conversation, not a log: replies are plain text
+    /// with no marker column, so the cards line up with the text.
+    static let gutter: CGFloat = 0
     static let contentPadding: CGFloat = 20
-    static let maxTranscriptWidth: CGFloat = 780
+    static let maxTranscriptWidth: CGFloat = 760
+    /// The composer card and the user's bubbles: soft, rounded shapes.
+    static let composerCorner: CGFloat = 18
+    static let bubbleCorner: CGFloat = 16
 
     // MARK: Colours
 
-    static let userTint = Color.accentColor
+    /// The warm palette the chat sits on: paper-like in light, warm charcoal in dark.
+    static let canvas = warm(light: 0xFAF9F5, dark: 0x262624)
+    /// The composer card (a step up from the canvas).
+    static let raised = warm(light: 0xFFFFFF, dark: 0x30302E)
+    /// The user's messages.
+    static let userBubble = warm(light: 0xF0EEE6, dark: 0x1F1E1D)
+    /// Terracotta: the send button, the gauge, links and selections in the chat.
+    static let accent = warm(light: 0xD97757, dark: 0xD97757)
+
+    static let userTint = accent
     static let assistantTint = Color.secondary
     static let noticeTint = Color.orange
     static let errorTint = Color.red
@@ -25,6 +39,18 @@ enum Theme {
     static var surface: Color { Color.primary.opacity(0.045) }
     static var surfaceStrong: Color { Color.primary.opacity(0.075) }
     static var hairline: Color { Color.primary.opacity(0.10) }
+
+    /// A colour that follows the window's appearance (light, dark), from two 0xRRGGBB values.
+    private static func warm(light: UInt32, dark: UInt32) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let hex = isDark ? dark : light
+            return NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+                           green: CGFloat((hex >> 8) & 0xFF) / 255,
+                           blue: CGFloat(hex & 0xFF) / 255,
+                           alpha: 1)
+        })
+    }
 
     // MARK: Fonts
 

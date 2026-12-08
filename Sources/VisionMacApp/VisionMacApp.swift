@@ -25,6 +25,8 @@ struct VisionMacApp: App {
         WindowGroup {
             RootView()
                 .environment(model)
+                // The warm accent (Theme) on buttons, toggles and selections.
+                .tint(Theme.accent)
                 .frame(minWidth: 900, minHeight: 560)
                 .task {
                     if Snapshot.isActive { await Snapshot.drive(model) }
@@ -225,6 +227,11 @@ struct AppCommands: Commands {
             }
             .keyboardShortcut("`", modifiers: .control)
             .disabled(model.project == nil)
+            Divider()
+            Button(model.config.windowLayout == .vscode ? "Chat-First Layout" : "VS Code Layout") {
+                model.toggleVSCodeLayout()
+            }
+            .keyboardShortcut("l", modifiers: [.command, .option])
         }
 
         CommandGroup(replacing: .help) {
@@ -464,6 +471,18 @@ struct RootView: View {
                 Label("Credentials Vault", systemImage: "key.horizontal")
             }
             .help("Credentials vault (⌘⇧K) — API keys and passwords the agent can use without seeing them")
+        }
+
+        ToolbarItem {
+            Button {
+                model.toggleVSCodeLayout()
+            } label: {
+                Label(model.config.windowLayout == .vscode ? "Chat-First Layout" : "VS Code Layout",
+                      systemImage: model.config.windowLayout == .vscode ? "text.bubble" : "rectangle.split.3x1")
+            }
+            .help(model.config.windowLayout == .vscode
+                  ? "Back to the chat-first layout: the conversation, with the tree, editor and terminal a key away (⌥⌘L)"
+                  : "VS Code layout: explorer, tabbed editor, terminal panel, the agent on the right, a status bar (⌥⌘L)")
         }
 
         ToolbarItem {

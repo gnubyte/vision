@@ -100,6 +100,8 @@ public final class AppTransport {
     /// Screen/computer approvals per chat, kept across engine rebuilds.
     @ObservationIgnored private var computerGrants: [String: ComputerGrants] = [:]
     @ObservationIgnored private var fileLedgers: [String: FileLedger] = [:]
+    /// Messages sent into a running turn, per chat (see `steer`).
+    @ObservationIgnored private var steeringInboxes: [String: SteeringInbox] = [:]
     /// When each kind of save failure was last put in the banner (see `reportSaveFailure`).
     @ObservationIgnored private var saveFailureReported: [String: Date] = [:]
     /// Server-reported context ceilings (from overflow errors), which a later
@@ -1020,7 +1022,8 @@ public final class AppTransport {
     private func replayLog(into vm: SessionVM) {
         for row in log.loadItems(vm.id) {
             switch row.kind {
-            case "user": vm.appendMessage(.user, row.text ?? "", at: row.at)
+            // A message sent into a running turn is the user's own words, never the wrapper the model read it in.
+            case "user": vm.appendMessage(.user, SteeringInbox.unwrap(row.text) ?? row.text ?? "", at: row.at)
             case "assistant": vm.appendMessage(.assistant, row.text ?? "", at: row.at)
             case "notice": vm.appendMessage(.notice, row.text ?? "", at: row.at)
             case "error": vm.appendMessage(.error, row.text ?? "", at: row.at)
@@ -1050,7 +1053,8 @@ public final class AppTransport {
             pendingTools = []
         }
 
-        for entry in entries {
+        // (A message still waiting for the agent's next step hasn't reached the model.)
+        for entry in entries where entry.message?.steer != .waiting {
             switch entry.kind {
             case .message(let body):
                 switch body.role {
@@ -1270,10 +1274,78 @@ public final class AppTransport {
             fleet: fleet,
             roster: roster(for: sessionID),
             agentTypes: agentCatalog(for: vm),
-            fileLedger: fileLedger(for: sessionID)
+            fileLedger: fileLedger(for: sessionID),
+            steering: steeringInbox(for: sessionID)
         )
         engines[sessionID] = engine
         return engine
+    }
+
+    // MARK: - Steering (messages sent while the agent works)
+
+    /// This chat's mid-run messages. One per chat, kept across engine rebuilds: what is posted reaches whichever
+    /// engine runs the chat's next step.
+    func steeringInbox(for sessionID: String) -> SteeringInbox {
+        if let existing = steeringInboxes[sessionID] { return existing }
+        let inbox = SteeringInbox()
+        steeringInboxes[sessionID] = inbox
+        return inbox
+    }
+
+    /// Send a message into the turn that is running in this chat: it goes to the model at the agent's next step
+    /// (after every tool call of the current one has its answer), and its bubble says so until it has been read.
+    /// A chat that isn't working takes it as an ordinary prompt. Returns whether it was taken (see `send`).
+    @discardableResult
+    public func steer(_ text: String, sessionID: String, attachments: [MessageAttachment] = []) -> Bool {
+        guard let vm = sessions.first(where: { $0.id == sessionID }) else { return false }
+        guard vm.running, runTasks[sessionID] != nil else {
+            return send(text, sessionID: sessionID, attachments: attachments)
+        }
+        guard vm.acceptsSteering else {
+            vm.note("This kind of work can't take messages while it runs; your message is still in the box — send it when this is done.")
+            return false
+        }
+        guard !vm.stopping else {
+            vm.note("The agent is stopping; your message is still in the box — send it once it has.")
+            return false
+        }
+        // A command is for the harness, not the model reading mid-task.
+        if attachments.isEmpty, SlashCommand.parse(text) != nil {
+            vm.note("Commands wait until the agent is done; your message is still in the box.")
+            return false
+        }
+        let message = steeringInbox(for: sessionID).post(text, attachments: attachments)
+        // (Not a row of its own in the prompt ledger: it is part of the turn it was sent into, whose row the turn's
+        // outcome lands on. The composer's history keys find it in the chat itself.)
+        vm.appendSteer(id: message.id, text: message.text)
+        return true
+    }
+
+    /// The engine took these messages for the model: their bubbles read "Read by the agent", as one message (the
+    /// model got them as one), and the timeline on disk gets it at the point it was read.
+    private func steered(_ messages: [SteerMessage], sessionID: String) {
+        guard let vm = sessions.first(where: { $0.id == sessionID }) else { return }
+        // The answer that was streaming is over: what the agent says next goes under the message, not into it.
+        vm.endStreaming()
+        guard let text = vm.markSteersRead(ids: messages.map(\.id)) else { return }
+        log.recordItem(sessionID, kind: "user", text: text, toolName: nil, argSummary: nil, output: nil, isError: false)
+    }
+
+    /// The turn is over and messages sent into it never reached the model (they came after its last step, or it
+    /// was stopped). After a turn that ended by itself they go as the next turn; after Stop or an error they go back
+    /// to the box, with a line saying so.
+    private func settleLeftoverSteering(_ vm: SessionVM, sendNow: Bool) {
+        let leftovers = steeringInboxes[vm.id]?.takeRemaining() ?? []
+        guard !leftovers.isEmpty else { return }
+        vm.removeSteers(ids: Set(leftovers.map(\.id)))
+        let text = leftovers.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let attachments = leftovers.flatMap(\.attachments)
+        if sendNow, send(text, sessionID: vm.id, attachments: attachments) { return }
+        // Not sent (stopped, or the model's server is switching): back to the box, nothing lost.
+        if !text.isEmpty { vm.returnedDraft = text }
+        let notice = "Not sent — the agent stopped before reading it. It is back in the box."
+        vm.note(notice)
+        log.recordItem(vm.id, kind: "notice", text: notice, toolName: nil, argSummary: nil, output: nil, isError: false)
     }
 
     // MARK: - Background agents & tasks
@@ -1999,6 +2071,10 @@ public final class AppTransport {
         let sessionID = vm.id
         vm.running = true
         vm.stopping = false
+        // While it runs, what the user sends goes into this turn (see `steer`).
+        vm.acceptsSteering = true
+        // How the turn ended, for what was sent into it and never read: a turn that ended by itself sends it next.
+        var endedByItself = true
         // A new prompt begins a new turn: fresh phases, a fresh prompt-history row. A resumed goal
         // (a blocked queue task picked back up) keeps its row and continues the same turn.
         if !resumingGoal {
@@ -2031,6 +2107,8 @@ public final class AppTransport {
             if vm.worktree != nil {
                 Task { [weak self] in await self?.refreshWorktreeStatus(vm) }
             }
+            vm.acceptsSteering = false
+            settleLeftoverSteering(vm, sendNow: endedByItself)
         }
 
         do {
@@ -2050,12 +2128,14 @@ public final class AppTransport {
                 phasesValidate(vm, result: nil)
             }
         } catch is CancellationError {
+            endedByItself = false
             phasesAbandon(vm, reason: "Stopped before finishing.", completed: false)
             vm.endStreaming()
             let text = goal != nil ? "Stopped. The goal was not finished — send `/goal` to pick it back up." : "Stopped."
             vm.note(text)
             log.recordItem(sessionID, kind: "notice", text: text, toolName: nil, argSummary: nil, output: nil, isError: false)
         } catch {
+            endedByItself = false
             if Task.isCancelled {
                 phasesAbandon(vm, reason: "Stopped before finishing.", completed: false)
                 vm.endStreaming()
@@ -2194,8 +2274,11 @@ public final class AppTransport {
                 errorsInARow = 0
                 lastError = nil
                 hitLimit = result.hitIterationLimit
+                // A message the user sent while the round ended outranks its verdict: they asked for more (or for
+                // something else), so the goal goes another round, which reads the message first.
+                let steered = steeringInboxes[vm.id]?.hasWaiting == true
                 // A run cut off by the step limit is mid-work whatever it said.
-                if !result.hitIterationLimit {
+                if !result.hitIterationLimit, !steered {
                     switch GoalProtocol.status(of: result.lastReplyText) {
                     case .complete:
                         if !auto {
@@ -2212,7 +2295,7 @@ public final class AppTransport {
                     }
                 }
                 // Named the marker but not where it counts: ask for it plainly.
-                markerMisplaced = !result.hitIterationLimit && GoalProtocol.mentionsMarker(result.lastReplyText)
+                markerMisplaced = !steered && !result.hitIterationLimit && GoalProtocol.mentionsMarker(result.lastReplyText)
                 // A model that keeps answering with nothing gets a growing
                 // pause between rounds instead of a hot loop.
                 if result.lastReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !result.hitIterationLimit {
@@ -2722,6 +2805,9 @@ public final class AppTransport {
         case .failed(let message):
             vm.note(message, role: .error)
             banner = message
+
+        case .steered(let messages):
+            steered(messages, sessionID: sessionID)
         }
     }
 
@@ -3500,7 +3586,8 @@ public final class AppTransport {
     static func logRows(for entries: [ChatEntry], sessionID: String) -> [LogItemRow] {
         var out: [LogItemRow] = []
         var seq = 0
-        for entry in entries {
+        // A message sent into a running turn reaches the timeline on disk when the agent reads it (see `steered`).
+        for entry in entries where entry.message?.steer != .waiting {
             let (kind, text, toolName, argSummary, output, isError) = logRowFields(for: entry)
             out.append(LogItemRow(sessionID: sessionID, seq: seq, kind: kind, text: text,
                                   toolName: toolName, argSummary: argSummary, output: output,

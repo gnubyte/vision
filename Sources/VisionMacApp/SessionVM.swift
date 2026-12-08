@@ -5,12 +5,18 @@ import VisionHarnessCore
 /// A chat message in the transcript.
 public struct MessageBody: Hashable, Sendable {
     public enum Role: String, Hashable, Sendable { case user, assistant, notice, error }
+    /// A message sent into a turn that was already running (see `SteeringInbox`): waiting for the agent's next
+    /// step, then read.
+    public enum Steer: String, Hashable, Sendable { case waiting, read }
     public var role: Role
     public var text: String
+    /// Set on a user message sent while the agent worked; nil on every other message.
+    public var steer: Steer?
 
-    public init(role: Role, text: String) {
+    public init(role: Role, text: String, steer: Steer? = nil) {
         self.role = role
         self.text = text
+        self.steer = steer
     }
 }
 
@@ -157,6 +163,15 @@ public final class SessionVM: Identifiable {
 
     public var running: Bool = false
     public var stopping: Bool = false
+    /// The running turn takes messages while it works (an ordinary turn or a `/goal`; not a queue task or a
+    /// compaction): Return in the composer sends into it.
+    public var acceptsSteering = false
+    /// Text handed back to the composer: messages sent into a turn that was stopped before it read them.
+    public var returnedDraft: String?
+    /// Messages sent into the running turn that the agent hasn't read yet.
+    public var waitingSteers: Int {
+        entries.reduce(0) { $0 + ($1.message?.steer == .waiting ? 1 : 0) }
+    }
 
     /// This chat's thinking level; nil = the provider's default.
     public var thinking: ThinkingLevel?
@@ -267,7 +282,7 @@ public final class SessionVM: Identifiable {
     /// The assistant entry of the turn in progress: the newest one after the last user message.
     public var currentAnswerID: String? {
         for entry in entries.reversed() {
-            guard case .message(let body) = entry.kind else { continue }
+            guard case .message(let body) = entry.kind, body.steer != .waiting else { continue }
             if body.role == .user { return nil }
             if body.role == .assistant { return entry.id }
         }
@@ -348,9 +363,46 @@ public final class SessionVM: Identifiable {
     @discardableResult
     public func appendMessage(_ role: MessageBody.Role, _ text: String, at: Date = .now) -> String {
         let entry = ChatEntry(at: at, kind: .message(.init(role: role, text: text)))
-        entries.append(entry)
+        entries.insert(entry, at: insertionIndex)
         updatedAt = .now
         return entry.id
+    }
+
+    /// Where a new row goes: above messages still waiting for the agent to read them (they stay at the bottom, under
+    /// the work that went on before they were read), otherwise at the end.
+    private var insertionIndex: Int {
+        var index = entries.endIndex
+        while index > entries.startIndex, entries[index - 1].message?.steer == .waiting { index -= 1 }
+        return index
+    }
+
+    // MARK: Messages sent while the agent works
+
+    /// A message sent into the running turn: the user's bubble, marked as waiting for the agent's next step.
+    public func appendSteer(id: String, text: String, at: Date = .now) {
+        entries.append(ChatEntry(id: id, at: at, kind: .message(.init(role: .user, text: text, steer: .waiting))))
+        updatedAt = .now
+    }
+
+    /// The agent read these messages (as one, oldest first): the first bubble now holds them all and says so, the
+    /// others go. Returns the text it holds, or nil when none of them is here.
+    @discardableResult
+    public func markSteersRead(ids: [String]) -> String? {
+        let indices = ids.compactMap { id in entries.firstIndex { $0.id == id } }
+        guard let first = indices.first, case .message(var body) = entries[first].kind else { return nil }
+        let texts = indices.compactMap { entries[$0].message?.text }.filter { !$0.isEmpty }
+        body.text = texts.joined(separator: "\n\n")
+        body.steer = .read
+        entries[first].kind = .message(body)
+        let rest = Set(ids.dropFirst())
+        entries.removeAll { rest.contains($0.id) && $0.message?.steer == .waiting }
+        updatedAt = .now
+        return body.text
+    }
+
+    /// Take away the bubbles of messages that never reached the agent (they are sent again, or back in the box).
+    public func removeSteers(ids: Set<String>) {
+        entries.removeAll { ids.contains($0.id) && $0.message?.steer == .waiting }
     }
 
     public func note(_ text: String, role: MessageBody.Role = .notice) {
@@ -384,7 +436,7 @@ public final class SessionVM: Identifiable {
 
     public func startTool(id: String, name: String, preview: String, at: Date = .now) {
         endStreaming()
-        entries.append(ChatEntry(id: id, at: at, kind: .tool(.init(name: name, preview: preview))))
+        entries.insert(ChatEntry(id: id, at: at, kind: .tool(.init(name: name, preview: preview))), at: insertionIndex)
         updatedAt = .now
     }
 
@@ -428,7 +480,7 @@ public final class SessionVM: Identifiable {
         entries.removeAll { if case .todos = $0.kind { return true } else { return false } }
         guard !items.isEmpty else { return }
         endStreaming()
-        entries.append(ChatEntry(kind: .todos(items)))
+        entries.insert(ChatEntry(kind: .todos(items)), at: insertionIndex)
         updatedAt = .now
     }
 

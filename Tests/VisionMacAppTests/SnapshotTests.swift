@@ -28,6 +28,12 @@ final class SnapshotTests: XCTestCase {
             environment: [:]))
         XCTAssertEqual(some.scenes, [.code, .models])
 
+        let looks = try XCTUnwrap(Snapshot.options(
+            arguments: ["Vision", "--snapshot", "/tmp/shots", "--snapshot-scenes",
+                        "code-focus,code-vscode,chat-steering,composer-history"],
+            environment: [:]))
+        XCTAssertEqual(looks.scenes, [.codeFocus, .codeVSCode, .chatSteering, .composerHistory])
+
         let live = try XCTUnwrap(Snapshot.options(
             arguments: ["Vision", "--snapshot-live", "work", "--snapshot-region", "us-east-1", "--snapshot", "/tmp/s"],
             environment: [:]))

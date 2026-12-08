@@ -26,6 +26,8 @@ struct ChatView: View {
     /// Whether the end of the transcript is on screen. New output follows the bottom only then: someone who
     /// scrolled up to read is left where they are.
     @State private var atBottom = true
+    /// ⌃↑/⌃↓ (or ⌥⌘↑/⌥⌘↓) in the composer: the walk through the prompts sent before.
+    @State private var recall = PromptRecall()
 
     private var transport: AppTransport { model.transport }
 
@@ -48,11 +50,10 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             transcript
-            Divider()
             gates
             composer
         }
-        .background(.background)
+        .background(Theme.canvas)
         .onChange(of: draft) { _, text in
             guard text.hasPrefix("/"), slashSkillsRevision != transport.skillsRevision || slashSkills.isEmpty else { return }
             slashSkillsRevision = transport.skillsRevision
@@ -81,9 +82,19 @@ struct ChatView: View {
                 draft = saved
                 restoredDraft = true
             }
+            takeReturnedDraft()
         }
         .onChange(of: draft) { _, text in
             scheduleDraftSave(text)
+            // Typing over a recalled prompt keeps it: the walk is over.
+            if recall.isBrowsing, text != recall.shown { recall.end() }
+        }
+        .onChange(of: session.returnedDraft) { _, _ in takeReturnedDraft() }
+        .onChange(of: model.pendingHistorySteps) { _, steps in
+            // The screenshot mode walks the history the way the keys do.
+            guard let steps else { return }
+            for _ in 0..<abs(steps) { _ = stepHistory(steps > 0 ? 1 : -1) }
+            model.pendingHistorySteps = nil
         }
         .onChange(of: session.id) { oldID, newID in
             // The chat changed under this view. What was typed for the previous chat is saved now — the autosave
@@ -97,6 +108,8 @@ struct ChatView: View {
             attachments = attachmentStash[newID] ?? []
             restoredDraft = !saved.isEmpty
             atBottom = true
+            recall.reset(items: [])
+            takeReturnedDraft()
         }
         .onDisappear {
             // Leaving the view (another mode, the window closing): don't wait for the autosave.
@@ -217,8 +230,9 @@ struct ChatView: View {
 
     /// Streaming text changes the last entry without changing the count.
     private var lastEntryLength: Int {
-        // (utf8.count is constant-time for native strings; `count` walked the whole reply on every token.)
-        session.entries.last?.message?.text.utf8.count ?? 0
+        // (utf8.count is constant-time for native strings; `count` walked the whole reply on every token.) A message
+        // waiting for the agent to read it stays at the bottom; the reply streaming above it is the one that grows.
+        session.entries.last(where: { $0.message?.steer != .waiting })?.message?.text.utf8.count ?? 0
     }
 
     private func scroll(_ proxy: ScrollViewProxy) {
@@ -271,117 +285,229 @@ struct ChatView: View {
                 }
             }
 
-            if !attachments.isEmpty {
-                attachChips
+            if recall.isBrowsing {
+                recallBar
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
-                Menu {
-                    Button("Attach Image…") { attachImage() }
-                    Button("Attach File…") { attachFile() }
-                    Divider()
-                    Button("Add Folder to This Chat…") { model.addFolder(to: session) }
-                    if model.guardian.isSignedIn {
-                        Button("Send to Guardian…") { model.sendingToGuardian = session }
-                    }
-                } label: {
-                    Image(systemName: "plus.circle.fill")
-                        .frame(width: 22, height: 22)
+            // The card: the prompt on top, and inside it a row with how it runs and the send button.
+            VStack(alignment: .leading, spacing: 4) {
+                if !attachments.isEmpty {
+                    attachChips
                 }
-                .menuStyle(.borderlessButton)
-                .frame(width: 28)
-                .help("Attach an image, a file or a PDF; add a folder to this chat")
-                .accessibilityLabel("Attach an image or file")
-                .disabled(session.running)
 
                 ComposerField(text: $draft, height: $composerHeight,
-                              isEnabled: !session.running, onSubmit: send)
+                              isEnabled: composerEnabled, onSubmit: send, onHistory: stepHistory)
                     .frame(height: composerHeight)
-                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.corner))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Theme.corner)
-                            .strokeBorder(Theme.hairline, lineWidth: 1)
-                    )
-
-                if session.running {
-                    Button {
-                        transport.stopSession(session.id)
-                    } label: {
-                        Image(systemName: session.stopping ? "hourglass" : "stop.fill")
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .disabled(session.stopping)
-                    .help(session.stopping ? "Stopping…" : "Stop the agent (⌘.)")
-                    .accessibilityLabel(session.stopping ? "Stopping" : "Stop the agent")
-                } else {
-                    Button(action: send) {
-                        Image(systemName: "arrow.up")
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
-                    .help("Send (↩)")
-                    .accessibilityLabel("Send")
-                }
-            }
-
-            HStack(spacing: 10) {
-                // The controls scroll rather than truncate when the window is narrow.
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        Label(session.preset.label, systemImage: session.preset.icon)
-                            .foregroundStyle(session.preset == .fullAccess ? Theme.errorTint : .secondary)
-                        ModelMenu(session: session)
-                        ThinkingMenu(session: session)
-                        SkillsButton(session: session)
-                        // The unsent prompt is saved every couple of seconds;
-                        // this clears it (and the field) on demand.
-                        if !draft.isEmpty || restoredDraft {
-                            Button {
-                                draft = ""
-                                restoredDraft = false
-                                transport.clearDraft(session.id)
-                            } label: {
-                                Label("Clear draft", systemImage: "eraser")
-                                    .labelStyle(.titleAndIcon)
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.secondary)
-                            .help("Clear the unsent prompt (it is saved automatically every few seconds)")
-                        }
-                        // (Adding a folder and sending to Guardian are in the + menu; the project is in the
-                        // window's toolbar. They are not repeated here: this row is the model and how it runs.)
-                    }
-                    .fixedSize()
-                }
-                .frame(minWidth: 110, maxWidth: .infinity, alignment: .leading)
-                // Narrow (code mode's chat pane): the last turn's usage gives way, and the gauge stays on one line.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        ContextGaugeView(session: session, draft: draft)
-                        if let usage = session.lastUsage {
-                            Text("\(usage.promptTokens.formatted()) in · \(usage.completionTokens.formatted()) out")
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
+                    .overlay(alignment: .topLeading) {
+                        if draft.isEmpty {
+                            Text(placeholder)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .padding(.leading, 11)
+                                .padding(.top, 7)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
                         }
                     }
-                    .fixedSize()
-                    ContextGaugeView(session: session, draft: draft)
-                        .fixedSize()
-                    // Narrower still: the numbers alone, short ("15K / 1M").
-                    ContextGaugeView(session: session, draft: draft, compact: true)
-                        .fixedSize()
-                }
-                .layoutPriority(1)
+
+                controlsRow
             }
-            .font(Theme.metaFont)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.composerCorner, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.composerCorner, style: .continuous)
+                    .strokeBorder(Theme.hairline, lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
         }
         .padding(.horizontal, Theme.contentPadding)
-        .padding(.vertical, 10)
+        .padding(.top, 6)
+        .padding(.bottom, 14)
         .frame(maxWidth: Theme.maxTranscriptWidth)
         .frame(maxWidth: .infinity)
+    }
+
+    /// Inside the card, under the prompt: attach, how the chat runs (permissions, model, thinking, skills), the
+    /// context meter, and send or stop.
+    private var controlsRow: some View {
+        HStack(spacing: 8) {
+            attachMenu
+            // The controls scroll rather than truncate when the window is narrow.
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    Label(session.preset.label, systemImage: session.preset.icon)
+                        .foregroundStyle(session.preset == .fullAccess ? Theme.errorTint : .secondary)
+                    ModelMenu(session: session)
+                    ThinkingMenu(session: session)
+                    SkillsButton(session: session)
+                    // The unsent prompt is saved every couple of seconds;
+                    // this clears it (and the field) on demand.
+                    if !draft.isEmpty || restoredDraft {
+                        Button {
+                            draft = ""
+                            restoredDraft = false
+                            transport.clearDraft(session.id)
+                        } label: {
+                            Label("Clear draft", systemImage: "eraser")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .help("Clear the unsent prompt (it is saved automatically every few seconds)")
+                    }
+                    // (Adding a folder and sending to Guardian are in the + menu; the project is in the
+                    // window's toolbar. They are not repeated here: this row is the model and how it runs.)
+                }
+                .fixedSize()
+            }
+            .frame(minWidth: 60, maxWidth: .infinity, alignment: .leading)
+            // Narrow (code mode's chat pane): the last turn's usage gives way, then the token figures.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    if let usage = session.lastUsage {
+                        Text("\(usage.promptTokens.formatted()) in · \(usage.completionTokens.formatted()) out")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    ContextGaugeView(session: session, draft: draft)
+                }
+                .fixedSize()
+                ContextGaugeView(session: session, draft: draft)
+                    .fixedSize()
+                // Narrower still: the ring and the percentage alone.
+                ContextGaugeView(session: session, draft: draft, compact: true)
+                    .fixedSize()
+            }
+            .layoutPriority(1)
+            sendButtons
+        }
+        .font(Theme.metaFont)
+    }
+
+    /// The field takes typing while the chat is idle, and while a turn runs that takes messages (see `send`).
+    private var composerEnabled: Bool {
+        !session.running || (session.acceptsSteering && !session.stopping)
+    }
+
+    private var canSend: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+
+    private var placeholder: String {
+        if session.running {
+            return session.acceptsSteering && !session.stopping
+                ? "Add to what the agent is doing — it reads this at its next step"
+                : "The agent is working…"
+        }
+        return "Ask anything — / for commands, ⌃↑ for earlier prompts"
+    }
+
+    private var attachMenu: some View {
+        Menu {
+            Button("Attach Image…") { attachImage() }
+            Button("Attach File…") { attachFile() }
+            Divider()
+            Button("Add Folder to This Chat…") { model.addFolder(to: session) }
+                .disabled(session.running)
+            if model.guardian.isSignedIn {
+                Button("Send to Guardian…") { model.sendingToGuardian = session }
+                    .disabled(session.running)
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 22, height: 22)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 28)
+        .help("Attach an image, a file or a PDF; add a folder to this chat")
+        .accessibilityLabel("Attach an image or file")
+        .disabled(!composerEnabled)
+    }
+
+    /// Send — a round arrow. While the agent works it becomes Stop, with Send beside it once something is typed:
+    /// that goes into the running turn, and the agent reads it at its next step.
+    @ViewBuilder
+    private var sendButtons: some View {
+        if session.running {
+            if composerEnabled, canSend {
+                RoundButton(symbol: "arrow.up", fill: Theme.accent, action: send)
+                    .help("Send to the agent while it works — it reads this at its next step (↩)")
+                    .accessibilityLabel("Send to the agent while it works")
+            }
+            RoundButton(symbol: session.stopping ? "hourglass" : "stop.fill", fill: .primary, glyph: Theme.canvas) {
+                transport.stopSession(session.id)
+            }
+            .disabled(session.stopping)
+            .help(session.stopping ? "Stopping…" : "Stop the agent (⌘.)")
+            .accessibilityLabel(session.stopping ? "Stopping" : "Stop the agent")
+        } else {
+            RoundButton(symbol: "arrow.up", fill: canSend ? Theme.accent : Theme.accent.opacity(0.4), action: send)
+                .disabled(!canSend)
+                .help("Send (↩) · ⌃↑ ⌃↓ or ⌥⌘↑ ⌥⌘↓ for earlier prompts")
+                .accessibilityLabel("Send")
+        }
+    }
+
+    /// Walking the prompt history: where in it the box is, and how to get out.
+    @ViewBuilder
+    private var recallBar: some View {
+        if let position = recall.position {
+            HStack(spacing: 6) {
+                Image(systemName: "clock.arrow.circlepath")
+                Text("Earlier prompt \(position + 1) of \(recall.items.count)")
+                Text("⌃↑ older · ⌃↓ newer (or ⌥⌘↑ ⌥⌘↓) · type to keep it")
+                    .foregroundStyle(.tertiary)
+                Spacer(minLength: 0)
+            }
+            .font(Theme.metaFont)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+        }
+    }
+
+    /// One step through the prompts sent before: +1 older (⌃↑ or ⌥⌘↑), -1 newer (⌃↓ or ⌥⌘↓). This chat's come
+    /// first, newest first, then the other chats'; past the newest, what was being typed comes back. Returns whether
+    /// the key was used (an older step at the oldest is, and leaves the box as it is).
+    private func stepHistory(_ step: Int) -> Bool {
+        if step > 0 {
+            if !recall.isBrowsing { recall.reset(items: recallCandidates()) }
+            guard !recall.items.isEmpty else { return false }
+            if let text = recall.older(current: draft) { draft = text }
+            return true
+        }
+        guard let text = recall.newer() else { return false }
+        draft = text
+        return true
+    }
+
+    /// The prompts the history keys walk: this chat's (what it shows, then what it has on record), then the other
+    /// chats', each newest first.
+    private func recallCandidates() -> [String] {
+        // Rows the harness writes in the user's place (a goal's rounds, a queue task, a continuation) aren't prompts.
+        let generated = ["🎯 ", "🚀 ", "↻ ", "🤖 "]
+        let shown: [String] = session.entries.reversed().compactMap { entry in
+            guard let body = entry.message, body.role == .user, body.steer != .waiting,
+                  !generated.contains(where: { body.text.hasPrefix($0) }) else { return nil }
+            return body.text
+        }
+        let store = transport.promptHistory
+        let recorded = store.records(inChat: session.id).reversed().map(\.text)
+        let others = store.search(query: "", limit: 300).filter { $0.chatID != session.id }.map(\.text)
+        return PromptRecall.candidates(chat: shown + recorded, others: others)
+    }
+
+    /// Messages sent into a turn that stopped before reading them come back to the box, ahead of anything typed
+    /// since.
+    private func takeReturnedDraft() {
+        guard let text = session.returnedDraft else { return }
+        session.returnedDraft = nil
+        guard !text.isEmpty else { return }
+        draft = draft.isEmpty ? text : text + "\n\n" + draft
+        recall.end()
     }
 
     /// Commands and skills matching what's typed, while the draft is a bare "/word".
@@ -400,10 +526,16 @@ struct ChatView: View {
 
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !attachments.isEmpty, !session.running else { return }
+        guard !text.isEmpty || !attachments.isEmpty else { return }
         // Only a prompt that was taken leaves the box: when the model's server is switching (or the agent is
         // busy after all), the chat says so and what was typed — and attached — stays put.
-        guard model.send(text, in: session, attachments: attachments) else { return }
+        if session.running {
+            // While the agent works, Return sends into its turn: it reads the message at its next step.
+            guard model.steer(text, in: session, attachments: attachments) else { return }
+        } else {
+            guard model.send(text, in: session, attachments: attachments) else { return }
+        }
+        recall.end()
         draftSaveTask?.cancel()
         draft = ""
         attachments = []
@@ -498,12 +630,15 @@ struct ChatView: View {
 
 // MARK: - Composer field
 
-/// Multi-line field where Return sends and Shift-Return inserts a newline.
+/// Multi-line field where Return sends and Shift-Return inserts a newline. ⌃↑/⌃↓ (or ⌥⌘↑/⌥⌘↓) go to `onHistory`.
 struct ComposerField: NSViewRepresentable {
     @Binding var text: String
     @Binding var height: CGFloat
     var isEnabled: Bool
     var onSubmit: () -> Void
+    /// A step through the prompts sent before: +1 older, -1 newer. Returns whether it was used; a key it doesn't
+    /// use does what it does in any text field.
+    var onHistory: ((Int) -> Bool)? = nil
 
     static let minHeight: CGFloat = 32
     static let maxHeight: CGFloat = 180
@@ -572,6 +707,10 @@ struct ComposerField: NSViewRepresentable {
         }
 
         func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            // The history keys, whatever the text system would make of them (⌃↑ scrolls, ⌥⌘↑ is unbound).
+            if let step = Self.historyStep(NSApp.currentEvent), let onHistory = parent.onHistory, onHistory(step) {
+                return true
+            }
             guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
             // Shift-Return (and Option-Return) insert a line break instead.
             let flags = NSApp.currentEvent?.modifierFlags ?? []
@@ -582,6 +721,42 @@ struct ComposerField: NSViewRepresentable {
             parent.onSubmit()
             return true
         }
+
+        /// +1 (older) for ⌃↑ or ⌥⌘↑, -1 (newer) for ⌃↓ or ⌥⌘↓; nil for any other key.
+        static func historyStep(_ event: NSEvent?) -> Int? {
+            guard let event, event.type == .keyDown else { return nil }
+            let step: Int
+            switch event.keyCode {
+            case 126: step = 1      // ↑
+            case 125: step = -1     // ↓
+            default: return nil
+            }
+            // (Arrow keys carry the function and numeric-pad flags themselves.)
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                .subtracting([.function, .numericPad, .capsLock])
+            guard flags == .control || flags == [.option, .command] else { return nil }
+            return step
+        }
+    }
+}
+
+/// The composer's round send and stop buttons.
+private struct RoundButton: View {
+    let symbol: String
+    let fill: Color
+    var glyph: Color = .white
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(glyph)
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(fill))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -649,29 +824,52 @@ private struct MessageRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            marker
-            VStack(alignment: .leading, spacing: 4) {
-                if body_.role == .user {
-                    Text(body_.text)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else if streaming {
-                    // The bubble currently receiving deltas: throttled parse.
-                    MarkdownView(source: body_.text, throttled: true)
-                } else {
-                    MarkdownView(source: body_.text)
+        if body_.role == .user {
+            userBubble
+        } else {
+            HStack(alignment: .top, spacing: 10) {
+                // A reply reads as plain text; notices and errors keep their sign.
+                if body_.role != .assistant { marker }
+                VStack(alignment: .leading, spacing: 4) {
+                    if streaming {
+                        // The bubble currently receiving deltas: throttled parse.
+                        MarkdownView(source: body_.text, throttled: true)
+                    } else {
+                        MarkdownView(source: body_.text)
+                    }
+                    if let masked, let summary = masked.summary {
+                        MaskedChip(summary: summary, categories: masked.categories)
+                    }
                 }
-                if let masked, let summary = masked.summary {
-                    MaskedChip(summary: summary, categories: masked.categories)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(background)
+                .foregroundStyle(foreground)
             }
-            .padding(.vertical, body_.role == .user ? 8 : 0)
-            .padding(.horizontal, body_.role == .user ? 12 : 0)
-            .background(background)
-            .foregroundStyle(foreground)
         }
+    }
+
+    /// The user's message: a soft bubble on the right. One sent while the agent worked says whether it has read it.
+    private var userBubble: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            Text(body_.text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 9)
+                .padding(.horizontal, 14)
+                .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: Theme.bubbleCorner, style: .continuous))
+                .opacity(body_.steer == .waiting ? 0.7 : 1)
+            if let steer = body_.steer {
+                Label(steer == .waiting ? "Sent while working — read at the agent's next step" : "Read by the agent",
+                      systemImage: steer == .waiting ? "clock" : "checkmark")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .help(steer == .waiting
+                          ? "The agent is in the middle of a step. It reads this before its next one; if it stops first, the message comes back to the box."
+                          : "The agent read this mid-task, after the step it was on.")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.leading, 56)
     }
 
     @ViewBuilder
@@ -1405,61 +1603,97 @@ private struct ProducedFilesRow: View {
     }
 }
 
-/// A live gauge of how much of the model's context window the conversation
-/// is using. The limit comes from the active provider (user override → server
-/// probe → well-known tables → default); the used figure is the server's
-/// prompt-token count after the last turn, with the in-flight draft added on,
-/// or a character estimate when the server hasn't reported yet.
-private struct ContextGaugeView: View {
+/// A live meter of how much of the model's context window the conversation
+/// is using: a ring, the percentage, and "41K / 256K". The limit comes from the
+/// active provider (user override → server probe → well-known tables →
+/// default); the used figure is the server's prompt-token count after the last
+/// turn, with the in-flight draft added on, or a character estimate when the
+/// server hasn't reported yet. Amber from 70%, red from 90%.
+struct ContextGaugeView: View {
     @Environment(AppModel.self) private var model
     let session: SessionVM
     let draft: String
-    /// The short form for a narrow pane: no bar, and "15K / 1M" for the numbers.
+    /// The short form for a narrow pane: the ring and the percentage.
     var compact = false
 
-    /// "15K", "1M", "262K" — a token count in a few characters.
+    /// "15K", "1M", "256K" — a token count in a few characters. K is 1,024, the way windows are named (a "256K"
+    /// model serves 262,144), as everywhere else in the app (`ModelSizes`).
     nonisolated static func short(_ tokens: Int) -> String {
         if tokens >= 1_000_000 {
-            let millions = Double(tokens) / 1_000_000
+            let millions = (Double(tokens) / 1_000_000 * 10).rounded() / 10
             return millions >= 10 || millions == millions.rounded() ? "\(Int(millions.rounded()))M" : String(format: "%.1fM", millions)
         }
-        if tokens >= 1_000 { return "\(Int((Double(tokens) / 1_000).rounded()))K" }
+        if tokens >= 1_024 { return "\(Int((Double(tokens) / 1_024).rounded()))K" }
         return "\(tokens)"
     }
 
+    /// "41%" — the share of the window in use, whole percent (and "<1%" rather than a misleading 0).
+    nonisolated static func percent(used: Int, limit: Int) -> String {
+        guard limit > 0 else { return "—" }
+        let value = Double(used) / Double(limit) * 100
+        if used > 0, value < 1 { return "<1%" }
+        return "\(Int(value.rounded()))%"
+    }
+
+    /// The meter's colour: the accent while there is room, amber from 70%, red from 90%.
+    nonisolated static func level(_ fraction: Double) -> Level {
+        if fraction >= 0.9 { return .full }
+        if fraction >= 0.7 { return .filling }
+        return .roomy
+    }
+
+    enum Level { case roomy, filling, full }
+
     var body: some View {
-        let limit = model.transport.contextLimit()
-        let used = model.transport.contextUsed(for: session.id, draft: draft)
+        let transport = model.transport
+        let limit = transport.contextLimit()
+        let used = transport.contextUsed(for: session.id, draft: draft)
         let fraction = limit > 0 ? Double(used) / Double(limit) : 0
-        return HStack(spacing: 6) {
-            Image(systemName: "gauge.with.dots.needle.50percent")
-                .font(.system(size: 11))
-                .foregroundStyle(tint(fraction))
-            if compact {
+        let color = tint(Self.level(fraction))
+        let percent = Self.percent(used: used, limit: limit)
+        return HStack(spacing: 5) {
+            ZStack {
+                Circle()
+                    .stroke(Theme.hairline, lineWidth: 2.5)
+                Circle()
+                    .trim(from: 0, to: min(max(fraction, 0), 1))
+                    .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+            .frame(width: 13, height: 13)
+            .animation(.easeOut(duration: 0.25), value: fraction)
+            Text(percent)
+                .monospacedDigit()
+                .foregroundStyle(Self.level(fraction) == .roomy ? Color.secondary : color)
+            if !compact {
                 Text("\(Self.short(used)) / \(Self.short(limit))")
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            } else {
-                Gauge(value: min(fraction, 1.0), in: 0...1) {
-                    EmptyView()
-                } currentValueLabel: {
-                    EmptyView()
-                }
-                .gaugeStyle(.accessoryLinearCapacity)
-                .tint(tint(fraction))
-                .frame(width: 64)
-                Text("\(used.formatted()) / \(limit.formatted()) ctx")
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
         }
-        .help("Context window in use for \(model.transport.activeModelID ?? "this model"): \(used.formatted()) of \(limit.formatted()) tokens — window \(model.transport.contextSource()). Type /compact to free space.")
+        .help(helpText(used: used, limit: limit, percent: percent, transport: transport))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Context window")
+        .accessibilityValue("\(percent) used, \(used.formatted()) of \(limit.formatted()) tokens")
+        // A model change (or the first look) asks the server what window it serves; the meter follows the answer.
+        .task(id: transport.activeModelID ?? "") { transport.ensureContextProbe() }
     }
 
-    private func tint(_ fraction: Double) -> Color {
-        if fraction >= 0.9 { return Theme.errorTint }
-        if fraction >= 0.7 { return Theme.noticeTint }
-        return .secondary
+    private func helpText(used: Int, limit: Int, percent: String, transport: AppTransport) -> String {
+        let name = transport.activeModelID ?? "this model"
+        let left = max(limit - used, 0)
+        return "Context window for \(name): \(used.formatted()) of \(limit.formatted()) tokens in use (\(percent)), "
+            + "\(left.formatted()) left. Where the window size comes from: \(transport.contextSource()). "
+            + "Amber from 70%, red from 90%; the conversation is compacted automatically at "
+            + "\(Int(Compaction.triggerFraction * 100))%. Type /compact to free space now, /context for the figures."
+    }
+
+    private func tint(_ level: Level) -> Color {
+        switch level {
+        case .full: Theme.errorTint
+        case .filling: Theme.noticeTint
+        case .roomy: Theme.accent
+        }
     }
 }
 
