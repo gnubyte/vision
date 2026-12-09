@@ -101,6 +101,15 @@ private struct GeneralSettings: View {
 
             Section("Harness") {
                 Toggle(isOn: Binding(
+                    get: { model.config.browserToolsEnabled },
+                    set: { model.config.browserToolsEnabled = $0 })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Let the agent use my browser (browser_* tools)")
+                        Text("The agent drives your own Ludworks Browser — its own tabs, your signed-in sites. Acting on a page asks once per site (plan mode asks every time). Needs Ludworks Browser with AI agent access on: \(LudworksBrowser.accessHint).")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(isOn: Binding(
                     get: { model.config.daemonMode },
                     set: { model.config.daemonMode = $0 })) {
                     VStack(alignment: .leading, spacing: 2) {

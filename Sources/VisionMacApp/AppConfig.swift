@@ -33,6 +33,7 @@ public final class AppConfig {
         static let skillSources = "skills.sources.v1"
         static let sessionSkills = "skills.session.v1"
         static let computerTools = "computer.tools.v1"
+        static let browserTools = "browser.tools.v1"
         static let queuePaused = "queue.paused.v1"
         static let queueResume = "queue.resumeOnLaunch.v1"
         static let subagentsUsePrimary = "subagents.usePrimary.v1"
@@ -124,6 +125,8 @@ public final class AppConfig {
 
     /// Screen, mouse/keyboard and background-process tools offered to the agent.
     public var computerToolsEnabled: Bool = true { didSet { persist() } }
+    /// The browser_* tools offered to the agent, through the user's own browser (Ludworks Browser).
+    public var browserToolsEnabled: Bool = true { didSet { persist() } }
 
     // The plan panel.
     /// Whether the plan panel is showing (it follows whichever chat is selected).
@@ -509,6 +512,7 @@ public final class AppConfig {
             sessionSkills = decoded
         }
         computerToolsEnabled = defaults.object(forKey: Keys.computerTools) as? Bool ?? true
+        browserToolsEnabled = defaults.object(forKey: Keys.browserTools) as? Bool ?? true
         queuePaused = defaults.bool(forKey: Keys.queuePaused)
         queueResumeOnLaunch = defaults.bool(forKey: Keys.queueResume)
         subagentsUsePrimary = defaults.object(forKey: Keys.subagentsUsePrimary) as? Bool ?? true
@@ -554,6 +558,7 @@ public final class AppConfig {
         defaults.set(skillSources.rawValue, forKey: Keys.skillSources)
         if let data = try? JSONEncoder().encode(sessionSkills) { defaults.set(data, forKey: Keys.sessionSkills) }
         defaults.set(computerToolsEnabled, forKey: Keys.computerTools)
+        defaults.set(browserToolsEnabled, forKey: Keys.browserTools)
         defaults.set(queuePaused, forKey: Keys.queuePaused)
         defaults.set(queueResumeOnLaunch, forKey: Keys.queueResume)
         defaults.set(subagentsUsePrimary, forKey: Keys.subagentsUsePrimary)

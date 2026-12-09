@@ -101,6 +101,11 @@ public final class AppTransport {
     @ObservationIgnored private var computerGrants: [String: ComputerGrants] = [:]
     /// The iOS simulators, Android emulators and phones the device tools and the Device pane use: one for the app.
     public let deviceHub = DeviceHub()
+    /// The user's own browser (Ludworks Browser): one client for the app, talking to its agent API over 127.0.0.1.
+    /// Nil when Ludworks Browser isn't installed.
+    @ObservationIgnored public let ludworksBrowser: LudworksBrowser?
+    /// Per chat: the browser the browser_* tools drive — its tabs, its site grants. Made once per chat.
+    @ObservationIgnored private var browserChats: [String: BrowserChat] = [:]
     /// Per chat, what the user allowed the device tools (a phone, acting in Plan mode, the Simulator window).
     @ObservationIgnored private var deviceGrants: [String: DeviceGrants] = [:]
     /// While the Device pane is open, every chat gets the device tools (as a phone app's project does).
@@ -197,6 +202,8 @@ public final class AppTransport {
         /// Hash of the skills in the prompt and the tools they enable.
         var skills: Int
         var computerTools: Bool
+        /// Whether the browser_* tools are offered (the setting), and whether Ludworks Browser is installed.
+        var browser: Bool
         var vision: Bool
         /// The vault's names are in the prompt; a change rebuilds it.
         var vault: Int
@@ -304,6 +311,8 @@ public final class AppTransport {
         self.vault = vault ?? CredentialVault(directory: skillLocations.appSupport)
         self.queueFile = queueFile ?? Self.defaultQueueFile
         self.memory = memory ?? HarnessMemory(appSupport: skillLocations.appSupport)
+        // The user's own browser, when it's installed (the browser_* tools drive it; see `browserBlock`).
+        if LudworksBrowser.installedApp != nil { ludworksBrowser = LudworksBrowser() } else { ludworksBrowser = nil }
         self.promptHistory = PromptHistoryStore(
             fileURL: skillLocations.appSupport.appendingPathComponent("prompt-history.json"))
         self.attachments = AttachmentStore(
@@ -442,6 +451,7 @@ public final class AppTransport {
         engineKeys[id] = nil
         computerGrants[id] = nil
         deviceGrants[id] = nil
+        browserChats[id] = nil
         fileLedgers[id] = nil
         vaultGrants[id] = nil
         backgroundPools.removeValue(forKey: id)?.stopAll()
@@ -1161,6 +1171,8 @@ public final class AppTransport {
         // spelled out for smaller ones (see `WorkingRules`).
         prompt += "\n\n" + WorkingRules.persistence
         if config.computerToolsEnabled { prompt += "\n\n" + WorkingRules.screen }
+        // The user's own browser: how to drive it (see `BrowserRules`).
+        if let browser = browserBlock() { prompt += "\n\n" + browser }
         // A phone app's project, or the Device pane open: the device tools, and how to test on a device.
         let devices = deviceBlock(for: vm)
         if let devices { prompt += "\n\n" + devices }
@@ -1236,6 +1248,11 @@ public final class AppTransport {
         // Background processes: the model's own long-running programs (game
         // engines, dev servers, REPLs) that keep running between tool calls.
         extra.append(contentsOf: ToolRegistry.processes())
+        // The user's own browser (Ludworks Browser): the browser_* tools, sent to its agent API. One BrowserChat per
+        // chat: its tabs and the sites it was allowed to act on live there (see `browserChat`).
+        if config.browserToolsEnabled, let backend = ludworksBrowser {
+            extra.append(contentsOf: ToolRegistry.browserTools(backend: backend, chat: browserChat(for: sessionID, title: vm.title)))
+        }
         // Seeing/steering the machine — screenshots, windows, a11y trees,
         // clicks, keystrokes. Off with the computerToolsEnabled kill switch;
         // each first use in a chat still asks (Engine.computerGate).
@@ -1550,6 +1567,27 @@ public final class AppTransport {
         let fresh = DeviceGrants()
         deviceGrants[sessionID] = fresh
         return fresh
+    }
+
+    // MARK: - Browser
+
+    /// One `BrowserChat` per chat, kept across engine rebuilds: the tabs the chat opened and the sites it was
+    /// allowed to act on live there (see `BrowserChat`). The chat's title labels the browser's window for it.
+    private func browserChat(for sessionID: String, title: String) -> BrowserChat {
+        if let existing = browserChats[sessionID] {
+            existing.title = title
+            return existing
+        }
+        let fresh = BrowserChat(id: sessionID, title: title)
+        browserChats[sessionID] = fresh
+        return fresh
+    }
+
+    /// What the prompt says about the browser, when the chat has the browser tools: the user's own Ludworks Browser.
+    /// Nil otherwise.
+    func browserBlock() -> String? {
+        guard config.browserToolsEnabled, ludworksBrowser != nil else { return nil }
+        return BrowserRules.ludworks
     }
 
     // MARK: - Devices
@@ -2548,6 +2586,7 @@ public final class AppTransport {
         systemPrompts[id] = nil
         backgroundPools.removeValue(forKey: id)?.stopAll()
         chatBoxes.removeValue(forKey: id)
+        browserChats[id] = nil
         queue.detachSession(id)
         archive.archive(id, from: log, reason: reason)
         sessions.removeAll { $0.id == id }
@@ -2660,6 +2699,7 @@ public final class AppTransport {
         let backups = profile.isGuardianChatOnly ? [] : backupProfiles(unattended: unattended)
         let key = EngineKey(profile: profile, window: window, thinking: thinking, preset: vm.preset,
                             skills: skillState.signature, computerTools: config.computerToolsEnabled,
+                            browser: config.browserToolsEnabled && ludworksBrowser != nil,
                             vision: visionOn(for: profile), vault: vault.revision, agents: agentsStamp(for: vm),
                             backups: backups, servers: subagentServerEntries, unattended: unattended,
                             folders: vm.additionalFolders, agentMode: vm.isAgent,
