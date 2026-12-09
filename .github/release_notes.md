@@ -9,7 +9,7 @@ prompt on first launch — right-click the app and choose **Open**, or run:
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
-## What's new in 0.21.0 — talk to the agent while it works, earlier prompts on a key, a new look
+## What's new in 0.21.0 — talk to the agent while it works, browser tools, earlier prompts on a key, a new look
 
 - **Send while the agent works.** ↩ while a turn runs sends into it: the agent
   reads the message at its next step (after the step it is on) and changes
@@ -37,6 +37,11 @@ xattr -d com.apple.quarantine /Applications/Vision.app
   Layout**; remembered): activity bar, explorer, tabbed editor, terminal panel,
   the agent on the right, and a status bar with the folder, branch, Ln/Col,
   model and context.
+- **The agent can use your browser.** Settings ▸ Harness ▸ "Let the agent use my
+  browser" gives it the `browser_*` tools — navigate, read, click, type, fill
+  forms, screenshot and more — in your own Ludworks Browser, signed into your
+  sites. The agent works in its own tabs; you can watch or take over any time.
+  Acting on a page asks once per site (plan mode asks every time).
 
 ## What's new in 0.20.0 — pictures that fit, plain answers, an optional editor, Vision for iPhone
 
