@@ -118,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Drafts, the prompt ledger and goal checkpoints are written on queues of their own; let the last writes land.
         AppTransport.waitForDraftWrites()
+        AppTransport.waitForQueueWrites()
         PromptHistoryStore.waitForWrites()
         GoalCheckpointStore.waitForWrites()
     }

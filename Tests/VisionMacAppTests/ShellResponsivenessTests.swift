@@ -228,6 +228,25 @@ final class ShellResponsivenessTests: XCTestCase {
         XCTAssertTrue(transport.projectContext?.instructions.contains { $0.text.contains("second rules") } ?? false)
     }
 
+    // MARK: The task queue on disk
+
+    func testQueueChangesAreGatheredAndWrittenOffTheMainThread() async throws {
+        let transport = try transport()
+        let file = root.appendingPathComponent("task-queue.json")
+        transport.queueWriteDelay = 0.05
+        transport.queueAdd("one")
+        transport.queueAdd("two")
+        transport.queueAdd("three")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "nothing written on the spot")
+        try await waitUntil { FileManager.default.fileExists(atPath: file.path) }
+        AppTransport.waitForQueueWrites()
+        let onDisk = try JSONDecoder().decode(TaskQueue.self, from: Data(contentsOf: file))
+        XCTAssertEqual(onDisk.tasks.map(\.title), ["one", "two", "three"])
+        transport.queueAdd("four")
+        transport.flushQueue(wait: true)
+        XCTAssertEqual(try JSONDecoder().decode(TaskQueue.self, from: Data(contentsOf: file)).tasks.count, 4)
+    }
+
     private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() {

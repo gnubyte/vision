@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Observation
 import VisionHarnessCore
 
@@ -166,7 +167,7 @@ public final class AppTransport {
     /// The unattended work list. One queue per app; persisted so a week-long
     /// run survives restarts.
     public var queue: TaskQueue = TaskQueue() {
-        didSet { persistQueue() }
+        didSet { scheduleQueueWrite() }
     }
     /// While `true`, the runner keeps working queued tasks one after another.
     public private(set) var queueRunning = false
@@ -339,6 +340,7 @@ public final class AppTransport {
         loadGoalCheckpoints()
         refreshDrafts()
         loadQueue()
+        flushQueueOnTermination()
         // Chats that can't be written, or couldn't be read back, are said out loud.
         log.onWriteError = { [weak self] reason in self?.reportSaveFailure("this conversation", reason) }
         if banner == nil, !log.unreadableFiles.isEmpty {
@@ -582,16 +584,59 @@ public final class AppTransport {
         }
     }
 
-    private func persistQueue() {
-        do {
-            let data = try JSONEncoder().encode(queue)
-            try FileManager.default.createDirectory(at: queueFile.deletingLastPathComponent(),
-                                                    withIntermediateDirectories: true)
-            try data.write(to: queueFile, options: .atomic)
-        } catch {
-            // Non-fatal — the in-memory queue keeps working for this session — but not silent: a queue that
-            // isn't on disk is gone after a restart.
-            reportSaveFailure("the task queue", error.localizedDescription)
+    /// How long changes to the queue are gathered before it is written. The queue changes every round of a task
+    /// (and on every note), and each write is the whole queue — attachments included — as JSON.
+    @ObservationIgnored var queueWriteDelay: TimeInterval = 0.5
+    @ObservationIgnored private var queueWriteScheduled = false
+    /// Queue writes happen here, in order, off the main thread.
+    private nonisolated static let queueIO = DispatchQueue(label: "vision.queue.io", qos: .utility)
+    @ObservationIgnored private var terminationObserver: NSObjectProtocol?
+
+    private func scheduleQueueWrite() {
+        guard !queueWriteScheduled else { return }
+        queueWriteScheduled = true
+        let delay = queueWriteDelay
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+            self?.flushQueue()
+        }
+    }
+
+    /// Write the queue now if a change is waiting; `wait` blocks until it is on disk (quitting, tests).
+    public func flushQueue(wait: Bool = false) {
+        if queueWriteScheduled {
+            queueWriteScheduled = false
+            // A value: taking it is cheap. Turning it into JSON happens on the writer's queue.
+            let snapshot = queue
+            let file = queueFile
+            Self.queueIO.async { [weak self] in
+                do {
+                    let data = try JSONEncoder().encode(snapshot)
+                    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                            withIntermediateDirectories: true)
+                    try data.write(to: file, options: .atomic)
+                } catch {
+                    // Non-fatal — the in-memory queue keeps working for this session — but not silent: a queue that
+                    // isn't on disk is gone after a restart.
+                    let reason = error.localizedDescription
+                    Task { @MainActor [weak self] in self?.reportSaveFailure("the task queue", reason) }
+                }
+            }
+        }
+        if wait { Self.queueIO.sync {} }
+    }
+
+    /// Wait until every queue write handed to the writer is on disk.
+    public nonisolated static func waitForQueueWrites() {
+        queueIO.sync {}
+    }
+
+    /// The last change to the queue gets to the disk when the app quits.
+    private func flushQueueOnTermination() {
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushQueue(wait: true) }
         }
     }
 
