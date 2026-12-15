@@ -680,18 +680,28 @@ beside the Device pane and the plan without crowding them.
 takes a picture as well as text: a screenshot, Preview's **Copy**, a browser's **Copy Image** is attached, the same
 as **+ ▸ Attach Image…**. Files copied or dragged from Finder join by what they are: a picture is attached, a folder
 becomes a folder chip (it joins the chat with the message, as **Add Folder…** does), and any other file becomes a
-file chip, which names it by its full path without sending its contents (that is **Attach File…**). Pictures wait
-above the prompt as small rounded thumbnails — click one to see it full size, × to take it off — and folders and
-files as chips with their Finder icon and name. The message you send shows the same thumbnails and chips under its
-bubble, and they come back when the chat is opened again. Right-click any picture in the chat — one you sent or one
-a tool captured — for **Copy Image** and **Save Image…**; right-click a chip for **Copy Path** and **Reveal in
-Finder**.
+file chip, which names it by its full path without sending its contents (that is **Attach File…**).
 
-Behind the chips the message carries a line per link with the absolute path — `Attached file: /Users/pat/notes/plan.md`,
-`Attached folder: /Users/pat/code/api` — and that is what the model reads. A prompt brought back with **⌃↑** or from
-the prompt history, or a draft reopened after a relaunch, has those lines written out in full, so you can see and
-edit exactly what it referenced; sending it again doesn't repeat them. (A line typed into the text names a path but,
-unlike a folder chip, adds nothing to what the agent may change without asking.)
+What waits to go out sits inside the composer, above the prompt, as cards the way Claude's own app shows them: a
+picture as a square thumbnail, a folder or file as a document tile with its type on it ("PDF", "DMG", "SWIFT"), its
+name and its size ("296.2 MB") or "Folder". Click a picture to see it full size, click a file to Quick Look it; × on
+hover takes a card off (VoiceOver has it as **Remove**). Right-click for **Copy Image**, **Save Image…**, **Quick
+Look**, **Reveal in Finder** and **Copy Path**. The cards keep to one row as tall as a card — more than fit scroll
+sideways — so the box grows by one step when the first arrives and doesn't move while the thumbnails load. The
+message you send shows the same cards, a little smaller, under its bubble, and they come back when the chat is opened
+again.
+
+Behind the cards the message carries a line per link with the absolute path — `Attached file: /Users/pat/notes/plan.md`,
+`Attached folder: /Users/pat/code/api` — and that is what the model reads. A prompt brought back with **⌃↑**, with
+**Reuse in composer** from the prompt history, a draft reopened after a relaunch, or a message the agent stopped
+before reading turns into text in the same way, pictures included: every picture and file it carried is written out
+with the path it is kept at — `Attached image: /Users/pat/Library/Application Support/Vision/attachments/ab12…-shot.png`
+— so you can see and edit exactly what it referenced. While those lines are in the prompt the tray still shows the
+pictures and files, as cards with a dashed outline (a broken picture, with the path in its tooltip, when it isn't
+there any more); × on one takes its line out. Sending it makes each picture still on disk a picture of the message
+again, so the model sees it as well as its path, without writing any line twice; one that's gone goes as its line and
+the chat says so. (A line typed into the text names a path but, unlike a folder chip, adds nothing to what the agent
+may change without asking.)
 
 ### Chats without a project
 

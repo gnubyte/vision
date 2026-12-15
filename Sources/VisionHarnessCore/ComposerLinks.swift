@@ -9,12 +9,20 @@ import Foundation
 // transcript turns the block of lines at the end back into chips (`split`), and `compose` puts the same lines back, so
 // the two always agree. A file link names the file and nothing more: it doesn't send the file's contents (that is
 // "Attach File…") and, unlike a folder chip, widens nothing the agent may do without asking.
+//
+// A picture or a file a prompt carried is kept on disk (`AttachmentStore`), and a prompt recalled into the box — ⌃↑,
+// Prompt History ▸ Reuse, a draft opened after a relaunch, a message the agent stopped before reading — writes each
+// one out the same way: "Attached image: /…/attachments/ab12…-shot.png", "Attached file: /…". The composer shows those
+// lines as picture and file cards while they are in the text, and sending the prompt makes each picture that is still
+// on disk a picture of the message again, so the model sees it as well as its path.
 
 /// One folder or file a message links to, by absolute path.
 public struct ComposerLink: Hashable, Sendable, Codable {
     public enum Kind: String, Hashable, Sendable, Codable {
         case folder
         case file
+        /// A picture by path: sent as a picture again while the file is there (see the comment at the top).
+        case image
     }
 
     public var kind: Kind
@@ -27,6 +35,7 @@ public struct ComposerLink: Hashable, Sendable, Codable {
 
     public static func folder(_ path: String) -> ComposerLink { .init(kind: .folder, path: path) }
     public static func file(_ path: String) -> ComposerLink { .init(kind: .file, path: path) }
+    public static func image(_ path: String) -> ComposerLink { .init(kind: .image, path: path) }
 
     /// What a chip shows: the last part of the path.
     public var name: String {
@@ -41,18 +50,21 @@ public struct ComposerLink: Hashable, Sendable, Codable {
 public enum ComposerLinks {
     /// How a linked file is written at the end of a message, before its absolute path.
     public static let filePrefix = "Attached file: "
+    /// How a kept picture is written in a recalled prompt, before its absolute path.
+    public static let imagePrefix = "Attached image: "
 
     public static func prefix(for kind: ComposerLink.Kind) -> String {
         switch kind {
         case .folder: ChatFolders.linePrefix
         case .file: filePrefix
+        case .image: imagePrefix
         }
     }
 
-    /// The link a line names, or nil when it isn't one ("Attached folder: /path" or "Attached file: /path", the path
-    /// absolute; spaces around it don't count).
+    /// The link a line names, or nil when it isn't one ("Attached folder: /path", "Attached file: /path" or
+    /// "Attached image: /path", the path absolute; spaces around it don't count).
     public static func parse(line: some StringProtocol) -> ComposerLink? {
-        for kind in [ComposerLink.Kind.folder, .file] {
+        for kind in [ComposerLink.Kind.folder, .file, .image] {
             let prefix = prefix(for: kind)
             guard line.hasPrefix(prefix) else { continue }
             let path = line.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
@@ -105,6 +117,78 @@ public enum ComposerLinks {
         guard !links.isEmpty else { return saved }
         let held = Set(chips)
         return compose(body, links: links.filter { !held.contains($0) })
+    }
+
+    /// Whether `text` may name any link at all: a quick look before reading it line by line (every line starts
+    /// "Attached ").
+    public static func mayName(_ text: String) -> Bool {
+        text.contains("Attached ")
+    }
+
+    /// The pictures and files a text names by path, anywhere in it, each once and in order — what the composer shows
+    /// as cards while a recalled prompt is in the box. Folder lines aren't included (a folder joins a chat only from
+    /// a chip).
+    public static func referenced(in text: String) -> [ComposerLink] {
+        guard mayName(text) else { return [] }
+        var seen = Set<ComposerLink>()
+        return links(in: text).filter { $0.kind != .folder && seen.insert($0).inserted }
+    }
+
+    /// A prompt as it comes back into the box (⌃↑, Prompt History ▸ Reuse, a returned message): its words, then a
+    /// line for every picture and file it carried that is kept on disk ("Attached image: /…", "Attached file: /…").
+    /// A line the text already has isn't written twice, so a prompt that was sent with its lines comes back the same.
+    /// A picture named by a line outside the store (a path typed or pasted into the prompt) travels as a kept copy,
+    /// so the message carries both; that copy isn't written out again either.
+    public static func recallText(_ text: String, attachments: [AttachmentReference]) -> String {
+        let named = links(in: text)
+        let links = attachments.compactMap { file -> ComposerLink? in
+            guard let path = file.path, path.hasPrefix("/"), !named.contains(where: { covers($0, file) }) else {
+                return nil
+            }
+            return file.isImage ? .image(path) : .file(path)
+        }
+        return links.isEmpty ? text : compose(text, links: links)
+    }
+
+    /// Whether `file`, kept with a message, is what `link` names: the same path, or — for a picture line whose path is
+    /// outside the store — the copy sending it made (kept under the file's own name, or the name with ".png" when it
+    /// was re-encoded). A line that names a kept file ("…/0123456789abcdef-shot.png") matches by path only, so two
+    /// pictures that only share a name stay two.
+    public static func covers(_ link: ComposerLink, _ file: AttachmentReference) -> Bool {
+        guard let path = file.path else { return false }
+        if path == link.path { return true }
+        guard link.kind == .image, file.isImage else { return false }
+        let own = (link.path as NSString).lastPathComponent
+        guard AttachmentStore.attachedName(ofKeptFile: link.path) == own else { return false }
+        let names = [own, (own as NSString).deletingPathExtension + ".png"]
+        guard names.contains(file.name) else { return false }
+        // And it is the store's copy: a content prefix, then that name as the store writes it.
+        let kept = (path as NSString).lastPathComponent
+        return kept != AttachmentStore.attachedName(ofKeptFile: path)
+            && AttachmentStore.attachedName(ofKeptFile: path) == AttachmentStore.keptName(file.name)
+    }
+
+    /// `text` without the lines that name `link` (a card's × in the composer). When what's left ends in blank lines
+    /// only because the line went, they go too.
+    public static func removing(_ link: ComposerLink, from text: String) -> String {
+        let all = lines(of: text)
+        var out = ""
+        var keptAny = false
+        var removed = false
+        var removedAtEnd = false
+        for (index, line) in all.enumerated() {
+            if parse(line: line) == link {
+                removed = true
+                removedAtEnd = all[(index + 1)...].allSatisfy { $0.allSatisfy(\.isWhitespace) || parse(line: $0) == link }
+                continue
+            }
+            // The break before this line, as the text had it ("\n" or a pasted "\r\n").
+            if keptAny { out += text[all[index - 1].endIndex..<line.startIndex] }
+            out += line
+            keptAny = true
+        }
+        guard removed else { return text }
+        return removedAtEnd ? trimmingTrailingWhitespace(Substring(out)) : out
     }
 
     /// The lines of a text as slices of it. (`Character.isNewline` keeps a pasted "\r\n" as one break, so the
@@ -177,5 +261,17 @@ public enum SentAttachments {
             cursor = index + 1
         }
         return out
+    }
+}
+
+extension AttachmentStore {
+    /// The name a kept file was attached under, read off its path: the file name without the content prefix the store
+    /// puts in front ("…/attachments/0123456789abcdef-shot.png" → "shot.png"). Any other file keeps its own name. A
+    /// picture sent again from its "Attached image:" line goes under this name, so it is kept at the same path.
+    public static func attachedName(ofKeptFile path: String) -> String {
+        let file = (path as NSString).lastPathComponent
+        let hex = file.prefix(16)
+        guard file.count > 17, hex.allSatisfy(\.isHexDigit), file.dropFirst(16).first == "-" else { return file }
+        return String(file.dropFirst(17))
     }
 }

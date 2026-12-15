@@ -92,6 +92,121 @@ final class ComposerLinksTests: XCTestCase {
         XCTAssertEqual(ComposerLinks.restore(ComposerLinks.compose("", links: chips), chips: chips), "")
     }
 
+    // MARK: Pictures written out as lines (a recalled prompt)
+
+    func testAPictureIsALineToo() {
+        XCTAssertEqual(ComposerLink.image("/kept/ab-shot.png").line, "Attached image: /kept/ab-shot.png")
+        XCTAssertEqual(ComposerLinks.parse(line: "Attached image: /My Shots/a b.png "), .image("/My Shots/a b.png"))
+        XCTAssertNil(ComposerLinks.parse(line: "Attached image: shots/a.png"), "only absolute paths")
+        XCTAssertNil(ComposerLinks.parse(line: "attached image: /a.png"), "the prefix as written")
+        // The older lines read as they always did.
+        XCTAssertEqual(ComposerLinks.parse(line: "Attached folder: /code/api"), .folder("/code/api"))
+        XCTAssertEqual(ComposerLinks.parse(line: "Attached file: /n/plan.md"), .file("/n/plan.md"))
+    }
+
+    func testPicturesFilesAndFoldersRoundTrip() {
+        let links: [ComposerLink] = [.image("/Users/pat/Library/Vision/attachments/0123456789abcdef-Pasted-Image-1.png"),
+                                     .image("/Volumes/My Disk/shots/before & after.jpg"),
+                                     .file("/Users/pat/notes/plan v2.md"),
+                                     .folder("/Users/pat/code/my api")]
+        let draft = "Why does the second one look off?\n\nCompare with the plan"
+        let sent = ComposerLinks.compose(draft, links: links)
+        XCTAssertEqual(sent, draft + "\n\n" + links.map(\.line).joined(separator: "\n"))
+        let parts = ComposerLinks.split(sent)
+        XCTAssertEqual(parts.body, draft)
+        XCTAssertEqual(parts.links, links)
+        XCTAssertEqual(ComposerLinks.compose(parts.body, links: parts.links), sent)
+        // Sending it again with the same pictures doesn't write them twice.
+        XCTAssertEqual(ComposerLinks.compose(sent, links: links), sent)
+        // A kept draft whose pictures are still in the box loses their lines; after a relaunch it keeps them.
+        XCTAssertEqual(ComposerLinks.restore(sent, chips: links), draft)
+        XCTAssertEqual(ComposerLinks.restore(sent, chips: []), sent)
+        XCTAssertEqual(ComposerLinks.restore(sent, chips: [links[0]]),
+                       ComposerLinks.compose(draft, links: Array(links.dropFirst())))
+    }
+
+    func testThePicturesAndFilesATextNames() {
+        let text = """
+        Attached image: /a/one.png
+        look at both
+        Attached folder: /code/api
+        Attached file: /n/plan.md
+        Attached image: /a/one.png
+        Attached image: /b/two words.png
+        """
+        XCTAssertEqual(ComposerLinks.referenced(in: text), [.image("/a/one.png"), .file("/n/plan.md"),
+                                                            .image("/b/two words.png")])
+        XCTAssertEqual(ComposerLinks.referenced(in: "nothing here"), [])
+        XCTAssertFalse(ComposerLinks.mayName("plain words"))
+    }
+
+    func testARecalledPromptWritesOutWhatItCarried() {
+        let shot = AttachmentReference(name: "shot.png", kind: .image, bytes: 10,
+                                       path: "/kept/0123456789abcdef-shot.png")
+        let log = AttachmentReference(name: "build log.txt", kind: .file, bytes: 4, path: "/kept/fedcba9876543210-build-log.txt")
+        let lost = AttachmentReference(name: "gone.png", kind: .image, bytes: 3, path: nil)
+        let back = ComposerLinks.recallText("Fix this", attachments: [shot, log, lost])
+        XCTAssertEqual(back, "Fix this\n\nAttached image: /kept/0123456789abcdef-shot.png\n"
+                       + "Attached file: /kept/fedcba9876543210-build-log.txt")
+        // A prompt that was sent with its lines comes back the same.
+        XCTAssertEqual(ComposerLinks.recallText(back, attachments: [shot, log]), back)
+        // Nothing kept: the words as they were.
+        XCTAssertEqual(ComposerLinks.recallText("Just words ", attachments: [lost]), "Just words ")
+        // Folder lines stay under the words, pictures go under them.
+        XCTAssertEqual(ComposerLinks.recallText("x\n\nAttached folder: /code", attachments: [shot]),
+                       "x\n\nAttached folder: /code\nAttached image: /kept/0123456789abcdef-shot.png")
+    }
+
+    func testAPictureTypedByPathComesBackOnce() {
+        // "Attached image: /Users/pat/Desktop/shot 1.png" typed into a prompt went as a picture, kept as a copy.
+        let typed = "Look\n\nAttached image: /Users/pat/Desktop/shot 1.png"
+        let copy = AttachmentReference(name: "shot 1.png", kind: .image, bytes: 9,
+                                       path: "/kept/0123456789abcdef-shot-1.png")
+        XCTAssertTrue(ComposerLinks.covers(.image("/Users/pat/Desktop/shot 1.png"), copy))
+        XCTAssertEqual(ComposerLinks.recallText(typed, attachments: [copy]), typed, "not a second line for the copy")
+        // A HEIC named by path went re-encoded as PNG.
+        let heic = AttachmentReference(name: "IMG_1.png", kind: .image, bytes: 9, path: "/kept/fedcba9876543210-IMG_1.png")
+        XCTAssertTrue(ComposerLinks.covers(.image("/p/IMG_1.HEIC"), heic))
+        // A different picture that only shares the name with a kept file's line stays its own.
+        let other = AttachmentReference(name: "shot.png", kind: .image, bytes: 9, path: "/kept/1111111111111111-shot.png")
+        XCTAssertFalse(ComposerLinks.covers(.image("/kept/0123456789abcdef-shot.png"), other))
+        XCTAssertEqual(ComposerLinks.recallText("x\n\nAttached image: /kept/0123456789abcdef-shot.png", attachments: [other]),
+                       "x\n\nAttached image: /kept/0123456789abcdef-shot.png\nAttached image: /kept/1111111111111111-shot.png")
+        // A picture not kept by the store is only ever its own path.
+        XCTAssertFalse(ComposerLinks.covers(.image("/a/shot.png"),
+                                            AttachmentReference(name: "shot.png", kind: .image, bytes: 1, path: "/b/shot.png")))
+    }
+
+    func testTakingALineOutOfThePrompt() {
+        let text = "Look\n\nAttached image: /a.png\nAttached file: /b c.md"
+        XCTAssertEqual(ComposerLinks.removing(.file("/b c.md"), from: text), "Look\n\nAttached image: /a.png")
+        XCTAssertEqual(ComposerLinks.removing(.image("/a.png"), from: text), "Look\n\nAttached file: /b c.md")
+        // The last line goes with the blank line above it.
+        XCTAssertEqual(ComposerLinks.removing(.image("/a.png"), from: "Look\n\nAttached image: /a.png"), "Look")
+        // In the middle, the rest stays as it was.
+        XCTAssertEqual(ComposerLinks.removing(.image("/a.png"), from: "one\r\nAttached image: /a.png\r\ntwo"),
+                       "one\r\ntwo")
+        XCTAssertEqual(ComposerLinks.removing(.image("/a.png"), from: "Attached image: /a.png\nrest"), "rest")
+        // A line it doesn't name: nothing changes.
+        XCTAssertEqual(ComposerLinks.removing(.image("/z.png"), from: text), text)
+    }
+
+    func testAKeptFileGoesBackUnderItsOwnName() {
+        XCTAssertEqual(AttachmentStore.attachedName(ofKeptFile: "/s/attachments/0123456789abcdef-Pasted-Image-1.png"),
+                       "Pasted-Image-1.png")
+        XCTAssertEqual(AttachmentStore.attachedName(ofKeptFile: "/Users/pat/Desktop/shot.png"), "shot.png")
+        XCTAssertEqual(AttachmentStore.attachedName(ofKeptFile: "/x/0123456789abcdeg-a.png"), "0123456789abcdeg-a.png")
+        // Sent again under that name, a picture is kept at the very same path.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AttachmentStore(root: root)
+        let first = store.reference(MessageAttachment(kind: .image, name: "Pasted Image 1.png", data: Data([1, 2, 3])))
+        let path = try! XCTUnwrap(first.path)
+        let again = store.reference(MessageAttachment(kind: .image, name: AttachmentStore.attachedName(ofKeptFile: path),
+                                                      data: Data([1, 2, 3])))
+        XCTAssertEqual(again.path, path)
+    }
+
     // MARK: What a paste is
 
     func testWhatAPasteIs() {

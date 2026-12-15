@@ -270,10 +270,16 @@ public final class AttachmentStore: @unchecked Sendable {
     /// The file name an attachment is kept under.
     public static func fileName(for attachment: MessageAttachment) -> String {
         let digest = SHA256.hash(data: attachment.data).prefix(8).map { String(format: "%02x", $0) }.joined()
-        let cleaned = String(attachment.name.map { character -> Character in
+        return "\(digest)-\(keptName(attachment.name))"
+    }
+
+    /// An attachment's name as it is written after the content prefix: anything but letters, digits and "._-"
+    /// becomes "-", at most its last 80 characters.
+    public static func keptName(_ name: String) -> String {
+        let cleaned = String(name.map { character -> Character in
             character.isLetter || character.isNumber || "._-".contains(character) ? character : "-"
         }.suffix(80))
-        return "\(digest)-\(cleaned.isEmpty ? "attachment" : cleaned)"
+        return cleaned.isEmpty ? "attachment" : cleaned
     }
 
     /// Where an attachment is (or would be) kept.
