@@ -49,7 +49,10 @@ struct VaultExtrasSection: View {
                         }
                         Spacer()
                         Button("Replace…") { addingCode = true }.controlSize(.small)
-                        Button("Remove", role: .destructive) { Task { await saveCode(nil) } }
+                        Button("Remove", role: .destructive) {
+                            guard confirmRemoveCode() else { return }
+                            Task { await saveCode(nil) }
+                        }
                             .controlSize(.small)
                             .disabled(entry.fingerprint.isEmpty)
                             .help(entry.fingerprint.isEmpty ? "This credential holds only the code" : "Remove the one-time code")
@@ -130,6 +133,17 @@ struct VaultExtrasSection: View {
         }
     }
 
+    /// Removing the setup can't be undone, and without it the user may be locked out of the account.
+    private func confirmRemoveCode() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Remove the one-time code from \(entry.name)?"
+        alert.informativeText = "The setup key is deleted from the Keychain. Unless another authenticator has it, you won't be able to make codes for this account any more."
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
     // MARK: Keychain work (off the main thread)
 
     private func unlock() async -> Bool {
@@ -149,6 +163,8 @@ struct VaultExtrasSection: View {
         let result = await Task.detached { () -> Result<(OneTimeCode?, String?), Error> in
             Result { (try vault.oneTimeCode(for: id), try vault.notes(for: id)) }
         }.value
+        // Locked again (or a newer load started) while the Keychain was read: keep nothing.
+        guard !Task.isCancelled, unlocked else { return }
         switch result {
         case .success(let (c, n)): code = c; notes = n
         case .failure(let e): error = e.localizedDescription
@@ -190,7 +206,8 @@ private struct LiveCode: View {
     @State private var copied = false
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
+        // Tick on whole seconds, so the code changes the moment its period ends.
+        TimelineView(.periodic(from: Date(timeIntervalSince1970: Date.now.timeIntervalSince1970.rounded(.down)), by: 1)) { context in
             let now = context.date
             let remaining = code.secondsRemaining(at: now)
             let current = code.code(at: now)

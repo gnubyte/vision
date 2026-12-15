@@ -474,10 +474,14 @@ public final class CredentialVault: @unchecked Sendable {
 
     /// A usable vault name made from free text ("GitHub (work)" → "GitHub_work"),
     /// not in `taken` (lower-cased names): "_2", "_3"… is added when it is.
+    /// Only ASCII letters and digits are kept (accents and other scripts are transliterated
+    /// first, "Café" → "Cafe"): the agent's `{{vault:NAME}}` placeholder matches no others.
     public static func usableName(from text: String, taken: Set<String>, fallback: String = "CREDENTIAL") -> String {
+        let latin = text.applyingTransform(.toLatin, reverse: false)?
+            .applyingTransform(.stripDiacritics, reverse: false) ?? text
         var base = ""
-        for scalar in text.unicodeScalars {
-            if isNameScalar(scalar) {
+        for scalar in latin.unicodeScalars {
+            if scalar.isASCII, isNameScalar(scalar) {
                 base.unicodeScalars.append(scalar)
             } else if !base.hasSuffix("_") {
                 base += "_"

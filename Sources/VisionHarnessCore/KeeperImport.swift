@@ -328,7 +328,8 @@ public struct VaultImportPlan: Sendable {
         case new
         /// Already in the vault, as this entry name, or earlier in the same file.
         case duplicate(of: String)
-        /// The name belongs to a different credential already in the vault.
+        /// The name belongs to a different credential already in the vault, or the same
+        /// credential is there without the one-time code the record carries.
         case conflict(existingID: String, existingName: String)
     }
 
@@ -376,12 +377,25 @@ public struct VaultImportPlan: Sendable {
                 items.append(Item(record: record, name: record.title, status: .duplicate(of: record.title)))
                 continue
             }
+            let base = CredentialVault.usableName(from: record.title, taken: [], fallback: "KEEPER_RECORD")
+            // The same password and login is only the same credential when it is for the same
+            // site too (same URL, or the name this title gives): a reused password on another
+            // site is a different login and still comes in.
             if !fingerprint.isEmpty,
-               let same = existing.first(where: { $0.fingerprint == fingerprint && $0.username?.lowercased() == user }) {
-                items.append(Item(record: record, name: same.name, status: .duplicate(of: same.name)))
+               let same = existing.first(where: {
+                   $0.fingerprint == fingerprint && $0.username?.lowercased() == user
+                       && Self.sameSite($0, record: record, base: base)
+               }) {
+                if record.oneTimeCode != nil, !same.hasOneTimeCode {
+                    // Already there, but without the one-time code the export carries: let the
+                    // user replace it (and gain the code) rather than silently dropping the code.
+                    items.append(Item(record: record, name: same.name,
+                                      status: .conflict(existingID: same.id, existingName: same.name)))
+                } else {
+                    items.append(Item(record: record, name: same.name, status: .duplicate(of: same.name)))
+                }
                 continue
             }
-            let base = CredentialVault.usableName(from: record.title, taken: [], fallback: "KEEPER_RECORD")
             if let clash = byName[base.lowercased()] {
                 items.append(Item(record: record, name: base, status: .conflict(existingID: clash.id, existingName: clash.name)))
                 continue
@@ -391,6 +405,17 @@ public struct VaultImportPlan: Sendable {
             items.append(Item(record: record, name: name, status: .new))
         }
         self.items = items
+    }
+
+    /// An existing entry is for the same site as a record when both have the same URL, or
+    /// its name is the one the record's title gives ("GitHub_work", or "GitHub_work_2").
+    private static func sameSite(_ entry: VaultEntry, record: ImportedCredential, base: String) -> Bool {
+        if let a = entry.url?.lowercased(), let b = record.url?.lowercased(), a == b { return true }
+        let name = entry.name.lowercased(), stem = base.lowercased()
+        if name == stem { return true }
+        guard name.hasPrefix(stem + "_") else { return false }
+        let suffix = name.dropFirst(stem.count + 1)
+        return !suffix.isEmpty && suffix.allSatisfy(\.isNumber)
     }
 
     public var newCount: Int { items.filter { $0.status == .new }.count }

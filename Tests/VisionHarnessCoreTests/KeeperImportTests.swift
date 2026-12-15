@@ -168,17 +168,19 @@ final class KeeperImportTests: XCTestCase {
 
     func testPlanFindsDuplicatesAndConflicts() throws {
         let vault = CredentialVault(directory: dir, store: MemoryBlobStore())
-        // Same password and login as the Keeper record → duplicate.
-        _ = try vault.add(name: "keeper-login", value: "fake-pass-2", kind: .password, username: "me@example.com")
+        // Same password, login and site (the name its title gives) as the Keeper record, with its
+        // one-time code already → duplicate.
+        _ = try vault.add(name: "Keeper", value: "fake-pass-2", kind: .password, username: "me@example.com",
+                          oneTimeCode: OneTimeCode(seed))
         // Same name as "Typed record" but a different secret → conflict.
         let clash = try vault.add(name: "Typed_record", value: "something-else")
 
         let parsed = try KeeperImport.parse(Data(fixture.utf8))
         let plan = VaultImportPlan(records: parsed.records, existing: vault.all)
         XCTAssertEqual(plan.items.map(\.name),
-                       ["GitHub_work", "keeper-login", "Typed_record", "Authenticator_only", "Broken_code", "GitHub (work)"])
+                       ["GitHub_work", "Keeper", "Typed_record", "Authenticator_only", "Broken_code", "GitHub (work)"])
         XCTAssertEqual(plan.newCount, 3)
-        XCTAssertEqual(plan.duplicates.map(\.status), [.duplicate(of: "keeper-login"), .duplicate(of: "GitHub (work)")])
+        XCTAssertEqual(plan.duplicates.map(\.status), [.duplicate(of: "Keeper"), .duplicate(of: "GitHub (work)")])
         XCTAssertEqual(plan.conflicts.map(\.status), [.conflict(existingID: clash.id, existingName: "Typed_record")])
 
         XCTAssertEqual(plan.drafts(policy: .skip, access: .ask).map(\.name), ["GitHub_work", "Authenticator_only", "Broken_code"])
@@ -189,6 +191,30 @@ final class KeeperImportTests: XCTestCase {
         XCTAssertEqual(replace[1].replacing, clash.id)
         XCTAssertEqual(plan.withCodeCount(policy: .skip), 2)
         XCTAssertEqual(plan.withCodeCount(policy: .replace), 3)
+    }
+
+    func testAReusedPasswordOnAnotherSiteIsNotADuplicate() throws {
+        let vault = CredentialVault(directory: dir, store: MemoryBlobStore())
+        _ = try vault.add(name: "Netflix", value: "reused-pass", kind: .password, username: "me@example.com")
+        let records = [ImportedCredential(title: "Hulu", username: "me@example.com", password: "reused-pass"),
+                       ImportedCredential(title: "Netflix", username: "me@example.com", password: "reused-pass")]
+        let plan = VaultImportPlan(records: records, existing: vault.all)
+        XCTAssertEqual(plan.items.map(\.status), [.new, .duplicate(of: "Netflix")])
+    }
+
+    func testTheSameLoginWithoutItsCodeIsAConflictNotADuplicate() throws {
+        let vault = CredentialVault(directory: dir, store: MemoryBlobStore())
+        let old = try vault.add(name: "Mail", value: "pass", kind: .password, username: "me", url: "https://mail.example.com")
+        let code = try XCTUnwrap(OneTimeCode(seed))
+        let records = [ImportedCredential(title: "Webmail", username: "me", password: "pass",
+                                          url: "https://mail.example.com", oneTimeCode: code)]
+        let plan = VaultImportPlan(records: records, existing: vault.all)
+        XCTAssertEqual(plan.items.map(\.status), [.conflict(existingID: old.id, existingName: "Mail")])
+        let replace = plan.drafts(policy: .replace, access: .ask)
+        XCTAssertEqual(replace.map(\.name), ["Mail"])
+        XCTAssertEqual(replace.first?.replacing, old.id)
+        try vault.addAll(replace)
+        XCTAssertEqual(try vault.oneTimeCode(for: old.id), code)
     }
 
     func testImportStoresCodesAndNotesInTheKeychainOnly() throws {
@@ -278,5 +304,9 @@ final class KeeperImportTests: XCTestCase {
         XCTAssertEqual(CredentialVault.usableName(from: "!!!", taken: [], fallback: "X"), "X")
         XCTAssertEqual(CredentialVault.usableName(from: "Mail", taken: ["mail", "mail_2"]), "Mail_3")
         XCTAssertTrue(CredentialVault.isValidName(CredentialVault.usableName(from: String(repeating: "long ", count: 40), taken: [])))
+        // Placeholders only match ASCII names.
+        XCTAssertEqual(CredentialVault.usableName(from: "Café Crème", taken: []), "Cafe_Creme")
+        let other = CredentialVault.usableName(from: "Банк", taken: [])
+        XCTAssertFalse(VaultPlaceholders.names(in: "{{vault:\(other)}}").isEmpty, other)
     }
 }

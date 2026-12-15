@@ -80,6 +80,10 @@ struct KeeperImportSheet: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 let count = plan?.drafts(policy: policy, access: access).count ?? 0
                 Button(importing ? "Importing…" : "Import \(count) Credential\(count == 1 ? "" : "s")") {
+                    // Mark it now, not inside the task: a second click before the task starts
+                    // would otherwise run the import twice (and report the second's name clash).
+                    guard !importing else { return }
+                    importing = true
                     Task { await runImport() }
                 }
                 .keyboardShortcut(.defaultAction)
@@ -106,8 +110,7 @@ struct KeeperImportSheet: View {
     }
 
     private func runImport() async {
-        guard let plan else { return }
-        importing = true
+        guard let plan else { importing = false; return }
         let drafts = plan.drafts(policy: policy, access: access)
         let vault = vault
         let result = await Task.detached { () -> Result<Int, Error> in
@@ -196,7 +199,7 @@ private struct KeeperImportPreview: View {
     private var conflicts: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Name conflicts").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-            Text("A different credential in the vault already has these names:")
+            Text("These take the name of a different credential in the vault, or match one that has no one-time code yet:")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
             list(plan.conflicts.map { item in
                 var line = item.name
