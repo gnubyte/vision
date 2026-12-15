@@ -531,11 +531,12 @@ private struct SessionRow: View {
                         Text("·").font(.system(size: 10)).foregroundStyle(.tertiary)
                     }
                     if let started = TranscriptStamp.known(session.startedAt) {
-                        Text(TranscriptStamp.short(started))
+                        let stamp = SessionRowStamp.of(started)
+                        Text(stamp.short)
                             .font(.system(size: 10))
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
-                            .help("Started \(TranscriptStamp.full(started))")
+                            .help("Started \(stamp.full)")
                         Text("·").font(.system(size: 10)).foregroundStyle(.tertiary)
                     }
                     Text(session.updatedAt.relativeLabel)
@@ -615,6 +616,20 @@ struct PersonAvatar: View {
         ZStack {
             Circle().fill(Color.accentColor.opacity(0.25))
             Text(initials).font(.system(size: size * 0.42, weight: .semibold))
+        }
+    }
+}
+
+/// A chat's start time as its sidebar row shows it, formatted once: the sidebar redraws every row whenever any chat
+/// changes, and a chat's start never moves.
+private enum SessionRowStamp {
+    struct Stamp: Sendable { let short: String; let full: String }
+    private static let cache = BoundedCache<String, Stamp>(capacity: 2_048)
+
+    static func of(_ date: Date) -> Stamp {
+        // (The time zone is in the key: moving to another one shows the times anew.)
+        cache.value(for: "\(date.timeIntervalSinceReferenceDate)|\(TimeZone.current.identifier)") {
+            Stamp(short: TranscriptStamp.short(date), full: TranscriptStamp.full(date))
         }
     }
 }

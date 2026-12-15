@@ -143,10 +143,11 @@ public enum FileEdits {
     }
 
     /// Lines added and removed going from `old` to `new`: a line diff, so lines the two blocks share aren't counted.
-    /// Blocks too big to diff cheaply count every line on each side.
+    /// Blocks too big to diff cheaply count every line on each side. (It runs on the main thread as a tool finishes:
+    /// the diff's cost grows with lines × differences, so the cap stays small.)
     public static func lineDelta(old: String, new: String) -> (added: Int, removed: Int) {
         let before = lines(old), after = lines(new)
-        guard before.count + after.count <= 4_000 else { return (after.count, before.count) }
+        guard before.count + after.count <= 600 else { return (after.count, before.count) }
         var added = 0, removed = 0
         for change in after.difference(from: before) {
             switch change {

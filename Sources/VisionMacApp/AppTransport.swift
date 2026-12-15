@@ -1334,17 +1334,9 @@ public final class AppTransport {
                 guard let self else { return false }
                 return await self.askGate(sessionID: sessionID, gateID: id, name: name, detail: detail)
             },
-            onTodos: { [weak self] todos in
-                Task { @MainActor [weak self] in
-                    guard let self, let vm = self.sessions.first(where: { $0.id == sessionID }) else { return }
-                    vm.setTodos(todos)
-                    if !todos.isEmpty {
-                        // One item is a note, not a plan.
-                        if todos.count > 1 { self.markPlanned(vm) }
-                        self.planAppeared(in: vm)
-                    }
-                }
-            },
+            // The todo list arrives as a `.todos` event, in order with the streamed text and tool cards around it
+            // (a callback of its own would overtake events still buffered for the next screen refresh).
+            onTodos: { _ in },
             compaction: { [weak self] used, messages in
                 await self?.compactTranscript(sessionID: sessionID, used: used, messages: messages)
                     ?? messages
@@ -1928,11 +1920,16 @@ public final class AppTransport {
 
     /// The most recent `/goal` text in a timeline (display form "🎯 /goal …"),
     /// so a bare `/goal` can resume it even after a relaunch.
+    /// The notice a forgotten goal leaves (the banner's ✕): the transcript scan for a goal to resume stops there.
+    static let goalForgottenNotice = "Goal forgotten"
+
     static func lastGoal(in entries: [ChatEntry]) -> String? {
         for entry in entries.reversed() {
             guard case .message(let body) = entry.kind else { continue }
             // The latest goal already finished: nothing to resume.
-            if body.role == .notice, body.text.hasPrefix("✅ Goal complete") { return nil }
+            if body.role == .notice, body.text.hasPrefix("✅ Goal complete") || body.text.hasPrefix(goalForgottenNotice) {
+                return nil
+            }
             guard body.role == .user else { continue }
             for prefix in ["🎯 /goal (resuming) ", "🎯 /goal "] where body.text.hasPrefix(prefix) {
                 let goal = String(body.text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2229,6 +2226,8 @@ public final class AppTransport {
         vm.acceptsSteering = true
         // How the turn ended, for what was sent into it and never read: a turn that ended by itself sends it next.
         var endedByItself = true
+        // The prompt's attachments as kept on disk, for its bubble.
+        var kept: [AttachmentReference]?
         // A new prompt begins a new turn: fresh phases, a fresh prompt-history row. A resumed goal
         // (a blocked queue task picked back up) keeps its row and continues the same turn.
         if !resumingGoal {
@@ -2238,11 +2237,12 @@ public final class AppTransport {
             // Signed into Guardian: the prompt goes to the account's history.
             if let guardianSync { guardianSync(record, sessionID) }
             // The durable ledger (every mode), with attachments carried in.
+            kept = await keepOffMain(attachments)
             promptHistory.add(.init(chatID: sessionID, chatTitle: vm.title,
                                     mode: promptMode(for: vm), text: text,
                                     turnID: vm.turnPhase?.turnID,
                                     attachments: attachments.map { $0.name },
-                                    attachmentFiles: await keepOffMain(attachments)))
+                                    attachmentFiles: kept))
             // A goal is planned work from its first round.
             if goal != nil { markPlanned(vm) }
         }
@@ -2271,7 +2271,8 @@ public final class AppTransport {
             if let goal {
                 finished = try await runGoal(vm, goal: goal, resuming: resumingGoal) == .complete
             } else {
-                let result = try await turn(vm, modelText: modelText ?? text, displayText: text, attachments: attachments)
+                let result = try await turn(vm, modelText: modelText ?? text, displayText: text, attachments: attachments,
+                                            kept: kept)
                 // Cut off by the step limit: mid-work, whatever it said — not finished.
                 finished = !result.hitIterationLimit
             }
@@ -2421,7 +2422,7 @@ public final class AppTransport {
             if !kickedOff {
                 if auto {
                     modelText = resuming ? GoalProtocol.resumeAuto(goal) : GoalProtocol.kickoffAuto(goal)
-                    displayText = resuming ? "🚀 queue (resuming): \(goal)" : "🚀 queue: \(goal)"
+                    displayText = resuming ? "🚀 queue (resuming): \(goal)" : Self.queueKickoffMarker + goal
                 } else {
                     modelText = resuming ? (resumeFrom.map(GoalProtocol.resume(from:)) ?? GoalProtocol.resume(goal))
                         : GoalProtocol.kickoff(goal)
@@ -2673,6 +2674,8 @@ public final class AppTransport {
         reload()
         selectedID = id
         if let vm = selected { hydrate(vm) }
+        // Archiving kept its unfinished goal (if any): bring the Resume Goal banner back with it.
+        loadGoalCheckpoint(for: id)
     }
 
     public let archive: ChatArchive
@@ -2719,7 +2722,7 @@ public final class AppTransport {
     }
 
     private func turn(_ vm: SessionVM, modelText: String, displayText: String,
-                      attachments: [MessageAttachment]) async throws -> RunResult {
+                      attachments: [MessageAttachment], kept: [AttachmentReference]? = nil) async throws -> RunResult {
         let sessionID = vm.id
         // A chat whose timeline was released (archived queue chat) or never
         // loaded: bring it back first, so the model keeps its history and a
@@ -2734,7 +2737,12 @@ public final class AppTransport {
             transcripts[sessionID] = vm.entries.isEmpty ? [] : Self.replayMessages(vm.entries)
         }
         let userEntryID = vm.appendMessage(.user, displayText)
-        showAttachments(attachments, onMessage: userEntryID, in: vm)
+        // Already kept for the prompt history (`runTurn`): show those, not a second copy hashed again.
+        if let kept, !kept.isEmpty {
+            vm.setAttachments(id: userEntryID, kept)
+        } else {
+            showAttachments(attachments, onMessage: userEntryID, in: vm)
+        }
         log.recordItem(sessionID, kind: "user", text: displayText, toolName: nil, argSummary: nil, output: nil, isError: false)
         // A working title immediately (the first line), then the model names
         // the chat properly once it replies — unless the user renamed it.
@@ -3040,7 +3048,9 @@ public final class AppTransport {
 
         case .todos(let todos):
             vm.setTodos(todos)
+            // One item is a note, not a plan.
             if todos.count > 1 { markPlanned(vm) }
+            if !todos.isEmpty { planAppeared(in: vm) }
             // The todo list is the plan: settle (or refine) the estimate on it.
             if vm.turnPhase?.phase == .planning {
                 phasesPlanSettled(vm)
@@ -3849,7 +3859,11 @@ public final class AppTransport {
         // conversation learned about the user or project outlives it, and is
         // offered to every later chat (never written into the code folder).
         let facts = Compaction.keyFacts(from: summary)
-        if !facts.isEmpty { memory.recordKeyFacts(facts, source: MemorySource(chatID: sessionID, chatTitle: vm.title)) }
+        if !facts.isEmpty {
+            // Off the main thread (file writes, and the timeline's lock a timeline read may hold), like save_memory.
+            let memory = memory, source = MemorySource(chatID: sessionID, chatTitle: vm.title)
+            Task.detached(priority: .utility) { memory.recordKeyFacts(facts, source: source) }
+        }
         // Reset the gauge: the model now carries a small context.
         let prompt = systemPrompts[sessionID] ?? basePrompt
         vm.contextUsed = TokenEstimate.request(systemPrompt: prompt, messages: newMessages)

@@ -230,8 +230,10 @@ public final class CredentialVault: @unchecked Sendable {
     private var entries: [VaultEntry] = []
     /// Decrypted values by entry id, loaded from the store on first need.
     private var values: [String: String]?
-    /// Bumped on every change (the UI and the system prompt follow it).
-    public private(set) var revision = 0
+    /// Bumped on every change (the UI and the system prompt follow it). Read under the lock: a change may be
+    /// written from a background task while the main thread reads it.
+    public var revision: Int { lock.withLock { _revision } }
+    private var _revision = 0
 
     public init(directory: URL, store: any SecretBlobStore = AppSecrets.vault) {
         self.metadataURL = directory.appendingPathComponent("vault.json")
@@ -526,7 +528,7 @@ public final class CredentialVault: @unchecked Sendable {
     }
 
     private func persistLocked() throws {
-        revision += 1
+        _revision += 1
         try FileManager.default.createDirectory(at: metadataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(entries)
         try data.write(to: metadataURL, options: .atomic)

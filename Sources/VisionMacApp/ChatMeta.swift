@@ -318,7 +318,8 @@ private struct FileDiffView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 case .lines(let lines)?:
                     ScrollView([.vertical, .horizontal]) {
-                        VStack(alignment: .leading, spacing: 0) {
+                        // Lazy: a diff can run to thousands of lines, laid out only as they scroll into view.
+                        LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                                 Text(line.isEmpty ? " " : line)
                                     .font(Theme.mono(11))

@@ -168,7 +168,8 @@ struct MemoryTimelineView: View {
 
     private func open(_ source: MemorySource) {
         guard isOpenChat(source) else { return }
-        model.select(source.chatID)
+        // (In the mode that lists it: an Agent thread isn't in Chat mode's sidebar.)
+        model.reveal(sessionID: source.chatID)
         dismiss()
     }
 

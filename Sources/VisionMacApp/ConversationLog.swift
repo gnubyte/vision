@@ -101,6 +101,38 @@ private struct StoredItem: Codable {
         steered = row.steered ? true : nil
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case seq, kind, text, toolName, argSummary, output, isError, at, stats, edits, steered
+    }
+
+    /// The extras (footer, file edits) read leniently: one row a newer build wrote differently loses its extra,
+    /// never the whole chat.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        seq = try c.decode(Int.self, forKey: .seq)
+        kind = try c.decode(String.self, forKey: .kind)
+        text = try c.decodeIfPresent(String.self, forKey: .text)
+        toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
+        argSummary = try c.decodeIfPresent(String.self, forKey: .argSummary)
+        output = try c.decodeIfPresent(String.self, forKey: .output)
+        isError = try c.decode(Bool.self, forKey: .isError)
+        at = (try? c.decodeIfPresent(Date.self, forKey: .at)) ?? nil
+        stats = (try? c.decodeIfPresent(GenerationStats.self, forKey: .stats)) ?? nil
+        // Each edit on its own, so one this build doesn't understand drops alone.
+        if let list = try? c.decodeIfPresent([LenientEdit].self, forKey: .edits) {
+            let kept = list.compactMap(\.edit)
+            edits = kept.isEmpty ? nil : kept
+        } else {
+            edits = nil
+        }
+        steered = (try? c.decodeIfPresent(Bool.self, forKey: .steered)) ?? nil
+    }
+
+    private struct LenientEdit: Decodable {
+        let edit: FileEdit?
+        init(from decoder: Decoder) throws { edit = try? FileEdit(from: decoder) }
+    }
+
     func row(sessionID: String) -> LogItemRow {
         LogItemRow(sessionID: sessionID, seq: seq, kind: kind, text: text, toolName: toolName,
                    argSummary: argSummary, output: output, isError: isError, at: at ?? TranscriptStamp.unknown,

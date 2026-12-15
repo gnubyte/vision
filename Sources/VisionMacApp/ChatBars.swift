@@ -241,7 +241,9 @@ struct FinishWorktreeSheet: View {
                     try await git.commitAll(worktree, message: commitMessage.trimmingCharacters(in: .whitespaces))
                 }
                 var reason = "Worktree \(worktree.branch) removed; nothing to merge"
-                switch await git.merge(worktree, title: session.title) {
+                let title = session.title
+                // In line with the chats' auto-merges into the same checkout (see `exclusiveMerge`).
+                switch await transport.exclusiveMerge({ await git.merge(worktree, title: title) }) {
                 case .merged(let commits):
                     reason = "Merged \(worktree.branch) into \(worktree.baseBranch) (\(commits) commit\(commits == 1 ? "" : "s"))"
                 case .nothingToMerge:
@@ -258,7 +260,10 @@ struct FinishWorktreeSheet: View {
                     await refresh()
                     return
                 }
-                try await git.cleanUp(worktree)
+                let cleaned: Result<Void, Error> = await transport.exclusiveMerge {
+                    do { try await git.cleanUp(worktree); return .success(()) } catch { return .failure(error) }
+                }
+                try cleaned.get()
                 transport.archiveSession(session.id, reason: reason)
                 dismiss()
             } catch {

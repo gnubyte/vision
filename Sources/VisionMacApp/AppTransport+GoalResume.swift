@@ -25,6 +25,18 @@ extension AppTransport {
         }
     }
 
+    /// Read one chat's saved goal off the main thread (a chat brought back from the archive) and hand it over.
+    func loadGoalCheckpoint(for id: String) {
+        let store = goalCheckpoints
+        Task { [weak self] in
+            let checkpoint = await Task.detached(priority: .utility) { store.load(id) }.value
+            guard let self, let checkpoint,
+                  let vm = sessions.first(where: { $0.id == id }), vm.goal == nil, vm.goalCheckpoint == nil else { return }
+            vm.goalCheckpoint = checkpoint
+            if vm.lastGoal == nil { vm.lastGoal = checkpoint.goal }
+        }
+    }
+
     /// Start saving a goal's progress. A fresh goal replaces the chat's old
     /// checkpoint; a resumed one carries its rounds, steps and start time on.
     func goalCheckpointBegin(_ vm: SessionVM, goal: String, from previous: GoalCheckpoint?) -> GoalCheckpoint {
@@ -69,8 +81,11 @@ extension AppTransport {
 
     /// Forget a chat's unfinished goal (the banner's ✕): nothing to resume any more.
     public func dismissGoalCheckpoint(_ vm: SessionVM) {
+        let goal = vm.goalCheckpoint?.goal ?? vm.lastGoal
         vm.goalCheckpoint = nil
         vm.lastGoal = nil
         goalCheckpoints.remove(vm.id)
+        // Kept in the transcript, so `/goal-resume` and a bare `/goal` don't find the goal above it again.
+        recordNote(Self.goalForgottenNotice + (goal.map { ": \($0)" } ?? "."), in: vm)
     }
 }

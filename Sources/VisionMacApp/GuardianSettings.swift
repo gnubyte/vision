@@ -282,29 +282,18 @@ struct GuardianSettings: View {
 
     /// One chat as Guardian stores it: the log rows plus the chat's title.
     static func chatJSON(_ vm: SessionVM) -> Data {
-        struct Chat: Codable {
-            var id: String
-            var title: String
-            var cwd: String?
-            var rows: [Row]
-            struct Row: Codable {
-                var kind: String
-                var text: String?
-                var toolName: String?
-                var argSummary: String?
-                var output: String?
-                var isError: Bool
-                var at: Date
-            }
-        }
-        let rows = vm.entries.map { entry -> Chat.Row in
+        typealias Chat = GuardianChatPayload
+        // (A message still waiting for the agent's next step isn't part of the chat yet: see `logRows`.)
+        let rows = vm.entries.filter { $0.message?.steer != .waiting }.map { entry -> Chat.Row in
             switch entry.kind {
             case .message(let body):
                 return .init(kind: body.role.rawValue, text: body.text, toolName: nil, argSummary: nil,
-                             output: nil, isError: false, at: entry.at)
+                             output: nil, isError: false, at: entry.at, stats: body.stats,
+                             steered: body.steer == .read ? true : nil)
             case .tool(let tool):
                 return .init(kind: "tool", text: tool.summary, toolName: tool.name, argSummary: tool.preview,
-                             output: tool.output, isError: tool.isOk == false, at: entry.at)
+                             output: tool.output, isError: tool.isOk == false, at: entry.at,
+                             edits: tool.edits.isEmpty ? nil : tool.edits)
             case .todos(let items):
                 return .init(kind: "todos", text: items.map(\.content).joined(separator: "\n"), toolName: nil,
                              argSummary: nil, output: nil, isError: false, at: entry.at)
@@ -319,35 +308,25 @@ struct GuardianSettings: View {
 
     /// Restore an exported chat into the app's list.
     static func restoreChat(id: String, title: String, updatedAt: Date, payload: Data, transport: AppTransport) {
-        struct Chat: Codable {
-            var id: String
-            var title: String
-            var cwd: String?
-            var rows: [Row]
-            struct Row: Codable {
-                var kind: String
-                var text: String?
-                var toolName: String?
-                var argSummary: String?
-                var output: String?
-                var isError: Bool
-                var at: Date
-            }
-        }
+        typealias Chat = GuardianChatPayload
         guard let chat = try? JSONDecoder().decode(Chat.self, from: payload) else { return }
         let log = transport.log
         var entries: [ChatEntry] = []
         for row in chat.rows {
             let at = row.at
             switch row.kind {
-            case "user": entries.append(ChatEntry(at: at, kind: .message(.init(role: .user, text: row.text ?? ""))))
-            case "assistant": entries.append(ChatEntry(at: at, kind: .message(.init(role: .assistant, text: row.text ?? ""))))
+            case "user":
+                entries.append(ChatEntry(at: at, kind: .message(
+                    .init(role: .user, text: row.text ?? "", steer: row.steered == true ? .read : nil))))
+            case "assistant":
+                entries.append(ChatEntry(at: at, kind: .message(
+                    .init(role: .assistant, text: row.text ?? "", stats: row.stats))))
             case "notice": entries.append(ChatEntry(at: at, kind: .message(.init(role: .notice, text: row.text ?? ""))))
             case "error": entries.append(ChatEntry(at: at, kind: .message(.init(role: .error, text: row.text ?? ""))))
             case "tool":
                 entries.append(ChatEntry(at: at, kind: .tool(.init(name: row.toolName ?? "tool", preview: row.argSummary ?? "",
                                                                    summary: row.text, output: row.output,
-                                                                   isOk: !row.isError))))
+                                                                   isOk: !row.isError, edits: row.edits ?? []))))
             case "todos":
                 entries.append(ChatEntry(at: at, kind: .todos(row.text?.split(separator: "\n").map {
                     TodoItem(id: UUID().uuidString, content: String($0))
@@ -360,8 +339,33 @@ struct GuardianSettings: View {
         }
         if transport.sessions.contains(where: { $0.id == chat.id }) { return }
         log.store(LogSession(id: chat.id, title: title, cwd: chat.cwd,
-                             preset: PermissionPreset.workspaceWrite.rawValue, updatedAt: updatedAt),
+                             preset: PermissionPreset.workspaceWrite.rawValue, updatedAt: updatedAt,
+                             startedAt: chat.rows.first.flatMap { TranscriptStamp.known($0.at) }),
                   items: AppTransport.logRows(for: entries, sessionID: chat.id))
     }
 
+}
+
+/// One chat as Guardian stores it: the log rows plus the chat's title. Fields added later are optional, so chats
+/// exported by older builds still restore.
+private struct GuardianChatPayload: Codable {
+    var id: String
+    var title: String
+    var cwd: String?
+    var rows: [Row]
+    struct Row: Codable {
+        var kind: String
+        var text: String?
+        var toolName: String?
+        var argSummary: String?
+        var output: String?
+        var isError: Bool
+        var at: Date
+        /// On an assistant row: the turn's footer.
+        var stats: GenerationStats?
+        /// On a tool row: the files the call changed.
+        var edits: [FileEdit]?
+        /// On a user row: sent into a running turn.
+        var steered: Bool?
+    }
 }

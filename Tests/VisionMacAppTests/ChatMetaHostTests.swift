@@ -39,6 +39,50 @@ final class ChatMetaHostTests: XCTestCase {
         XCTAssertFalse(raw.contains("\"at\""), raw)
     }
 
+    func testARowWithExtrasThisBuildCannotReadStillLoadsTheChat() throws {
+        let dir = root.appendingPathComponent("conversations")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // A later build's edit operation, and a footer missing keys this build needs.
+        try #"""
+        {"session":{"id":"newer","title":"Newer","updatedAt":1000},"items":[
+          {"seq":0,"kind":"user","text":"go","isError":false,"at":900},
+          {"seq":1,"kind":"tool","text":"ok","toolName":"edit","isError":false,"at":901,
+           "edits":[{"path":"/a","operation":"renamed"},{"path":"/b","operation":"modified","added":1,"removed":0}]},
+          {"seq":2,"kind":"assistant","text":"done","isError":false,"at":902,"stats":{"outputTokens":5}}]}
+        """#.write(to: dir.appendingPathComponent("newer.json"), atomically: true, encoding: .utf8)
+        let log = ConversationLog(dir: dir)
+        XCTAssertTrue(log.unreadableFiles.isEmpty)
+        let rows = log.loadItems("newer")
+        XCTAssertEqual(rows.map(\.text), ["go", "ok", "done"])
+        XCTAssertEqual(rows[1].edits?.map(\.path), ["/b"], "only the edit this build can't read drops")
+        XCTAssertNil(rows[2].stats)
+    }
+
+    func testAGuardianRoundTripKeepsFootersEditsAndSteering() throws {
+        let vm = SessionVM(id: "g", title: "G", cwd: nil, preset: .workspaceWrite)
+        let at = Date(timeIntervalSince1970: 5_000)
+        let stats = GenerationStats(outputTokens: 7, tokensReported: true, tokensPerSecond: 3, timeToFirstToken: 1, duration: 2)
+        let edit = FileEdit(path: "/x.swift", operation: .modified, added: 2, removed: 1)
+        vm.entries = [
+            ChatEntry(at: at, kind: .message(.init(role: .user, text: "do it"))),
+            ChatEntry(at: at, kind: .message(.init(role: .user, text: "also this", steer: .read))),
+            ChatEntry(at: at, kind: .tool(.init(name: "apply_patch", preview: "", summary: "ok", output: nil, isOk: true, edits: [edit]))),
+            ChatEntry(at: at, kind: .message(.init(role: .assistant, text: "done", stats: stats))),
+        ]
+        let payload = GuardianSettings.chatJSON(vm)
+        let transport = AppTransport(config: AppConfig(defaults: UserDefaults(suiteName: "meta-\(UUID().uuidString)")!,
+                                                         secrets: MemorySecretStore()), log: ConversationLog(dir: root.appendingPathComponent("log")),
+                                     queueFile: root.appendingPathComponent("q.json"),
+                                     skillLocations: SkillLocations(home: root, appSupport: root),
+                                     vault: CredentialVault(directory: root.appendingPathComponent("vault"), store: MemoryBlobStore()))
+        GuardianSettings.restoreChat(id: "g2", title: "G", updatedAt: at, payload: payload, transport: transport)
+        let rows = transport.log.loadItems("g")
+        XCTAssertEqual(rows.map(\.steered), [false, true, false, false])
+        XCTAssertEqual(rows[2].edits, [edit])
+        XCTAssertEqual(rows[3].stats, stats)
+        XCTAssertEqual(transport.log.session("g")?.startedAt, at)
+    }
+
     func testStartTimeComesFromTheFirstRowForFilesThatPredateIt() throws {
         let dir = root.appendingPathComponent("conversations")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

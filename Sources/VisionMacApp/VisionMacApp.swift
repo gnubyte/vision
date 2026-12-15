@@ -98,9 +98,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // "Reset & Re-request" is quitting to reopen: start the copy that asks again.
             PermissionsCenter.relaunchIfPending()
         }
-        // Drafts and the prompt ledger are written on queues of their own; let the last writes land.
+        // Drafts, the prompt ledger and goal checkpoints are written on queues of their own; let the last writes land.
         AppTransport.waitForDraftWrites()
         PromptHistoryStore.waitForWrites()
+        GoalCheckpointStore.waitForWrites()
     }
 }
 
@@ -225,6 +226,7 @@ struct AppCommands: Commands {
                 .keyboardShortcut("d", modifiers: [.command, .shift])
             Button(model.showChangedFiles ? "Hide Changed Files" : "Show Changed Files") { model.toggleChangedFiles() }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(model.mode == .automations)
             Button("Toggle File Tree") { model.code.showTree.toggle() }
                 .keyboardShortcut("b", modifiers: .command)
             Button("Toggle Editor") {
@@ -261,8 +263,11 @@ struct RootView: View {
     /// Whether the plan panel can sit beside the work without squeezing it past what it can show: a chat needs
     /// about 460 points, code mode's panes about 620.
     nonisolated static func planFitsBeside(width: CGFloat, planWidth: Double, codeMode: Bool) -> Bool {
-        width - CGFloat(planWidth) >= (codeMode ? 620 : 460)
+        width - CGFloat(planWidth) >= workMinimum(codeMode: codeMode)
     }
+
+    /// The narrowest the chat (or code mode's panes) may get before a side column goes over it instead of beside.
+    nonisolated static func workMinimum(codeMode: Bool) -> CGFloat { codeMode ? 620 : 460 }
 
     @Environment(AppModel.self) private var model
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
@@ -281,15 +286,28 @@ struct RootView: View {
                 let planOpen = model.config.planPanelOpen && !model.showQueuePanel
                 // Beside the work when there is room for both; over it when the window is too small — never
                 // squeezing the chat until its edges are cut off.
-                let deviceWidth: CGFloat = (model.showDevicePane ? DevicePane.width + 1 : 0)
-                    + (model.showChangedFiles ? ChangedFilesPanel.width + 1 : 0)
+                // The changed files follow the selected chat: not shown over the automations screen.
+                let changedOpen = model.showChangedFiles && model.mode != .automations
+                let deviceOnly: CGFloat = model.showDevicePane ? DevicePane.width + 1 : 0
+                // The changed files sit beside the work when it keeps its minimum width, else over its edge.
+                let changedBeside = changedOpen
+                    && proxy.size.width - deviceOnly - (ChangedFilesPanel.width + 1)
+                        >= Self.workMinimum(codeMode: model.mode == .code)
+                let deviceWidth: CGFloat = deviceOnly + (changedBeside ? ChangedFilesPanel.width + 1 : 0)
                 let beside = planOpen && Self.planFitsBeside(width: proxy.size.width - deviceWidth,
                                                              planWidth: model.config.planPanelWidth,
                                                              codeMode: model.mode == .code)
                 HStack(spacing: 0) {
                     detail
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if model.showChangedFiles {
+                        .overlay(alignment: .trailing) {
+                            if changedOpen, !changedBeside {
+                                ChangedFilesPanel()
+                                    .shadow(color: .black.opacity(0.35), radius: 14, x: -4)
+                                    .transition(.move(edge: .trailing))
+                            }
+                        }
+                    if changedBeside {
                         Rectangle()
                             .fill(Theme.hairline)
                             .frame(width: 1)
@@ -529,6 +547,7 @@ struct RootView: View {
             } label: {
                 Label("Changed Files", systemImage: "doc.badge.gearshape")
             }
+            .disabled(model.mode == .automations)
             .help(model.showChangedFiles ? "Hide the changed files (⇧⌘E)"
                   : "Show the changed files (⇧⌘E): every file the agent created, edited or deleted in this chat")
         }

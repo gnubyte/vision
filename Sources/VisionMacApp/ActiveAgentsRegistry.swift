@@ -39,6 +39,8 @@ final class ActiveAgentsRegistry {
         isRunning = true
         generation += 1
         watchingSince = Date()
+        // A chat seen running before the last stop may have finished and started again unseen since.
+        runningSince = [:]
         refresh()
     }
 
@@ -153,7 +155,12 @@ extension AppModel {
     /// Open the chat an active agent works in (a subagent's: the chat that started it), switching to the mode
     /// whose sidebar lists it first.
     func reveal(_ agent: ActiveAgent) {
-        guard let session = transport.sessions.first(where: { $0.id == agent.sessionID }) else { return }
+        reveal(sessionID: agent.sessionID)
+    }
+
+    /// Open a chat, switching to the mode whose sidebar lists it first.
+    func reveal(sessionID: String) {
+        guard let session = transport.sessions.first(where: { $0.id == sessionID }) else { return }
         let target: WorkspaceMode = switch ActiveAgentsRegistry.place(of: session) {
         case .agentThread: .agent
         case .code: .code

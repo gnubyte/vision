@@ -615,6 +615,8 @@ public struct Engine: Sendable {
             func record(_ call: ToolCall, _ result: ToolResult) {
                 if let todos = result.todos {
                     onTodos(todos)
+                    // Also in the event stream, so a UI that buffers events sees the list in order with the rest.
+                    sink(.todos(todos))
                 }
                 // No vault value ever reaches the model, the timeline or the logs.
                 let secrets = vault?.valuesForRedaction() ?? []

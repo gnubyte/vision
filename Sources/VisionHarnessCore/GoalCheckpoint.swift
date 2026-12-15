@@ -141,8 +141,10 @@ extension GoalProtocol {
 /// Goal checkpoints on disk: `<directory>/<chat id>.json`.
 public final class GoalCheckpointStore: @unchecked Sendable {
     public let directory: URL
-    /// Writes and removals happen here, in the order they were asked for.
-    private let io = DispatchQueue(label: "vision.GoalCheckpointStore.io", qos: .utility)
+    /// Writes and removals happen here, in the order they were asked for. Shared by every store, so quitting can
+    /// wait for all of them (`waitForWrites`).
+    private static let io = DispatchQueue(label: "vision.GoalCheckpointStore.io", qos: .utility)
+    private var io: DispatchQueue { Self.io }
 
     public init(directory: URL) {
         self.directory = directory
@@ -204,4 +206,7 @@ public final class GoalCheckpointStore: @unchecked Sendable {
 
     /// Block until every write asked for so far is on disk (tests, quitting).
     public func flush() { io.sync {} }
+
+    /// Block until every store's writes asked for so far are on disk (quitting).
+    public static func waitForWrites() { io.sync {} }
 }

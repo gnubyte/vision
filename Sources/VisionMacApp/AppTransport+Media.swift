@@ -18,6 +18,9 @@ extension AppTransport {
         }
     }
 
+    /// What a queue task's first bubble starts with, before its goal (see `goalLoop`).
+    static let queueKickoffMarker = "🚀 queue: "
+
     /// A chat opened again: its log keeps only the words, so the prompt history's records say which of its messages
     /// carried which files (`SentAttachments.match`).
     func showKeptAttachments(in vm: SessionVM) {
@@ -26,8 +29,15 @@ extension AppTransport {
             return (record.text, files)
         }
         guard !records.isEmpty else { return }
-        let users = vm.entries.filter { $0.message?.role == .user }
-        let matched = SentAttachments.match(messages: users.map { $0.message?.text ?? "" }, records: records)
+        // Only prompts have records: a message sent into a running turn has none, so it never takes a later
+        // prompt's files just because the words are the same.
+        let users = vm.entries.filter { $0.message?.role == .user && $0.message?.steer == nil }
+        // A queue task's record holds its goal; its bubble shows it after the queue marker.
+        let texts = users.map { entry -> String in
+            let text = entry.message?.text ?? ""
+            return text.hasPrefix(Self.queueKickoffMarker) ? String(text.dropFirst(Self.queueKickoffMarker.count)) : text
+        }
+        let matched = SentAttachments.match(messages: texts, records: records)
         for (index, files) in matched { vm.setAttachments(id: users[index].id, files) }
     }
 }

@@ -45,35 +45,41 @@ private struct MarkdownBlocks: View {
 /// The streaming bubble: re-parses at most every 300 ms while text pours in,
 /// then catches up to the settled text. Keeps a long reply's incremental cost
 /// linear instead of quadratic. (The body still runs each time `source` grows;
-/// the parse of `rendered` it asks for then comes from the cache.)
+/// it shows the blocks parsed last.) Partial texts are parsed without the shared
+/// cache: no one asks for them again, and they would push settled messages out.
 private struct StreamingMarkdownBody: View {
     let source: String
-    @State private var rendered = ""
+    @State private var blocks: [MarkdownBlock] = []
+    @State private var parsed = false
     /// The newest text seen, for the catch-up below: the closure's own `source` is the one it was made with.
     @State private var latest = ""
     @State private var pending = false
     @State private var lastParsedAt = Date.distantPast
 
     var body: some View {
-        MarkdownBlocks(blocks: Markdown.parseCached(rendered))
-        .onAppear { if rendered.isEmpty { rendered = source } }
+        MarkdownBlocks(blocks: blocks)
+        .onAppear { if !parsed { show(source) } }
         .onChange(of: source) { _, newText in
             latest = newText
             guard !pending else { return }
             let elapsed = Date().timeIntervalSince(lastParsedAt)
             if elapsed >= 0.3 {
-                rendered = newText
-                lastParsedAt = Date()
+                show(newText)
             } else {
                 pending = true
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: UInt64(max(0, 0.3 - elapsed) * 1_000_000_000))
                     pending = false
-                    rendered = latest
-                    lastParsedAt = Date()
+                    show(latest)
                 }
             }
         }
+    }
+
+    private func show(_ text: String) {
+        blocks = Markdown.parse(text)
+        parsed = true
+        lastParsedAt = Date()
     }
 }
 
