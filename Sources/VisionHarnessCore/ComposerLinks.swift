@@ -1,0 +1,181 @@
+import Foundation
+
+// MARK: - Folders and files a message links to
+//
+// The composer shows a linked folder or file as a chip; the message carries it as a line at its end with the absolute
+// path — "Attached folder: /Users/pat/code/api" (see `ChatFolders`) or "Attached file: /Users/pat/notes/plan.md". The
+// lines are the record: the model reads them, the transcript and the log keep them, and a prompt recalled with ⌃↑ or
+// from the prompt history comes back with them written out, so what it referenced can be seen and edited. The
+// transcript turns the block of lines at the end back into chips (`split`), and `compose` puts the same lines back, so
+// the two always agree. A file link names the file and nothing more: it doesn't send the file's contents (that is
+// "Attach File…") and, unlike a folder chip, widens nothing the agent may do without asking.
+
+/// One folder or file a message links to, by absolute path.
+public struct ComposerLink: Hashable, Sendable, Codable {
+    public enum Kind: String, Hashable, Sendable, Codable {
+        case folder
+        case file
+    }
+
+    public var kind: Kind
+    public var path: String
+
+    public init(kind: Kind, path: String) {
+        self.kind = kind
+        self.path = path
+    }
+
+    public static func folder(_ path: String) -> ComposerLink { .init(kind: .folder, path: path) }
+    public static func file(_ path: String) -> ComposerLink { .init(kind: .file, path: path) }
+
+    /// What a chip shows: the last part of the path.
+    public var name: String {
+        let last = path.split(separator: "/").last.map(String.init) ?? path
+        return last.isEmpty ? path : last
+    }
+
+    /// The line the message carries for it.
+    public var line: String { ComposerLinks.prefix(for: kind) + path }
+}
+
+public enum ComposerLinks {
+    /// How a linked file is written at the end of a message, before its absolute path.
+    public static let filePrefix = "Attached file: "
+
+    public static func prefix(for kind: ComposerLink.Kind) -> String {
+        switch kind {
+        case .folder: ChatFolders.linePrefix
+        case .file: filePrefix
+        }
+    }
+
+    /// The link a line names, or nil when it isn't one ("Attached folder: /path" or "Attached file: /path", the path
+    /// absolute; spaces around it don't count).
+    public static func parse(line: some StringProtocol) -> ComposerLink? {
+        for kind in [ComposerLink.Kind.folder, .file] {
+            let prefix = prefix(for: kind)
+            guard line.hasPrefix(prefix) else { continue }
+            let path = line.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+            return path.hasPrefix("/") ? ComposerLink(kind: kind, path: path) : nil
+        }
+        return nil
+    }
+
+    /// Every link a message's lines name, in order, wherever they are in it.
+    public static func links(in text: String) -> [ComposerLink] {
+        lines(of: text).compactMap { parse(line: $0) }
+    }
+
+    /// The message as sent: what was typed (trailing whitespace trimmed), then a blank line and a line per link. A
+    /// link whose line the text already carries (a recalled prompt sent again with its chip) isn't written twice,
+    /// and a text that already ends with link lines gets the new ones right under them.
+    public static func compose(_ text: String, links: [ComposerLink]) -> String {
+        let body = trimmingTrailingWhitespace(Substring(text))
+        var present = Set(Self.links(in: body))
+        let lines = links.filter { !$0.path.isEmpty && present.insert($0).inserted }.map(\.line)
+        guard !lines.isEmpty else { return body }
+        let block = lines.joined(separator: "\n")
+        if body.isEmpty { return block }
+        let endsWithLinks = Self.lines(of: body).last.map { parse(line: $0) != nil } ?? false
+        return body + (endsWithLinks ? "\n" : "\n\n") + block
+    }
+
+    /// A message taken apart for showing: the words above the block of link lines at its end, and the links that
+    /// block names, in order. Lines that name links in the middle of the text stay part of the words. Composing the
+    /// two again gives the message back (`compose(split(t).body, links: split(t).links) == t` for a sent message).
+    public static func split(_ text: String) -> (body: String, links: [ComposerLink]) {
+        let all = lines(of: text)
+        var end = all.endIndex
+        // Blank lines after the block (a hand-edited message) don't end it.
+        while end > all.startIndex, all[end - 1].allSatisfy(\.isWhitespace) { end -= 1 }
+        var start = end
+        while start > all.startIndex, parse(line: all[start - 1]) != nil { start -= 1 }
+        guard start < end else { return (text, []) }
+        let links = all[start..<end].compactMap { parse(line: $0) }
+        let body = trimmingTrailingWhitespace(text[..<all[start].startIndex])
+        return (body, links)
+    }
+
+    /// A draft saved with its chips written out (`compose`), taken back into a box that still holds those chips: the
+    /// lines the chips stand for come off, so nothing shows twice. A box without them (the app was quit) keeps every
+    /// line, and the paths stay in the text, where they can be read and edited.
+    public static func restore(_ saved: String, chips: [ComposerLink]) -> String {
+        guard !chips.isEmpty else { return saved }
+        let (body, links) = split(saved)
+        guard !links.isEmpty else { return saved }
+        let held = Set(chips)
+        return compose(body, links: links.filter { !held.contains($0) })
+    }
+
+    /// The lines of a text as slices of it. (`Character.isNewline` keeps a pasted "\r\n" as one break, so the
+    /// slices' positions are the text's own and the words above a block come back exactly as they were.)
+    static func lines(of text: String) -> [Substring] {
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    }
+
+    static func trimmingTrailingWhitespace(_ text: Substring) -> String {
+        var trimmed = text
+        while let last = trimmed.last, last.isWhitespace { trimmed = trimmed.dropLast() }
+        return String(trimmed)
+    }
+}
+
+// MARK: - What a paste into the composer is
+
+/// What ⌘V, the right-click Paste or a drop into the composer brings: files (Finder's copy, a drag from Finder), a
+/// picture (a screenshot, Preview's Copy, a browser's Copy Image), or text. Decided from the pasteboard's type
+/// identifiers and its plain text, so the rule is the same on every platform and can be tested.
+public enum ComposerPaste: Equatable, Sendable {
+    case files
+    case image
+    case text
+
+    /// The type identifiers that mean a file on disk.
+    public static let fileTypes: Set<String> = ["public.file-url", "NSFilenamesPboardType"]
+
+    /// The type identifiers that mean picture data.
+    public static let imageTypes: Set<String> = [
+        "public.png", "public.tiff", "public.jpeg", "public.heic", "public.heif", "com.compuserve.gif",
+        "org.webmproject.webp", "com.microsoft.bmp", "NeXT TIFF v4.0 pasteboard type", "Apple PNG pasteboard type",
+    ]
+
+    /// Files win (Finder puts the file's name beside it as text, which isn't what was meant). A picture wins over
+    /// text only when the text is nothing more than an address — a browser's Copy Image puts the picture's URL beside
+    /// it — because a spreadsheet or a word processor puts a picture of the cells beside the words, and the words are
+    /// what was meant.
+    public static func choice(types: [String], string: String?) -> ComposerPaste {
+        if types.contains(where: fileTypes.contains) { return .files }
+        guard types.contains(where: imageTypes.contains) else { return .text }
+        let words = (string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if words.isEmpty || isAddress(words) { return .image }
+        return .text
+    }
+
+    /// One web, file or data address and nothing else.
+    static func isAddress(_ text: String) -> Bool {
+        guard !text.contains(where: { $0.isWhitespace }), let url = URL(string: text),
+              let scheme = url.scheme?.lowercased() else { return false }
+        return ["http", "https", "file", "data"].contains(scheme)
+    }
+}
+
+// MARK: - The pictures and files a sent message carried
+
+public enum SentAttachments {
+    /// Which of a chat's user messages carried which kept attachments, for a chat opened again: its transcript keeps
+    /// only text, the prompt history keeps what each prompt carried (`PromptHistoryRecord.attachmentFiles`). Both are
+    /// in the order they were sent, so each record goes to the first message after the previous match with the same
+    /// text; a record no message matches (the transcript was compacted away, or it was never shown) is skipped.
+    /// Returns attachments by index into `messages`.
+    public static func match(messages: [String],
+                             records: [(text: String, files: [AttachmentReference])]) -> [Int: [AttachmentReference]] {
+        var out: [Int: [AttachmentReference]] = [:]
+        var cursor = messages.startIndex
+        for record in records where !record.files.isEmpty {
+            guard let index = messages[cursor...].firstIndex(of: record.text) else { continue }
+            out[index] = record.files
+            cursor = index + 1
+        }
+        return out
+    }
+}

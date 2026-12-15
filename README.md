@@ -571,6 +571,23 @@ The composer sends on ↩ and inserts a newline on ⇧↩; while the agent works
 this chat's, then the other chats'. The **+** menu attaches an image or a file. The ring at the right of the
 composer is the context window in use. Files the turn touched appear as chips that jump straight to the editor.
 
+**Pictures, files and folders in the box.** ⌘V — or the prompt's right-click **Paste**, or a drop onto it —
+takes a picture as well as text: a screenshot, Preview's **Copy**, a browser's **Copy Image** is attached, the same
+as **+ ▸ Attach Image…**. Files copied or dragged from Finder join by what they are: a picture is attached, a folder
+becomes a folder chip (it joins the chat with the message, as **Add Folder…** does), and any other file becomes a
+file chip, which names it by its full path without sending its contents (that is **Attach File…**). Pictures wait
+above the prompt as small rounded thumbnails — click one to see it full size, × to take it off — and folders and
+files as chips with their Finder icon and name. The message you send shows the same thumbnails and chips under its
+bubble, and they come back when the chat is opened again. Right-click any picture in the chat — one you sent or one
+a tool captured — for **Copy Image** and **Save Image…**; right-click a chip for **Copy Path** and **Reveal in
+Finder**.
+
+Behind the chips the message carries a line per link with the absolute path — `Attached file: /Users/pat/notes/plan.md`,
+`Attached folder: /Users/pat/code/api` — and that is what the model reads. A prompt brought back with **⌃↑** or from
+the prompt history, or a draft reopened after a relaunch, has those lines written out in full, so you can see and
+edit exactly what it referenced; sending it again doesn't repeat them. (A line typed into the text names a path but,
+unlike a folder chip, adds nothing to what the agent may change without asking.)
+
 ### Chats without a project
 
 A chat doesn't need a folder. With no project open — or with **File ▸ New Chat Without a Project**

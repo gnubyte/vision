@@ -12,11 +12,15 @@ public struct MessageBody: Hashable, Sendable {
     public var text: String
     /// Set on a user message sent while the agent worked; nil on every other message.
     public var steer: Steer?
+    /// What a user message carried — pictures and files, kept on disk (`AttachmentStore`) — for the thumbnails under
+    /// its bubble. Empty on every other message.
+    public var attachments: [AttachmentReference]
 
-    public init(role: Role, text: String, steer: Steer? = nil) {
+    public init(role: Role, text: String, steer: Steer? = nil, attachments: [AttachmentReference] = []) {
         self.role = role
         self.text = text
         self.steer = steer
+        self.attachments = attachments
     }
 }
 
@@ -392,12 +396,21 @@ public final class SessionVM: Identifiable {
         guard let first = indices.first, case .message(var body) = entries[first].kind else { return nil }
         let texts = indices.compactMap { entries[$0].message?.text }.filter { !$0.isEmpty }
         body.text = texts.joined(separator: "\n\n")
+        body.attachments = indices.flatMap { entries[$0].message?.attachments ?? [] }
         body.steer = .read
         entries[first].kind = .message(body)
         let rest = Set(ids.dropFirst())
         entries.removeAll { rest.contains($0.id) && $0.message?.steer == .waiting }
         updatedAt = .now
         return body.text
+    }
+
+    /// Show what a message carried under its bubble (see `MessageBody.attachments`).
+    public func setAttachments(id: String, _ attachments: [AttachmentReference]) {
+        guard let index = entries.lastIndex(where: { $0.id == id }),
+              case .message(var body) = entries[index].kind, body.attachments != attachments else { return }
+        body.attachments = attachments
+        entries[index].kind = .message(body)
     }
 
     /// Take away the bubbles of messages that never reached the agent (they are sent again, or back in the box).

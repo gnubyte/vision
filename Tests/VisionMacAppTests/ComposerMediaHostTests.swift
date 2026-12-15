@@ -1,0 +1,112 @@
+import XCTest
+import AppKit
+@testable import VisionMacApp
+@testable import VisionHarnessCore
+
+/// Pictures and files pasted or dropped into the composer, the pictures a sent message carried, and copying a picture.
+@MainActor
+final class ComposerMediaHostTests: XCTestCase {
+    private var pasteboard: NSPasteboard!
+
+    override func setUp() async throws {
+        pasteboard = NSPasteboard(name: NSPasteboard.Name("vision-test-\(UUID().uuidString)"))
+        pasteboard.clearContents()
+    }
+
+    override func tearDown() async throws {
+        pasteboard.releaseGlobally()
+    }
+
+    private func png() -> Data {
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 3, bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                   bytesPerRow: 0, bitsPerPixel: 0)!
+        return rep.representation(using: .png, properties: [:])!
+    }
+
+    // MARK: Pasting
+
+    func testAPictureOnTheClipboardIsAttachedNotTyped() {
+        let data = png()
+        pasteboard.setData(data, forType: .png)
+        guard case .image(let read) = ComposerPasteboard.media(in: pasteboard) else {
+            return XCTFail("a picture should be taken as a picture")
+        }
+        XCTAssertEqual(read, data)
+
+        // The prompt's own Paste offers it (a plain-text view on its own doesn't read pictures) and hands it over.
+        let field = ComposerTextView()
+        field.isEditable = true
+        var taken: [ComposerMedia] = []
+        field.onMedia = { taken.append($0) }
+        XCTAssertTrue(field.readablePasteboardTypes.contains(.png))
+        XCTAssertTrue(field.readablePasteboardTypes.contains(.tiff))
+        XCTAssertTrue(field.takeMedia(from: pasteboard))
+        XCTAssertEqual(taken.count, 1)
+
+        // Not while the field takes no typing.
+        field.isEditable = false
+        XCTAssertFalse(field.takeMedia(from: pasteboard))
+    }
+
+    func testTextIsLeftToTheTextSystem() {
+        pasteboard.setString("just words", forType: .string)
+        XCTAssertNil(ComposerPasteboard.media(in: pasteboard))
+        let field = ComposerTextView()
+        field.isEditable = true
+        field.onMedia = { _ in XCTFail("text isn't media") }
+        XCTAssertFalse(field.takeMedia(from: pasteboard))
+    }
+
+    func testFilesFromFinderAreFiles() throws {
+        let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("vision-\(UUID().uuidString).txt")
+        try "x".write(to: file, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        pasteboard.writeObjects([file as NSURL])
+        guard case .files(let urls) = ComposerPasteboard.media(in: pasteboard) else {
+            return XCTFail("a file from Finder should be taken as a file")
+        }
+        XCTAssertEqual(urls.map(\.standardizedFileURL.path), [file.standardizedFileURL.path])
+    }
+
+    func testEachDroppedFileJoinsByWhatItIs() async throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("vision-\(UUID().uuidString)")
+        let folder = root.appendingPathComponent("api", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let picture = root.appendingPathComponent("shot.png")
+        try png().write(to: picture)
+        let notes = root.appendingPathComponent("plan.md")
+        try "# plan".write(to: notes, atomically: true, encoding: .utf8)
+
+        let roles = await ComposerPasteboard.roles(of: [folder, picture, notes])
+        XCTAssertEqual(roles.map(\.url), [folder, picture, notes])
+        XCTAssertEqual(roles.map { "\($0.role)" }, ["folder", "image", "file"])
+    }
+
+    // MARK: Under a sent message
+
+    func testAMessageShowsWhatItCarriedAndKeepsItWhenMessagesMerge() {
+        let shot = AttachmentReference(name: "shot.png", kind: .image, bytes: 10, path: "/kept/shot.png")
+        let log = AttachmentReference(name: "log.txt", kind: .file, bytes: 4, path: "/kept/log.txt")
+        let vm = SessionVM(id: "s", title: "Chat", cwd: nil)
+        let id = vm.appendMessage(.user, "Fix this")
+        vm.setAttachments(id: id, [shot])
+        XCTAssertEqual(vm.entries.first?.message?.attachments, [shot])
+
+        // Two messages the agent read as one keep both messages' attachments.
+        vm.appendSteer(id: "m1", text: "and this")
+        vm.setAttachments(id: "m1", [shot])
+        vm.appendSteer(id: "m2", text: "and the log")
+        vm.setAttachments(id: "m2", [log])
+        vm.markSteersRead(ids: ["m1", "m2"])
+        XCTAssertEqual(vm.entries.first { $0.id == "m1" }?.message?.attachments, [shot, log])
+    }
+
+    // MARK: Copying a picture
+
+    func testAPictureKnowsItsOwnType() {
+        XCTAssertEqual(ImageClipboard.type(of: png()), "public.png")
+        XCTAssertNil(ImageClipboard.type(of: Data("not a picture".utf8)))
+    }
+}

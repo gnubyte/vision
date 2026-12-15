@@ -18,18 +18,9 @@ public enum ChatFolders {
 
     /// The message as sent: what was typed, then a blank line and a line per folder. A folder whose line the text
     /// already carries (a recalled prompt sent again with its chip) isn't written twice, and a text that already ends
-    /// with folder lines gets the new ones right under them.
+    /// with folder or file lines (`ComposerLinks`) gets the new ones right under them.
     public static func compose(_ text: String, folders: [String]) -> String {
-        var trimmed = Substring(text)
-        while let last = trimmed.last, last.isWhitespace { trimmed = trimmed.dropLast() }
-        let body = String(trimmed)
-        var present = Set(named(in: body))
-        let lines = folders.filter { !$0.isEmpty && present.insert($0).inserted }.map(line)
-        guard !lines.isEmpty else { return body }
-        let block = lines.joined(separator: "\n")
-        if body.isEmpty { return block }
-        let endsWithFolders = body.components(separatedBy: .newlines).last?.hasPrefix(linePrefix) == true
-        return body + (endsWithFolders ? "\n" : "\n\n") + block
+        ComposerLinks.compose(text, links: folders.map(ComposerLink.folder))
     }
 
     /// The folders a message's "Attached folder:" lines name, in order (absolute paths only).

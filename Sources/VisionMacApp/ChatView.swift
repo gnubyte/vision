@@ -28,6 +28,10 @@ struct ChatView: View {
     @State private var folders: [String] = []
     /// Folder chips waiting in other chats' boxes.
     @State private var folderStash: [String: [String]] = [:]
+    /// Files linked by path (pasted or dropped from Finder): chips in the box, an "Attached file: /path" line each in
+    /// the message (see `ComposerLinks`). Those waiting in other chats' boxes are stashed like the folders.
+    @State private var fileLinks: [String] = []
+    @State private var fileLinkStash: [String: [String]] = [:]
     /// Whether the end of the transcript is on screen. New output follows the bottom only then: someone who
     /// scrolled up to read is left where they are.
     @State private var atBottom = true
@@ -82,7 +86,7 @@ struct ChatView: View {
         }
         .onAppear {
             // Restore an unsent draft this chat had when it was last closed.
-            let saved = transport.savedDraft(session.id)
+            let saved = ComposerLinks.restore(transport.savedDraft(session.id), chips: chipLinks)
             if !saved.isEmpty, draft.isEmpty {
                 draft = saved
                 restoredDraft = true
@@ -106,13 +110,15 @@ struct ChatView: View {
             // that was pending for it is about to be replaced by the new chat's — and its queued attachments wait
             // with it instead of going out with the next chat's message.
             draftSaveTask?.cancel()
-            transport.saveDraft(oldID, draft)
+            transport.saveDraft(oldID, draftForDisk)
             attachmentStash[oldID] = attachments.isEmpty ? nil : attachments
             folderStash[oldID] = folders.isEmpty ? nil : folders
-            let saved = transport.savedDraft(newID)
-            draft = saved
+            fileLinkStash[oldID] = fileLinks.isEmpty ? nil : fileLinks
             attachments = attachmentStash[newID] ?? []
             folders = folderStash[newID] ?? []
+            fileLinks = fileLinkStash[newID] ?? []
+            let saved = ComposerLinks.restore(transport.savedDraft(newID), chips: chipLinks)
+            draft = saved
             restoredDraft = !saved.isEmpty
             atBottom = true
             recall.reset(items: [])
@@ -121,7 +127,7 @@ struct ChatView: View {
         .onDisappear {
             // Leaving the view (another mode, the window closing): don't wait for the autosave.
             draftSaveTask?.cancel()
-            transport.saveDraft(session.id, draft)
+            transport.saveDraft(session.id, draftForDisk)
         }
         .onChange(of: model.pendingComposerText) { _, text in
             guard let text else { return }
@@ -145,9 +151,21 @@ struct ChatView: View {
         draftSaveTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 700_000_000)
             guard !Task.isCancelled else { return }
-            transport.saveDraft(sessionID, text)
+            transport.saveDraft(sessionID, ComposerLinks.compose(text, links: chipLinks))
             if !text.isEmpty { restoredDraft = false }
         }
+    }
+
+    /// The folder and file chips in the box, as links.
+    private var chipLinks: [ComposerLink] {
+        folders.map(ComposerLink.folder) + fileLinks.map(ComposerLink.file)
+    }
+
+    /// The draft as it is kept on disk: its chips written out as their lines, so a chat opened after a relaunch
+    /// brings the full paths back in the text (`ComposerLinks.restore` takes them off again while the chips are
+    /// still in the box).
+    private var draftForDisk: String {
+        ComposerLinks.compose(draft, links: chipLinks)
     }
 
     // MARK: - Transcript
@@ -298,12 +316,13 @@ struct ChatView: View {
 
             // The card: the prompt on top, and inside it a row with how it runs and the send button.
             VStack(alignment: .leading, spacing: 4) {
-                if !attachments.isEmpty || !folders.isEmpty {
-                    attachChips
+                if !attachments.isEmpty || !folders.isEmpty || !fileLinks.isEmpty {
+                    ComposerTray(folders: $folders, fileLinks: $fileLinks, attachments: $attachments)
                 }
 
                 ComposerField(text: $draft, height: $composerHeight,
-                              isEnabled: composerEnabled, onSubmit: send, onHistory: stepHistory)
+                              isEnabled: composerEnabled, onSubmit: send, onHistory: stepHistory,
+                              onMedia: take)
                     .frame(height: composerHeight)
                     .overlay(alignment: .topLeading) {
                         if draft.isEmpty {
@@ -399,6 +418,7 @@ struct ChatView: View {
 
     private var canSend: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || !folders.isEmpty
+            || !fileLinks.isEmpty
     }
 
     private var placeholder: String {
@@ -531,7 +551,9 @@ struct ChatView: View {
     }
 
     private func send() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Linked files go as their lines (the transport writes the folders' under them, see `ChatFolders`).
+        let text = ComposerLinks.compose(draft.trimmingCharacters(in: .whitespacesAndNewlines),
+                                         links: fileLinks.map(ComposerLink.file))
         guard !text.isEmpty || !attachments.isEmpty || !folders.isEmpty else { return }
         // Only a prompt that was taken leaves the box: when the model's server is switching (or the agent is
         // busy after all), the chat says so and what was typed — and attached — stays put.
@@ -546,68 +568,10 @@ struct ChatView: View {
         draft = ""
         attachments = []
         folders = []
+        fileLinks = []
         transport.clearDraft(session.id)
         restoredDraft = false
         atBottom = true
-    }
-
-    /// The queued attachments and folders as removable chips.
-    private var attachChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(folders, id: \.self) { folder in
-                    HStack(spacing: 5) {
-                        Image(systemName: "folder")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Text(URL(fileURLWithPath: folder).lastPathComponent)
-                            .font(Theme.mono(11))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Theme.surface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
-                    .help("\(folder) — joins this chat with your message")
-                    Button {
-                        folders.removeAll { $0 == folder }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Remove folder")
-                    .accessibilityLabel("Remove folder \(URL(fileURLWithPath: folder).lastPathComponent)")
-                }
-                ForEach(attachments, id: \.self) { attachment in
-                    HStack(spacing: 5) {
-                        Image(systemName: attachment.kind == .image ? "photo" : "doc")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Text(attachment.name)
-                            .font(Theme.mono(11))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Theme.surface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
-                    .help(attachment.name)
-                    Button {
-                        attachments.removeAll { $0 == attachment }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Remove attachment")
-                    .accessibilityLabel("Remove \(attachment.name)")
-                }
-            }
-            .padding(.bottom, 2)
-        }
     }
 
     /// Pick an image from disk and stage it as an attachment.
@@ -662,6 +626,41 @@ struct ChatView: View {
         }
     }
 
+    /// A picture or files pasted (⌘V, the right-click Paste) or dropped onto the prompt: a picture is attached, a
+    /// folder becomes a folder chip, a picture file is attached, any other file becomes a file chip.
+    private func take(_ media: ComposerMedia) {
+        switch media {
+        case .image(let data):
+            let number = attachments.filter { $0.kind == .image }.count + 1
+            stageImage(data, name: "Pasted Image \(number).png")
+        case .files(let urls):
+            Task { @MainActor in
+                for (url, role) in await ComposerPasteboard.roles(of: urls) {
+                    switch role {
+                    case .folder: stageFolders([url.path])
+                    case .image: stage(url, kind: .image)
+                    case .file:
+                        let file = ChatFolders.normalize(url.path)
+                        if !fileLinks.contains(file) { fileLinks.append(file) }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Picture data from the clipboard, re-encoded to PNG off the main thread (as `stage` does a picture file).
+    private func stageImage(_ data: Data, name: String) {
+        Task { @MainActor in
+            let png = await Task.detached(priority: .userInitiated) { () -> Data? in
+                NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:])
+                    ?? NSImage(data: data)?.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:))?
+                        .representation(using: .png, properties: [:])
+            }.value
+            guard let png, !attachments.contains(where: { $0.data == png }) else { return }
+            attachments.append(MessageAttachment(kind: .image, name: name, data: png))
+        }
+    }
+
     /// Read the file and, for images, re-encode to PNG so any model can see
     /// it. Runs off the main thread — a large screenshot re-encoded on the
     /// main thread would freeze the window mid-typing.
@@ -702,6 +701,8 @@ struct ComposerField: NSViewRepresentable {
     /// A step through the prompts sent before: +1 older, -1 newer. Returns whether it was used; a key it doesn't
     /// use does what it does in any text field.
     var onHistory: ((Int) -> Bool)? = nil
+    /// A picture or files pasted or dropped onto the field (see `ComposerTextView`); nil leaves them to the text system.
+    var onMedia: ((ComposerMedia) -> Void)? = nil
 
     static let minHeight: CGFloat = 32
     static let maxHeight: CGFloat = 180
@@ -709,7 +710,7 @@ struct ComposerField: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSTextView.scrollableTextView()
+        let scrollView = ComposerTextView.scrollableTextView()
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
@@ -724,6 +725,7 @@ struct ComposerField: NSViewRepresentable {
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.allowsUndo = true
+        (textView as? ComposerTextView)?.onMedia = onMedia
         context.coordinator.textView = textView
         return scrollView
     }
@@ -737,6 +739,7 @@ struct ComposerField: NSViewRepresentable {
         let changed = textView.string != text
         if changed { textView.string = text }
         textView.isEditable = isEnabled
+        (textView as? ComposerTextView)?.onMedia = onMedia
         textView.textColor = isEnabled ? .labelColor : .disabledControlTextColor
         if changed { context.coordinator.reportHeight(textView) }
     }
@@ -913,14 +916,23 @@ private struct MessageRow: View {
 
     /// The user's message: a soft bubble on the right. One sent while the agent worked says whether it has read it.
     private var userBubble: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            Text(body_.text)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.vertical, 9)
-                .padding(.horizontal, 14)
-                .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: Theme.bubbleCorner, style: .continuous))
-                .opacity(body_.steer == .waiting ? 0.7 : 1)
+        // The links at the end of the message show as chips under the bubble; the text keeps their lines, which
+        // is what the model read and what ⌃↑ brings back (`ComposerLinks`).
+        let parts = ComposerLinks.split(body_.text)
+        return VStack(alignment: .trailing, spacing: 4) {
+            if !parts.body.isEmpty || (parts.links.isEmpty && body_.attachments.isEmpty) {
+                Text(parts.body)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 9)
+                    .padding(.horizontal, 14)
+                    .background(Theme.userBubble, in: RoundedRectangle(cornerRadius: Theme.bubbleCorner, style: .continuous))
+                    .opacity(body_.steer == .waiting ? 0.7 : 1)
+            }
+            if !parts.links.isEmpty || !body_.attachments.isEmpty {
+                SentMedia(links: parts.links, attachments: body_.attachments)
+                    .opacity(body_.steer == .waiting ? 0.7 : 1)
+            }
             if let steer = body_.steer {
                 Label(steer == .waiting ? "Sent while working — read at the agent's next step" : "Read by the agent",
                       systemImage: steer == .waiting ? "clock" : "checkmark")
