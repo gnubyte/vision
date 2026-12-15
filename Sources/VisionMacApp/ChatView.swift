@@ -654,7 +654,7 @@ private struct ChatComposer: View {
         // The meter's figures, worked out once for whichever of its forms fits (it used to be asked three times per
         // keystroke, each walking the draft).
         let limit = transport.contextLimit()
-        let used = transport.contextUsed(for: session.id, draft: "") + ContextGauge.draftTokens(draft)
+        let used = transport.contextUsed(for: session, draft: "") + ContextGauge.draftTokens(draft)
         let gaugeHelp = ContextGauge.helpText(used: used, limit: limit, transport: transport, usage: session.lastUsage)
         return HStack(spacing: 8) {
             attachMenu
@@ -2387,7 +2387,7 @@ struct ContextGaugeView: View {
     var body: some View {
         let transport = model.transport
         let limit = transport.contextLimit()
-        let used = transport.contextUsed(for: session.id, draft: "") + ContextGauge.draftTokens(draft)
+        let used = transport.contextUsed(for: session, draft: "") + ContextGauge.draftTokens(draft)
         ContextGauge(used: used, limit: limit,
                      help: ContextGauge.helpText(used: used, limit: limit, transport: transport, usage: nil),
                      compact: compact)

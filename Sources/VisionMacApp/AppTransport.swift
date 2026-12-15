@@ -134,10 +134,12 @@ public final class AppTransport {
     @ObservationIgnored private var runTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private let basePrompt: String
     /// Route ID → context window (tokens) learned from a server probe.
-    /// Observed, so the context gauge redraws the moment a probe lands.
-    private var probedContext: [String: Int] = [:]
+    @ObservationIgnored private var probedContext: [String: Int] = [:]
     /// Route ID → what the server said it serves, and when we last asked.
-    private var routeInfo: [String: RouteInfo] = [:]
+    @ObservationIgnored private var routeInfo: [String: RouteInfo] = [:]
+    /// Bumped when what a probe learned changes (the served model, its list, the window, a learned ceiling), so the
+    /// views showing the model or the gauge redraw then, and not on every probe that only renews the answer's date.
+    private(set) var routeRevision = 0
     /// Route IDs whose probe is already in flight (avoids duplicate requests).
     @ObservationIgnored private var probingContext: Set<String> = []
     /// Chats told this turn that it ran on a backup.
@@ -553,8 +555,12 @@ public final class AppTransport {
         queue.detachSession(id)
         if selectedID == id {
             selectedID = sessions.first { $0.isAgent == wasAgent }?.id
-            // The next chat may be an archived one whose timeline was released.
-            if let next = selected { hydrate(next) }
+            // The next chat may be an archived one whose timeline was released: opened the way a click opens it
+            // (a long one off the main thread), and counted among the chats kept in memory.
+            if let next = selected {
+                hydrateAsync(next)
+                noteOpened(next)
+            }
         }
         chatBoxes.removeValue(forKey: id)
     }
@@ -3039,7 +3045,10 @@ public final class AppTransport {
         sessions.removeAll { $0.id == id }
         if selectedID == id {
             selectedID = sessions.first { $0.isAgent == wasAgent }?.id
-            if let next = selected { hydrate(next) }
+            if let next = selected {
+                hydrateAsync(next)
+                noteOpened(next)
+            }
         }
     }
 
@@ -3069,7 +3078,9 @@ public final class AppTransport {
 
     /// Show and keep a line in this chat's transcript.
     func recordNote(_ text: String, in vm: SessionVM, error: Bool = false) {
-        vm.note(text, role: error ? .error : .notice)
+        // A chat whose timeline isn't in memory (never opened, or let go) shows the line from its log when it is
+        // opened; adding it here as well would show it twice then.
+        if vm.loaded { vm.note(text, role: error ? .error : .notice) }
         log.recordItem(vm.id, kind: error ? "error" : "notice", text: text, toolName: nil, argSummary: nil, output: nil, isError: error)
     }
 
@@ -3221,7 +3232,11 @@ public final class AppTransport {
             // compaction use the true number.
             if case LLMError.overflow(let limit, _) = error, limit > 0,
                let provider = config.activeProvider {
-                overflowCeiling[provider.routeID] = min(limit, overflowCeiling[provider.routeID] ?? limit)
+                let ceiling = min(limit, overflowCeiling[provider.routeID] ?? limit)
+                if overflowCeiling[provider.routeID] != ceiling {
+                    overflowCeiling[provider.routeID] = ceiling
+                    routeRevision &+= 1
+                }
             }
             vm.retry = nil
             throw error
@@ -3389,8 +3404,9 @@ public final class AppTransport {
             phasesStep(vm, text: "\(Theme.toolLabel(name)) \(vm.entries.last(where: { $0.id == id })?.tool?.preview ?? summary)"
                            + (ok ? "" : " — failed"))
             // The machine tool ended: if no other one is running, dim the glow.
-            if Self.machineTools.contains(name), vm.runningTool == nil,
-               !sessions.contains(where: { $0.id != vm.id && $0.runningTool.map({ Self.machineTools.contains($0.name) }) == true }) {
+            // (By the tools' names kept as they start and finish, rather than walking every chat's transcript.)
+            if Self.machineTools.contains(name), vm.runningToolName == nil,
+               !sessions.contains(where: { $0.id != vm.id && $0.runningToolName.map(Self.machineTools.contains) == true }) {
                 machineInUse = false
             }
             if name == "propose_skill", ok, output.contains("Saved draft") {
@@ -3403,7 +3419,14 @@ public final class AppTransport {
                            output: output, isError: !ok, edits: edits)
 
         case .toolImages(let id, let images):
-            vm.attachImages(id: id, images.compactMap { ImageThumbnails.make(from: $0.data) ?? $0.data })
+            // The small copies are made off the main thread: decoding and re-encoding a Retina screenshot takes tens
+            // of milliseconds, which every chat on screen would feel each time a background agent took one.
+            Task { [weak vm] in
+                let small = await Task.detached(priority: .utility) {
+                    images.compactMap { ImageThumbnails.make(from: $0.data) ?? $0.data }
+                }.value
+                vm?.attachImages(id: id, small)
+            }
 
         case .filesChanged(let changes):
             vm.recordFileChanges(changes)
@@ -3690,23 +3713,31 @@ public final class AppTransport {
         // transcript. A running chat is still readable — it is a snapshot.
         // `read_chat` calls this from the tool's pool thread, so it hops to the
         // main actor (asserting it was already there crashed the app).
+        //
+        // A chat whose timeline isn't in memory is read from its file off the main thread, and nothing of it is kept:
+        // loading it as opening it does would stall the window for a long chat, and keep its timeline (and a model
+        // transcript) for the life of the app.
         let reader: @Sendable (String) async -> ChatTranscript? = { [weak self] id in
-            await MainActor.run { () -> ChatTranscript? in
+            let source = await MainActor.run { () -> (title: String, entries: [ChatEntry]?, rows: [LogItemRow]?, file: URL)? in
                 guard let self, let vm = self.sessions.first(where: { $0.id == id }) else { return nil }
-                if !vm.loaded { self.hydrate(vm) }
-                var messages: [(role: String, text: String)] = []
-                for entry in vm.entries {
-                    switch entry.kind {
-                    case .message(let body) where body.role == .user || body.role == .assistant:
-                        messages.append((body.role.rawValue, body.text))
-                    case .tool(let activity):
-                        messages.append(("tool", "\(activity.name)(\(activity.preview)) → \(activity.summary ?? "?")"))
-                    default:
-                        continue
-                    }
-                }
-                return ChatTranscript(id: vm.id, title: vm.title, messages: messages)
+                if vm.loaded { return (vm.title, vm.entries, nil, self.log.storedFile(id).url) }
+                return (vm.title, nil, self.log.itemsInMemory(id), self.log.storedFile(id).url)
             }
+            guard let source else { return nil }
+            let entries = source.entries
+                ?? AppTransport.replayEntries(source.rows ?? ConversationLog.readRows(at: source.file, sessionID: id) ?? [])
+            var messages: [(role: String, text: String)] = []
+            for entry in entries {
+                switch entry.kind {
+                case .message(let body) where body.role == .user || body.role == .assistant:
+                    messages.append((body.role.rawValue, body.text))
+                case .tool(let activity):
+                    messages.append(("tool", "\(activity.name)(\(activity.preview)) → \(activity.summary ?? "?")"))
+                default:
+                    continue
+                }
+            }
+            return ChatTranscript(id: id, title: source.title, messages: messages)
         }
         return ChatDirectory(chats: rows, reader: reader)
     }
@@ -3993,6 +4024,7 @@ public final class AppTransport {
     /// session lifecycle, so evaluating a SwiftUI body never fires a request.
     @MainActor
     public func contextLimit() -> Int {
+        _ = routeRevision
         guard let provider = config.activeProvider else { return FallbackContextWindow.defaultLimit }
         if let override = provider.contextWindow, override > 0 { return override }
         let learned: Int
@@ -4010,6 +4042,7 @@ public final class AppTransport {
     /// Where the current window figure came from, for `/context` and the gauge tooltip.
     @MainActor
     public func contextSource() -> String {
+        _ = routeRevision
         guard let provider = config.activeProvider else { return "default" }
         if let override = provider.contextWindow, override > 0 { return "set manually in Settings" }
         if probedContext[provider.routeID] != nil { return "detected from the server" }
@@ -4026,6 +4059,7 @@ public final class AppTransport {
     /// The profile with the model the server actually serves.
     @MainActor
     func effective(_ provider: ProviderProfile) -> ProviderProfile {
+        _ = routeRevision
         var p = provider
         if let served = routeInfo[provider.routeID]?.servedModel, !served.isEmpty { p.model = served }
         return p
@@ -4042,11 +4076,16 @@ public final class AppTransport {
         let fresh = routeInfo[routeID].map { Date().timeIntervalSince($0.at) < 15 } ?? false
         if force || !fresh {
             if let info = await ProviderClients.make(provider).modelInfo(nil), !info.servedModels.isEmpty {
+                let old = routeInfo[routeID]
                 routeInfo[routeID] = RouteInfo(servedModel: info.id, servedModels: info.servedModels,
                                                context: info.contextWindow, at: .now)
+                var changed = old?.servedModel != info.id || old?.servedModels != info.servedModels
+                    || old?.context != info.contextWindow
                 if let limit = info.contextWindow, limit > 0, probedContext[routeID] != limit {
                     probedContext[routeID] = limit
+                    changed = true
                 }
+                if changed { routeRevision &+= 1 }
             }
         }
         return effective(provider)
@@ -4149,6 +4188,7 @@ public final class AppTransport {
         resetWorkerProbes()
         probedContext.removeAll()
         overflowCeiling.removeAll()
+        routeRevision &+= 1
         engines.removeAll()
         engineKeys.removeAll()
         ensureContextProbe()
@@ -4162,7 +4202,18 @@ public final class AppTransport {
     /// on top, so the gauge tracks typing before the next send.
     @MainActor
     public func contextUsed(for sessionID: String, draft: String) -> Int {
-        let recorded = sessions.first { $0.id == sessionID }?.contextUsed
+        contextUsed(sessionID: sessionID, recorded: sessions.first { $0.id == sessionID }?.contextUsed, draft: draft)
+    }
+
+    /// `contextUsed(for:draft:)` for a chat the caller already holds: it doesn't look the chat up in `sessions`, so a
+    /// view showing the gauge isn't redrawn every time the list of chats changes (a turn ending anywhere re-sorts it).
+    @MainActor
+    public func contextUsed(for vm: SessionVM, draft: String) -> Int {
+        contextUsed(sessionID: vm.id, recorded: vm.contextUsed, draft: draft)
+    }
+
+    @MainActor
+    private func contextUsed(sessionID: String, recorded: Int?, draft: String) -> Int {
         var used: Int
         if let recorded {
             used = recorded

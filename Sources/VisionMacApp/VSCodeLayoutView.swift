@@ -144,7 +144,7 @@ struct VSCodeStatusBar: View {
             if session?.running == true {
                 HStack(spacing: 4) {
                     ProgressView().controlSize(.mini)
-                    Text((session?.waitingSteers ?? 0) > 0 ? "Agent working · message waiting" : "Agent working")
+                    Text((session?.waitingSteerCount ?? 0) > 0 ? "Agent working · message waiting" : "Agent working")
                 }
                 .layoutPriority(1)
             }

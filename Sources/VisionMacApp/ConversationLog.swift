@@ -296,13 +296,13 @@ public final class ConversationLog {
     public func recordItem(_ id: String, kind: String, text: String?,
                            toolName: String?, argSummary: String?, output: String?,
                            isError: Bool, edits: [FileEdit]? = nil, steered: Bool = false) {
-        var list = items[id] ?? (rows[id] != nil ? readItems(id) ?? [] : [])
-        let row = LogItemRow(sessionID: id, seq: list.count, kind: kind, text: text,
+        // Changed where it is held: copying the list out and back copied every row of a long chat on each call.
+        if items[id] == nil { items[id] = rows[id] != nil ? readItems(id) ?? [] : [] }
+        let row = LogItemRow(sessionID: id, seq: items[id]!.count, kind: kind, text: text,
                              toolName: toolName, argSummary: argSummary, output: output,
                              isError: isError, at: .now, edits: edits?.isEmpty == false ? edits : nil,
                              steered: steered)
-        list.append(row)
-        items[id] = list
+        items[id]!.append(row)
         persist(id)
     }
 
@@ -310,11 +310,21 @@ public final class ConversationLog {
     /// prompt after the newest such row means the turn has none, and nothing changes — an earlier turn's row is
     /// never touched.
     public func updateLast(_ id: String, kind: String, _ change: (inout LogItemRow) -> Void) {
-        var list = items[id] ?? (rows[id] != nil ? readItems(id) ?? [] : [])
-        guard let index = list.lastIndex(where: { $0.kind == kind || ($0.kind == "user" && !$0.steered) }),
-              list[index].kind == kind else { return }
-        change(&list[index])
-        items[id] = list
+        func target(_ list: [LogItemRow]) -> Int? {
+            guard let index = list.lastIndex(where: { $0.kind == kind || ($0.kind == "user" && !$0.steered) }),
+                  list[index].kind == kind else { return nil }
+            return index
+        }
+        if items[id] != nil {
+            // Changed where it is held, without copying every row of a long chat out and back.
+            guard let index = target(items[id]!) else { return }
+            change(&items[id]![index])
+        } else {
+            var list = rows[id] != nil ? readItems(id) ?? [] : []
+            guard let index = target(list) else { return }
+            change(&list[index])
+            items[id] = list
+        }
         persist(id)
     }
 

@@ -203,6 +203,14 @@ public final class SessionVM: Identifiable {
     public var waitingSteers: Int {
         entries.reduce(0) { $0 + ($1.message?.steer == .waiting ? 1 : 0) }
     }
+    /// `waitingSteers`, kept as messages are sent into the turn, read or taken back, rather than counted from the
+    /// timeline: the always-visible status bar reads it, and reading `entries` there redrew it on every streamed token.
+    public private(set) var waitingSteerCount = 0
+
+    private func recountSteers() {
+        let count = waitingSteers
+        if waitingSteerCount != count { waitingSteerCount = count }
+    }
 
     /// This chat's thinking level; nil = the provider's default.
     public var thinking: ThinkingLevel?
@@ -449,6 +457,7 @@ public final class SessionVM: Identifiable {
     public func appendSteer(id: String, text: String, at: Date = .now) {
         entries.append(ChatEntry(id: id, at: at, kind: .message(.init(role: .user, text: text, steer: .waiting))))
         updatedAt = .now
+        recountSteers()
     }
 
     /// A message the agent read mid-turn, replayed from the log: part of the turn it was sent into, so it is not the
@@ -474,6 +483,7 @@ public final class SessionVM: Identifiable {
         let rest = Set(ids.dropFirst())
         entries.removeAll { rest.contains($0.id) && $0.message?.steer == .waiting }
         updatedAt = .now
+        recountSteers()
         return body.text
     }
 
@@ -495,6 +505,7 @@ public final class SessionVM: Identifiable {
     /// Take away the bubbles of messages that never reached the agent (they are sent again, or back in the box).
     public func removeSteers(ids: Set<String>) {
         entries.removeAll { ids.contains($0.id) && $0.message?.steer == .waiting }
+        recountSteers()
     }
 
     public func note(_ text: String, role: MessageBody.Role = .notice) {

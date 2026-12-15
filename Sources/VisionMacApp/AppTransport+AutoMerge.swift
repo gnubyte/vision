@@ -34,9 +34,8 @@ extension AppTransport {
             }
             guard let vm, let result else { return }
             if let text = result.notice(for: ref) {
-                vm.note(text, role: result.isProblem ? .error : .notice)
-                log.recordItem(vm.id, kind: result.isProblem ? "error" : "notice", text: text, toolName: nil,
-                               argSummary: nil, output: nil, isError: result.isProblem)
+                // (Shown only when the chat's timeline is in memory: a chat let go meanwhile reads it from its log.)
+                recordNote(text, in: vm, error: result.isProblem)
             }
             await refreshWorktreeStatus(vm)
         }

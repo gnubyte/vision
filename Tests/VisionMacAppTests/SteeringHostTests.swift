@@ -26,8 +26,10 @@ final class SteeringHostTests: XCTestCase {
         // Two messages read at once are one message, as the model got them.
         vm.appendSteer(id: "m2", text: "And the README")
         XCTAssertEqual(vm.waitingSteers, 2)
+        XCTAssertEqual(vm.waitingSteerCount, 2, "kept as they come, for the status bar")
         XCTAssertEqual(vm.markSteersRead(ids: ["m1", "m2"]), "Keep the old column order\n\nAnd the README")
         XCTAssertEqual(vm.waitingSteers, 0)
+        XCTAssertEqual(vm.waitingSteerCount, 0)
         XCTAssertEqual(vm.entries.filter { $0.message?.steer == .read }.map(\.id), ["m1"])
         XCTAssertFalse(vm.entries.contains { $0.id == "m2" })
 
