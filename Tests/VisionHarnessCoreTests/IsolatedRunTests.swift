@@ -34,7 +34,8 @@ final class IsolatedRunTests: XCTestCase {
         XCTAssertEqual(AppPaths.applicationSupport,
                        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
         XCTAssertEqual(SkillLocations.standard.home, FileManager.default.homeDirectoryForCurrentUser)
-        XCTAssertTrue(AppSecrets.keychain is LegacyFallbackSecretStore)
+        // The Keychain, its earlier names found on first use, its reads remembered for a few seconds.
+        XCTAssertTrue((AppSecrets.keychain as? CachedSecretStore)?.wrapped is LegacyFallbackSecretStore)
         XCTAssertTrue(AppSecrets.vault is LegacyFallbackBlobStore)
     }
 

@@ -308,12 +308,15 @@ public final class SessionVM: Identifiable {
     public func appendReasoning(_ chunk: String) {
         if reasoning.isEmpty { reasoningStarted = .now }
         reasoning += chunk
-        if reasoning.count > 6_000 { reasoning = String(reasoning.suffix(4_000)) }
+        // (The UTF-8 length is constant-time and never less than the character count, so the walk over the whole
+        // text only happens once it might be over.)
+        if reasoning.utf8.count > 6_000, reasoning.count > 6_000 { reasoning = String(reasoning.suffix(4_000)) }
     }
 
     public func clearReasoning() {
         if !reasoning.isEmpty { reasoning = "" }
-        reasoningStarted = nil
+        // Only when it changes: this runs for every streamed chunk, and every write tells the views watching it.
+        if reasoningStarted != nil { reasoningStarted = nil }
     }
     /// Id of the assistant entry currently receiving streamed deltas.
     public var streamingID: String?
@@ -416,11 +419,20 @@ public final class SessionVM: Identifiable {
            case .message(var body) = entries[index].kind, body.role == .assistant {
             body.text += chunk
             entries[index].kind = .message(body)
+            touchWhileStreaming()
         } else {
             streamingID = appendMessage(.assistant, chunk)
         }
-        updatedAt = .now
     }
+
+    /// Keep `updatedAt` current while a reply streams, a few times a minute rather than once per chunk: the sidebar
+    /// sorts and labels every chat by it ("just now", "2m ago"), so each write re-renders the whole list.
+    private func touchWhileStreaming(now: Date = .now) {
+        if now.timeIntervalSince(updatedAt) >= Self.streamingTouchInterval { updatedAt = now }
+    }
+
+    /// How stale `updatedAt` may get while a reply streams into an open bubble, in seconds.
+    static let streamingTouchInterval: TimeInterval = 5
 
     /// Close the streaming bubble so the next text starts a fresh one (a tool
     /// call in between is what makes this matter).

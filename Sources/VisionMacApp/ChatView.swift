@@ -54,7 +54,9 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            transcript
+            // The transcript changes with every streamed chunk: in a scope of its own, so the composer and the
+            // prompts don't redraw with it (see `ObservationScope`).
+            ObservationScope { transcript }
             gates
             composer
         }
@@ -280,15 +282,18 @@ struct ChatView: View {
                     draft = word + " "
                 }
             }
-            if let tool = session.runningTool {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("\(Theme.toolLabel(tool.name).lowercased()) \(tool.preview)")
-                        .font(Theme.metaFont)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
+            // (Finding the running tool reads the whole transcript, so it is scoped like the transcript is.)
+            ObservationScope {
+                if let tool = session.runningTool {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("\(Theme.toolLabel(tool.name).lowercased()) \(tool.preview)")
+                            .font(Theme.metaFont)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                    }
                 }
             }
 

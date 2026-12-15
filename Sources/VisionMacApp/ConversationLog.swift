@@ -250,24 +250,20 @@ public final class ConversationLog {
         }
     }
 
+    /// Write one session's file. The rows are a snapshot (values, so taking them is cheap); turning them into JSON
+    /// happens on the I/O queue with the write itself. A long chat is megabytes of tool output, and encoding it on
+    /// the main thread every time a streaming turn's changes were flushed stalled the window.
     private func write(_ id: String) {
         guard let row = rows[id] else { return }
         let stored = items[id] ?? readItems(id) ?? []
-        let file = SessionFile(session: row, items: stored.map {
-            StoredItem(seq: $0.seq, kind: $0.kind, text: $0.text, toolName: $0.toolName,
-                       argSummary: $0.argSummary, output: $0.output, isError: $0.isError, at: $0.at)
-        })
-        let data: Data
-        do {
-            data = try JSONEncoder().encode(file)
-        } catch {
-            noteWriteFailure(error.localizedDescription)
-            return
-        }
         let url = fileURL(id)
         io.async { [weak self] in
             do {
-                try data.write(to: url, options: .atomic)
+                let file = SessionFile(session: row, items: stored.map {
+                    StoredItem(seq: $0.seq, kind: $0.kind, text: $0.text, toolName: $0.toolName,
+                               argSummary: $0.argSummary, output: $0.output, isError: $0.isError, at: $0.at)
+                })
+                try JSONEncoder().encode(file).write(to: url, options: .atomic)
             } catch {
                 // Not saved: say so now, rather than at the next launch when the chat is simply shorter.
                 let reason = error.localizedDescription

@@ -101,6 +101,12 @@ extension AppTransport {
     /// stamp is a few directory listings).
     func agentCatalog(for vm: SessionVM) -> AgentCatalog {
         let key = vm.workspaceURL?.path ?? ""
+        // The turn being set up just read the stamp off the main thread (see `prepareTurn`): don't list the folders
+        // again here.
+        if let checked = agentStampsChecked[key], Date().timeIntervalSince(checked.at) < 5,
+           let known = agentCatalogs[key], known.stamp == checked.stamp {
+            return known.catalog
+        }
         let stamp = AgentCatalog.stamp(workspace: vm.workspaceURL)
         if let known = agentCatalogs[key], known.stamp == stamp { return known.catalog }
         let catalog = AgentCatalog.load(workspace: vm.workspaceURL)

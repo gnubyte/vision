@@ -111,12 +111,14 @@ public final class LegacyFallbackSecretStore: SecretStore, @unchecked Sendable {
     }
 }
 
-/// The app's Keychain: Vision's services, with each secret an earlier build kept brought over when first needed.
-/// An isolated run (the screenshot mode, see `IsolatedRun`) keeps its secrets in memory and never opens the Keychain.
+/// The app's Keychain: Vision's services, with each secret an earlier build kept brought over when first needed, and
+/// each read remembered for a few seconds (see `CachedSecretStore` — views ask for the main model's key on every
+/// redraw). An isolated run (the screenshot mode, see `IsolatedRun`) keeps its secrets in memory and never opens the
+/// Keychain.
 public enum AppSecrets {
     public static let keychain: any SecretStore = IsolatedRun.isActive
         ? MemorySecretStore()
-        : LegacyFallbackSecretStore(base: KeychainSecretStore(), ledger: DefaultsLegacySecretLedger())
+        : CachedSecretStore(base: LegacyFallbackSecretStore(base: KeychainSecretStore(), ledger: DefaultsLegacySecretLedger()))
 
     /// The credential vault's store: the Keychain item (see `LegacyFallbackBlobStore.app`), or memory in an
     /// isolated run.

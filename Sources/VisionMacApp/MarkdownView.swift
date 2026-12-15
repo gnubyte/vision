@@ -21,34 +21,44 @@ struct MarkdownView: View {
         } else if throttled {
             StreamingMarkdownBody(source: source)
         } else {
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(Markdown.parse(source)) { block in
-                    BlockView(block: block)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            MarkdownBlocks(blocks: Markdown.parseCached(source))
         }
+    }
+}
+
+/// A parsed document's blocks, top to bottom. Each block is known by its place in the document, not by its text: the
+/// paragraph still streaming keeps its view while it grows, and two identical blocks (two rules, a repeated line)
+/// never share an identity.
+private struct MarkdownBlocks: View {
+    let blocks: [MarkdownBlock]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                BlockView(block: block)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
 /// The streaming bubble: re-parses at most every 300 ms while text pours in,
 /// then catches up to the settled text. Keeps a long reply's incremental cost
-/// linear instead of quadratic.
+/// linear instead of quadratic. (The body still runs each time `source` grows;
+/// the parse of `rendered` it asks for then comes from the cache.)
 private struct StreamingMarkdownBody: View {
     let source: String
     @State private var rendered = ""
+    /// The newest text seen, for the catch-up below: the closure's own `source` is the one it was made with.
+    @State private var latest = ""
     @State private var pending = false
     @State private var lastParsedAt = Date.distantPast
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            ForEach(Markdown.parse(rendered)) { block in
-                BlockView(block: block)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        MarkdownBlocks(blocks: Markdown.parseCached(rendered))
         .onAppear { if rendered.isEmpty { rendered = source } }
         .onChange(of: source) { _, newText in
+            latest = newText
             guard !pending else { return }
             let elapsed = Date().timeIntervalSince(lastParsedAt)
             if elapsed >= 0.3 {
@@ -59,7 +69,7 @@ private struct StreamingMarkdownBody: View {
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: UInt64(max(0, 0.3 - elapsed) * 1_000_000_000))
                     pending = false
-                    rendered = source
+                    rendered = latest
                     lastParsedAt = Date()
                 }
             }
@@ -73,13 +83,13 @@ private struct BlockView: View {
     var body: some View {
         switch block {
         case .paragraph(let text):
-            Text(Markdown.inline(text))
+            Text(Markdown.inlineCached(text))
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
         case .heading(let level, let text):
-            Text(Markdown.inline(text))
+            Text(Markdown.inlineCached(text))
                 .font(headingFont(level))
                 .bold()
                 .textSelection(.enabled)
@@ -94,7 +104,7 @@ private struct BlockView: View {
                 Text(marker)
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
-                Text(Markdown.inline(text))
+                Text(Markdown.inlineCached(text))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -104,7 +114,7 @@ private struct BlockView: View {
         case .quote(let text):
             HStack(spacing: 8) {
                 Rectangle().fill(.secondary.opacity(0.4)).frame(width: 3)
-                Text(Markdown.inline(text))
+                Text(Markdown.inlineCached(text))
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -190,7 +200,7 @@ private struct TableBlock: View {
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
                 GridRow {
                     ForEach(0..<columnCount, id: \.self) { column in
-                        Text(Markdown.inline(header.indices.contains(column) ? header[column] : ""))
+                        Text(Markdown.inlineCached(header.indices.contains(column) ? header[column] : ""))
                             .font(.callout.weight(.semibold))
                     }
                 }
@@ -198,7 +208,7 @@ private struct TableBlock: View {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     GridRow {
                         ForEach(0..<columnCount, id: \.self) { column in
-                            Text(Markdown.inline(row.indices.contains(column) ? row[column] : ""))
+                            Text(Markdown.inlineCached(row.indices.contains(column) ? row[column] : ""))
                                 .font(.callout)
                         }
                     }

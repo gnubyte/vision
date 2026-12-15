@@ -421,6 +421,15 @@ see on the screen. The separate look at a picture and several of the rules below
   instead of silently missing.
 - **Deleting a chat asks first** (and offers Archive); a chat waiting for permission shows a shield in the
   sidebar; the transcript follows new output only while you are at the bottom.
+- **No stall when a chat starts, or while it streams.** The work a turn does before the first request — counting
+  the project's files for the estimate (which walked all of `node_modules`), reading every skill and agent file,
+  keeping the prompt's attachments, writing the prompt history — happens off the main thread, and the project
+  count is kept for a minute. A streaming reply reaches the screen about 30 times a second in one ordered batch,
+  not once per token; only the transcript redraws with it (not the composer or the sidebar), and a settled
+  message's Markdown is parsed once. Chats are encoded and written in the background, Keychain reads are
+  remembered for a few seconds (the composer asked on every redraw), a server that doesn't answer SGLang's
+  routes isn't asked them again before each turn for ten minutes, and the chat says "Syncing with origin…"
+  while the turn waits on git. `read_chat` no longer crashes the app when it reads another chat.
 
 ### Since 0.21
 

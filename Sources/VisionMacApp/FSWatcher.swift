@@ -13,6 +13,15 @@ final class FSWatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "vision.fswatcher", qos: .utility)
     private let handler: @Sendable ([URL]) -> Void
     private let root: URL
+    /// What the stream's callback holds: the handler alone, never the watcher. The callback runs on `queue` and
+    /// used to reach the watcher through an unretained pointer — a callback still in flight when the watcher was
+    /// released (a project closing) touched freed memory. The box is retained for the stream and released on
+    /// `queue` after the stream is gone, so it outlives any callback already running.
+    private final class HandlerBox: @unchecked Sendable {
+        let handler: @Sendable ([URL]) -> Void
+        init(_ handler: @escaping @Sendable ([URL]) -> Void) { self.handler = handler }
+    }
+    private var box: Unmanaged<HandlerBox>?
 
     /// `handler` is called on the main queue with the paths that changed,
     /// coalesced over a short window.
@@ -25,9 +34,10 @@ final class FSWatcher: @unchecked Sendable {
     deinit { stop() }
 
     private func start() {
+        let box = Unmanaged.passRetained(HandlerBox(handler))
         var context = FSEventStreamContext(
             version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
+            info: box.toOpaque(),
             retain: nil,
             release: nil,
             copyDescription: nil
@@ -35,12 +45,12 @@ final class FSWatcher: @unchecked Sendable {
 
         let callback: FSEventStreamCallback = { _, info, count, eventPaths, _, _ in
             guard let info else { return }
-            let watcher = Unmanaged<FSWatcher>.fromOpaque(info).takeUnretainedValue()
+            let handler = Unmanaged<HandlerBox>.fromOpaque(info).takeUnretainedValue().handler
             // `kFSEventStreamCreateFlagUseCFTypes` makes this a CFArray of CFString.
             guard let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] else { return }
             let urls = paths.prefix(count).map { URL(fileURLWithPath: $0) }
             guard !urls.isEmpty else { return }
-            DispatchQueue.main.async { watcher.handler(urls) }
+            DispatchQueue.main.async { handler(urls) }
         }
 
         let flags = UInt32(
@@ -56,9 +66,13 @@ final class FSWatcher: @unchecked Sendable {
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
             0.25,                       // coalescing window, seconds
             flags
-        ) else { return }
+        ) else {
+            box.release()
+            return
+        }
 
         self.stream = stream
+        self.box = box
         FSEventStreamSetDispatchQueue(stream, queue)
         FSEventStreamStart(stream)
     }
@@ -69,6 +83,11 @@ final class FSWatcher: @unchecked Sendable {
         FSEventStreamInvalidate(stream)
         FSEventStreamRelease(stream)
         self.stream = nil
+        // After any callback already running on the queue.
+        if let box {
+            self.box = nil
+            queue.async { box.release() }
+        }
     }
 }
 

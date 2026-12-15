@@ -49,10 +49,11 @@ public struct ChatTranscript: Sendable {
 /// build per turn and safe to hand to subagents.
 public struct ChatDirectory: Sendable {
     public let chats: [ChatSummary]
-    /// Reader for one chat's messages (nil = that chat is archived/unavailable).
-    public let reader: @Sendable (String) -> ChatTranscript?
+    /// Reader for one chat's messages (nil = that chat is archived/unavailable). Async: the chats live on the app's
+    /// main actor and the tool runs on a pool thread, so reading one is a hop, not a synchronous peek.
+    public let reader: @Sendable (String) async -> ChatTranscript?
 
-    public init(chats: [ChatSummary], reader: @escaping @Sendable (String) -> ChatTranscript?) {
+    public init(chats: [ChatSummary], reader: @escaping @Sendable (String) async -> ChatTranscript?) {
         self.chats = chats
         self.reader = reader
     }
@@ -160,7 +161,7 @@ public struct ReadChatTool: ToolExecutor {
             let known = dir.chats.prefix(10).map { "[\($0.id.prefix(8))] \($0.title)" }.joined(separator: "\n")
             return ToolResult(output: "No chat matches \"\(id)\"." + (known.isEmpty ? "" : "\nKnown chats:\n\(known)"))
         }
-        guard let transcript = dir.reader(target.id) else {
+        guard let transcript = await dir.reader(target.id) else {
             return ToolResult(output: "Chat \"\(target.title)\" has no readable transcript (it may be archived).")
         }
         let chosen = Array(transcript.messages.suffix(max(1, last)))

@@ -48,6 +48,9 @@ public final class AppTransport {
     @ObservationIgnored var workerProbe: [String: (info: ModelInfo, at: Date)] = [:]
     /// Agent types by project folder, with the stamp of the files they were read from.
     @ObservationIgnored var agentCatalogs: [String: (catalog: AgentCatalog, stamp: String)] = [:]
+    /// Project folder → the agent files' stamp as a turn just read it off the main thread (see `prepareTurn`), so
+    /// building that turn's engine doesn't list the folders again on it.
+    @ObservationIgnored var agentStampsChecked: [String: (stamp: String, at: Date)] = [:]
     /// Per chat: queue tasks the agent has added (capped, so a runaway loop
     /// can't flood the queue).
     @ObservationIgnored private var agentQueuedCount: [String: Int] = [:]
@@ -916,14 +919,14 @@ public final class AppTransport {
         // Queue tasks run the same phases as an interactive turn: the task
         // text is the prompt (unless this is a resume, which keeps its turn).
         if !resuming {
-            phasesBegin(vm, prompt: task.goalText)
+            await phasesBegin(vm, prompt: task.goalText)
             vm.promptHistory.append(.init(text: task.title, turnID: vm.turnPhase?.turnID))
             // The durable ledger: an unattended task is a prompt like any other.
             promptHistory.add(.init(chatID: vm.id, chatTitle: vm.title,
                                     mode: promptMode(for: vm), text: task.goalText,
                                     turnID: vm.turnPhase?.turnID,
                                     attachments: (task.attachments ?? []).map { $0.name },
-                                    attachmentFiles: keep(task.attachments ?? [])))
+                                    attachmentFiles: await keepOffMain(task.attachments ?? [])))
             // A queue task is planned work: it gets the plan card.
             markPlanned(vm)
         }
@@ -1053,24 +1056,40 @@ public final class AppTransport {
     }
 
     private func replayLog(into vm: SessionVM) {
-        for row in log.loadItems(vm.id) {
+        // Built aside and added in one change: appending row by row rewrote the observed list (and told every view
+        // watching it) once per row of a long chat.
+        let replayed = Self.replayEntries(log.loadItems(vm.id))
+        guard !replayed.isEmpty else { return }
+        vm.entries.append(contentsOf: replayed)
+        if replayed.contains(where: { $0.message != nil }) { vm.updatedAt = .now }
+    }
+
+    /// A stored timeline's rows as transcript entries.
+    static func replayEntries(_ rows: [LogItemRow]) -> [ChatEntry] {
+        var entries: [ChatEntry] = []
+        entries.reserveCapacity(rows.count)
+        func message(_ role: MessageBody.Role, _ text: String, _ at: Date) {
+            entries.append(ChatEntry(at: at, kind: .message(.init(role: role, text: text))))
+        }
+        for row in rows {
             switch row.kind {
             // A message sent into a running turn is the user's own words, never the wrapper the model read it in.
-            case "user": vm.appendMessage(.user, SteeringInbox.unwrap(row.text) ?? row.text ?? "", at: row.at)
-            case "assistant": vm.appendMessage(.assistant, row.text ?? "", at: row.at)
-            case "notice": vm.appendMessage(.notice, row.text ?? "", at: row.at)
-            case "error": vm.appendMessage(.error, row.text ?? "", at: row.at)
+            case "user": message(.user, SteeringInbox.unwrap(row.text) ?? row.text ?? "", row.at)
+            case "assistant": message(.assistant, row.text ?? "", row.at)
+            case "notice": message(.notice, row.text ?? "", row.at)
+            case "error": message(.error, row.text ?? "", row.at)
             case "tool":
-                vm.addFinishedTool(id: "log-\(row.seq)", name: row.toolName ?? "tool",
-                                   preview: row.argSummary ?? "", summary: row.text,
-                                   output: row.output, ok: !row.isError, at: row.at)
+                entries.append(ChatEntry(id: "log-\(row.seq)", at: row.at, kind: .tool(
+                    .init(name: row.toolName ?? "tool", preview: row.argSummary ?? "", summary: row.text,
+                          output: row.output, isOk: !row.isError))))
             case "compaction":
                 let removed = Int(row.argSummary ?? "") ?? 0
-                vm.entries.append(ChatEntry(at: row.at, kind: .compaction(
+                entries.append(ChatEntry(at: row.at, kind: .compaction(
                     .init(removed: removed, summary: row.text ?? "", at: row.at))))
             default: break
             }
         }
+        return entries
     }
 
     /// Reconstruct a model-facing transcript from a rendered one. Tool calls
@@ -1918,14 +1937,23 @@ public final class AppTransport {
     /// A turn began: open the planning phase. `prompt` is what the model is
     /// asked (the raw text; a goal's kickoff), so the estimator classifies the
     /// same thing the model sees.
-    private func phasesBegin(_ vm: SessionVM, prompt: String) {
+    private func phasesBegin(_ vm: SessionVM, prompt: String) async {
         guard vm.phasesEnabled else { return }
+        // The project's size feeds the estimate. Counted off the main thread (and kept for a minute): walking a
+        // big project here froze the window at the start of every turn.
+        var files = 0
+        if let root = projectContext?.root {
+            if let known = ProjectFileCount.recentCount(root) {
+                files = known
+            } else {
+                files = await ProjectFileCount.countCached(root)
+            }
+        }
         // Whether the turn shows the plan card: always, when the user wants every turn planned; otherwise
         // only once the work turns out to be planned (`markPlanned`). The phases themselves still run
         // underneath — they time the turn and feed the prompt history.
         vm.turnPlanned = config.turnStyle == .alwaysPlan
         var state = TurnPhaseState(loopbackCap: phaseLoopbackCap)
-        let files = projectContext.map { Self.countProjectFiles($0.root) } ?? 0
         phaseRunner.begin(&state, prompt: prompt, projectFiles: files)
         vm.turnPhase = state
     }
@@ -1941,6 +1969,14 @@ public final class AppTransport {
     /// Keep what a prompt carried on disk, so the prompt history can open it again.
     private func keep(_ items: [MessageAttachment]) -> [AttachmentReference]? {
         items.isEmpty ? nil : items.map { attachments.reference($0) }
+    }
+
+    /// The same, hashed and written on a background thread: a prompt that carries pictures or PDFs is megabytes,
+    /// and keeping them used to hold up the main thread as the message was sent.
+    private func keepOffMain(_ items: [MessageAttachment]) async -> [AttachmentReference]? {
+        guard !items.isEmpty else { return nil }
+        let store = attachments
+        return await Task.detached(priority: .userInitiated) { items.map { store.reference($0) } }.value
     }
 
     /// The plan settled: first todo list of the turn, or the first paragraph
@@ -2134,22 +2170,6 @@ public final class AppTransport {
         if queueSessions[vm.id] != nil { return vm.historyBucket == .code ? .code : .chat }
         return vm.historyBucket == .code ? .code : .chat
     }
-    static func countProjectFiles(_ root: URL) -> Int {
-        let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey])
-        guard let enumerator else { return 0 }
-        var count = 0
-        for case let url as URL in enumerator {
-            var skipped = false
-            for part in ["node_modules", ".git", ".build", "dist", ".venv", "__pycache__"] where url.path.contains(part) {
-                skipped = true
-                break
-            }
-            if !skipped { count += 1 }
-            if count > 2_000 { break }
-        }
-        return count
-    }
-
     /// Should validation fail this turn? Pure so tests can drive it. Checks
     /// what the harness can see on its own — the plan's steps against what
     /// happened — never the model's word alone.
@@ -2184,7 +2204,7 @@ public final class AppTransport {
         // A new prompt begins a new turn: fresh phases, a fresh prompt-history row. A resumed goal
         // (a blocked queue task picked back up) keeps its row and continues the same turn.
         if !resumingGoal {
-            phasesBegin(vm, prompt: modelText ?? goal ?? text)
+            await phasesBegin(vm, prompt: modelText ?? goal ?? text)
             let record = SessionVM.PromptRecord(text: text, turnID: vm.turnPhase?.turnID)
             vm.promptHistory.append(record)
             // Signed into Guardian: the prompt goes to the account's history.
@@ -2194,7 +2214,7 @@ public final class AppTransport {
                                     mode: promptMode(for: vm), text: text,
                                     turnID: vm.turnPhase?.turnID,
                                     attachments: attachments.map { $0.name },
-                                    attachmentFiles: keep(attachments)))
+                                    attachmentFiles: await keepOffMain(attachments)))
             // A goal is planned work from its first round.
             if goal != nil { markPlanned(vm) }
         }
@@ -2679,14 +2699,18 @@ public final class AppTransport {
         // Fresh adjacent-chats snapshot for the peer tools this turn.
         chatBoxes[sessionID]?.set(chatDirectory(excluding: sessionID))
 
+        // What the turn reads from disk (skills, agent files, the phone-app
+        // probe), read on a background thread while the route is resolved.
+        async let preparedTurn = prepareTurn(for: vm)
         // Re-read what the server serves right now: the Spark can swap models
         // between turns, and the window/model id must follow.
         // A thread with a Guardian person goes to that person, whatever the main model is.
         let route = vm.person != nil ? personRoute(for: vm) : await resolveRoute()
+        let prepared = await preparedTurn
         guard let profile = route else { throw LLMError.noModel }
         let window = vm.person != nil ? (profile.contextWindow ?? contextLimit()) : contextLimit()
         let thinking = vm.thinking
-        let skillState = self.skillState(for: vm)
+        let skillState = prepared.skills
         // These routes run on Guardian's side, so this app's tools don't reach them. Once per chat.
         if profile.isGuardianChatOnly, !chatOnlyNoticed.contains(sessionID), vm.person == nil {
             chatOnlyNoticed.insert(sessionID)
@@ -2700,7 +2724,7 @@ public final class AppTransport {
         let key = EngineKey(profile: profile, window: window, thinking: thinking, preset: vm.preset,
                             skills: skillState.signature, computerTools: config.computerToolsEnabled,
                             browser: config.browserToolsEnabled && ludworksBrowser != nil,
-                            vision: visionOn(for: profile), vault: vault.revision, agents: agentsStamp(for: vm),
+                            vision: visionOn(for: profile), vault: vault.revision, agents: prepared.agentsStamp,
                             backups: backups, servers: subagentServerEntries, unattended: unattended,
                             folders: vm.additionalFolders, agentMode: vm.isAgent,
                             agentSkills: config.agentSavesSkills, imageLimit: imageLimit(for: profile),
@@ -2723,19 +2747,27 @@ public final class AppTransport {
         let input = transcripts[sessionID] ?? []
 
         // Engine events arrive on a pool thread; hop to main so the
-        // timeline is only ever mutated from one place.
+        // timeline is only ever mutated from one place. They go through one
+        // ordered buffer that batches the streamed chunks (~30 deliveries a
+        // second, not one per token — see `EventCoalescer`).
         let sink = self
+        let events = EventCoalescer<EngineEvent>()
         let progress = RunProgress()
         let result: RunResult
         do {
             let nudged = guardianContext(for: vm) + modelText + agentNudge(for: vm)
             result = try await engine.run(messages: input, userText: nudged,
                                           userAttachments: attachments, progress: progress) { event in
+                guard let delay = events.push(event) else { return }
                 Task { @MainActor in
-                    sink.apply(event, sessionID: sessionID)
+                    if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+                    sink.deliver(events, sessionID: sessionID)
                 }
             }
+            // What the run said last is on screen before the turn is wrapped up.
+            deliver(events, sessionID: sessionID)
         } catch {
+            deliver(events, sessionID: sessionID)
             // Keep what the run already did — tool calls that ran and their
             // results — so the model's memory matches the files on disk and
             // the timeline, instead of rolling back to before the run.
@@ -2795,12 +2827,46 @@ public final class AppTransport {
         return result
     }
 
+    /// What a turn reads from disk before it starts, read together on a background thread: every skill file the
+    /// chat can see (the user's, the project's, Claude's and Cursor's folders, the built-in ones), the agent files'
+    /// stamp — and the agent catalog itself when they changed — and, when the minute-old answer has run out, which
+    /// phone apps the project holds. All of it used to be read on the main thread at the start of every turn.
+    private func prepareTurn(for vm: SessionVM) async -> (skills: SkillState, agentsStamp: String) {
+        let workspace = vm.workspaceURL
+        let locations = skillLocations
+        let sources = config.skillSources
+        let agentKey = workspace?.path ?? ""
+        let knownAgents = agentCatalogs[agentKey]
+        let mobileRoot: URL? = workspace.flatMap { root in
+            guard !vm.isAgent else { return nil }
+            let cached = mobileProjectCache[root.standardizedFileURL.path]
+            return cached.map({ Date().timeIntervalSince($0.at) >= 60 }) ?? true ? root : nil
+        }
+        let read = await Task.detached(priority: .userInitiated) {
+            let skills = SkillCatalog.loadAll(project: workspace, locations: locations, sources: sources)
+            let stamp = AgentCatalog.stamp(workspace: workspace)
+            let agents = knownAgents?.stamp == stamp ? nil : AgentCatalog.load(workspace: workspace)
+            return (skills: skills, stamp: stamp, agents: agents, mobile: mobileRoot.map(MobileProjects.detect))
+        }.value
+        if let agents = read.agents { agentCatalogs[agentKey] = (agents, read.stamp) }
+        agentStampsChecked[agentKey] = (read.stamp, Date())
+        if let root = mobileRoot, let found = read.mobile {
+            mobileProjectCache[root.standardizedFileURL.path] = (Date(), found)
+        }
+        return (skillState(for: vm, all: read.skills), read.stamp)
+    }
+
     /// Turn a user entry the model never received into a notice.
     private func markUndelivered(_ vm: SessionVM, entryID: String) {
         guard let index = vm.entries.lastIndex(where: { $0.id == entryID }),
               case .message(let body) = vm.entries[index].kind, body.role == .user else { return }
         vm.entries[index].kind = .message(.init(role: .notice, text: "Not delivered to the model: \(body.text)"))
         if vm.loaded { log.resync(vm.id, rows: Self.logRows(for: vm.entries, sessionID: vm.id)) }
+    }
+
+    /// Apply everything an engine run has sent since the last delivery, in order.
+    private func deliver(_ events: EventCoalescer<EngineEvent>, sessionID: String) {
+        for event in events.drain() { apply(event, sessionID: sessionID) }
     }
 
     private func apply(_ event: EngineEvent, sessionID: String) {
@@ -2814,7 +2880,7 @@ public final class AppTransport {
             // answer is the plan being written in real time.
             if var state = vm.turnPhase, state.phase == .planning {
                 state.draft += chunk
-                if state.draft.count > 8_000 { state.draft = String(state.draft.suffix(6_000)) }
+                if state.draft.utf8.count > 8_000, state.draft.count > 8_000 { state.draft = String(state.draft.suffix(6_000)) }
                 vm.turnPhase = state
             }
 
@@ -3007,7 +3073,11 @@ public final class AppTransport {
     }
 
     fileprivate func skillState(for vm: SessionVM) -> SkillState {
-        let all = skills(for: vm)
+        skillState(for: vm, all: skills(for: vm))
+    }
+
+    /// The same, from skills already read (see `prepareTurn`).
+    fileprivate func skillState(for vm: SessionVM, all: [Skill]) -> SkillState {
         let selection = selection(for: vm.id)
         let result = SkillPrompt.build(skills: all, selection: selection)
         let active = SkillPrompt.active(all, selection)
@@ -3171,10 +3241,11 @@ public final class AppTransport {
         }
         // Reader: replay a chat's entries to text without touching its model
         // transcript. A running chat is still readable — it is a snapshot.
-        let reader: @Sendable (String) -> ChatTranscript? = { [weak self] id in
-            guard let self else { return nil }
-            return MainActor.assumeIsolated {
-                guard let vm = self.sessions.first(where: { $0.id == id }) else { return nil }
+        // `read_chat` calls this from the tool's pool thread, so it hops to the
+        // main actor (asserting it was already there crashed the app).
+        let reader: @Sendable (String) async -> ChatTranscript? = { [weak self] id in
+            await MainActor.run { () -> ChatTranscript? in
+                guard let self, let vm = self.sessions.first(where: { $0.id == id }) else { return nil }
                 if !vm.loaded { self.hydrate(vm) }
                 var messages: [(role: String, text: String)] = []
                 for entry in vm.entries {
@@ -3210,7 +3281,11 @@ public final class AppTransport {
         let path = workspace.path
         if let last = lastGitSyncAt[path], Date().timeIntervalSince(last) < 300 { return }
         lastGitSyncAt[path] = Date()
+        // A fetch can take a while; the chat says what it is waiting for rather than looking stuck.
+        let status = "Syncing with origin…"
+        if vm.activity == nil { vm.activity = status }
         let report = await gitSync.check(workspace: workspace)
+        if vm.activity == status { vm.activity = nil }
         if let notice = report.notice {
             vm.note(notice)
             log.recordItem(vm.id, kind: "notice", text: notice, toolName: nil, argSummary: nil,
@@ -3229,24 +3304,43 @@ public final class AppTransport {
 
     /// Persist an unsent prompt so a restart (or an accidental window close)
     /// never loses typing. Called debounced from the composer.
+    ///
+    /// The file is written on a queue of its own (in order), not on the main thread: sending a message clears the
+    /// draft, and that write was part of the send. Until a write lands, `savedDraft` answers from memory.
     public func saveDraft(_ sessionID: String, _ text: String) {
         let url = draftsDirectory.appendingPathComponent("\(sessionID).txt")
-        if text.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-        } else {
-            do {
-                try FileManager.default.createDirectory(at: draftsDirectory, withIntermediateDirectories: true)
-                try text.write(to: url, atomically: true, encoding: .utf8)
-            } catch {
-                reportSaveFailure("your unsent draft", error.localizedDescription)
+        let directory = draftsDirectory
+        draftsInFlight[sessionID] = text
+        Self.draftIO.async { [weak self] in
+            var failure: String?
+            if text.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+            } else {
+                do {
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    try text.write(to: url, atomically: true, encoding: .utf8)
+                } catch {
+                    failure = error.localizedDescription
+                }
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.draftsInFlight[sessionID] == text { self.draftsInFlight[sessionID] = nil }
+                if let failure { self.reportSaveFailure("your unsent draft", failure) }
             }
         }
     }
 
     public func savedDraft(_ sessionID: String) -> String {
+        if let unwritten = draftsInFlight[sessionID] { return unwritten }
         let url = draftsDirectory.appendingPathComponent("\(sessionID).txt")
         return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
     }
+
+    /// Drafts handed to the writer and not yet on disk, by chat.
+    @ObservationIgnored private var draftsInFlight: [String: String] = [:]
+    /// Where draft files are written, one at a time.
+    private static let draftIO = DispatchQueue(label: "vision.drafts.io", qos: .utility)
 
     public func clearDraft(_ sessionID: String) {
         saveDraft(sessionID, "")

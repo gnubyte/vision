@@ -178,6 +178,25 @@ public enum Markdown {
             .map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
+    // MARK: Cached
+
+    /// Parsed documents by their source. The transcript asks for every visible message's blocks each time it
+    /// redraws — and while a reply streams it redraws many times a second — so a settled message is parsed once.
+    private static let parsedCache = BoundedCache<String, [MarkdownBlock]>(capacity: 400)
+    /// Rendered inline text by its source: the blocks above the one still streaming don't change, and neither does
+    /// their `AttributedString`.
+    private static let inlineCache = BoundedCache<String, AttributedString>(capacity: 6_000)
+
+    /// `parse`, remembered for the same source.
+    public static func parseCached(_ source: String) -> [MarkdownBlock] {
+        parsedCache.value(for: source) { parse(source) }
+    }
+
+    /// `inline`, remembered for the same text.
+    public static func inlineCached(_ text: String) -> AttributedString {
+        inlineCache.value(for: text) { inline(text) }
+    }
+
     /// Render one block's inline syntax (bold, italic, code spans, links).
     ///
     /// Falls back to the raw text when the inline parse fails, so malformed

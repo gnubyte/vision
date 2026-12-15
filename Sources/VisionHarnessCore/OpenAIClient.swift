@@ -183,24 +183,39 @@ public struct OpenAIClient: LLMClient {
     /// SGLang-specific metadata routes. They live at the server root, but the
     /// base URL usually ends in `/v1` (and behind a proxy the root may belong
     /// to something else entirely, which answers HTML — ignored), so try both.
+    ///
+    /// A server that answered all four without a context length isn't SGLang, and is remembered as such for a while
+    /// (`notSGLang`): the probe runs at the start of a turn, and four extra round trips to a hosted API that will
+    /// never answer them delayed every turn. A server that couldn't be reached isn't remembered — it may be
+    /// restarting.
     private func sglangContextLength() async -> Int? {
+        let key = profile.baseURL
+        if Self.notSGLang.value(for: key) != nil { return nil }
         let root = Self.strippingV1(profile.baseURL)
         let candidates: [String] = [
             profile.endpoint(path: "get_model_info"), root + "/get_model_info",
             profile.endpoint(path: "get_server_info"), root + "/get_server_info",
         ]
+        var allAnswered = true
         for url in candidates.compactMap(URL.init) {
             var req = URLRequest(url: url)
             req.timeoutInterval = 6
             applyHeaders(&req)
-            guard let (data, response) = try? await session.data(for: req),
-                  let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+            guard let (data, response) = try? await session.data(for: req) else {
+                allAnswered = false
+                continue
+            }
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
             if let v = obj["context_len"] as? Int, v > 0 { return v }
             if let v = obj["context_length"] as? Int, v > 0 { return v }
         }
+        if allAnswered { Self.notSGLang.insert(true, for: key) }
         return nil
     }
+
+    /// Base URLs whose servers answered the SGLang routes without a context length, for ten minutes.
+    static let notSGLang = BoundedCache<String, Bool>(capacity: 64, ttl: 600)
 
     /// A base URL with a trailing "/v1" removed, so we can hit root-level SGLang
     /// routes even when the provider was configured with the OpenAI path.

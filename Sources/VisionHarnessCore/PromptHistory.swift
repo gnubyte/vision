@@ -382,15 +382,22 @@ public final class PromptHistoryStore: @unchecked Sendable {
         if records.count > capacity { records.removeFirst(records.count - capacity) }
         let capped = Array(records.suffix(capacity))
         let url = fileURL
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(capped) {
-            // Off the caller's thread (often the main actor), but in order: each write is a snapshot of the whole
-            // ledger, and on a concurrent queue an older snapshot could land after a newer one — the record
-            // was there after a restart, its outcome and duration were not.
-            Self.io.async {
+        // Off the caller's thread (often the main actor — a prompt is recorded as it is sent, and again when the chat
+        // is named and when the turn ends), encoding included: thousands of records are a noticeable stall. In order,
+        // though: each write is a snapshot of the whole ledger, and on a concurrent queue an older snapshot could
+        // land after a newer one — the record was there after a restart, its outcome and duration were not. (The
+        // snapshot is taken, and queued, under the lock, so the queue's order is the ledger's.)
+        Self.io.async {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(capped) {
                 try? data.write(to: url, options: .atomic)
             }
         }
+    }
+
+    /// Wait until every write asked for so far is on disk (tests).
+    public static func waitForWrites() {
+        io.sync {}
     }
 
     // MARK: Writing
