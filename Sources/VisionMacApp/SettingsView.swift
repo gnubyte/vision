@@ -58,22 +58,26 @@ private struct GeneralSettings: View {
         Form {
             Section("Permissions for new chats") {
                 ForEach(PermissionPreset.allCases, id: \.self) { preset in
-                    HStack(alignment: .top, spacing: 10) {
-                        Button {
-                            model.config.preset = preset.rawValue
-                        } label: {
+                    // The whole row — circle, name and description — is the button.
+                    Button {
+                        model.config.preset = preset.rawValue
+                    } label: {
+                        HStack(alignment: .top, spacing: 10) {
                             Image(systemName: model.config.asPreset == preset
                                   ? "largecircle.fill.circle" : "circle")
                                 .foregroundStyle(model.config.asPreset == preset ? preset.tint : .secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preset.label)
+                                Text(preset.detail)
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
                         }
-                        .buttonStyle(.plain)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(preset.label)
-                            Text(preset.detail)
-                                .font(.caption).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(model.config.asPreset == preset ? .isSelected : [])
                     .padding(.vertical, 2)
                 }
             }
@@ -96,9 +100,10 @@ private struct GeneralSettings: View {
                     set: { model.config.maxImagesPerRequest = $0 }), in: 1...32) {
                     Text("Pictures per request: \(model.config.maxImagesPerRequest)")
                 }
-                Text("How many screenshots, attached pictures and PDF pages travel with one request. The newest stay in view; older ones roll off to disk and the model can ask for one again. A server that takes fewer says so once and Vision remembers it for that model\(model.config.learnedImageLimits.isEmpty ? "." : " (\(model.config.learnedImageLimits.count) learned).")")
+                Text("The newest stay in view; older ones roll off and can be asked for again\(model.config.learnedImageLimits.isEmpty ? "." : " (\(model.config.learnedImageLimits.count) server limit\(model.config.learnedImageLimits.count == 1 ? "" : "s") learned).")")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .help("How many screenshots, attached pictures and PDF pages travel with one request. The newest stay in view; older ones roll off to disk and the model can ask for one again. A server that takes fewer says so once and Vision remembers it for that model.")
                 if !model.config.learnedImageLimits.isEmpty {
                     Button("Forget learned picture limits") { model.config.learnedImageLimits = [:] }
                 }
@@ -109,38 +114,42 @@ private struct GeneralSettings: View {
                     get: { model.config.browserToolsEnabled },
                     set: { model.config.browserToolsEnabled = $0 })) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Let the agent use my browser (browser_* tools)")
-                        Text("The agent drives your own Ludworks Browser — its own tabs, your signed-in sites. Acting on a page asks once per site (plan mode asks every time). Needs Ludworks Browser with AI agent access on: \(LudworksBrowser.accessHint).")
+                        Text("Let the agent use my browser")
+                        Text("Drives your own Ludworks Browser; acting on a page asks once per site.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                .help("The browser_* tools. The agent drives your own Ludworks Browser — its own tabs, your signed-in sites. Acting on a page asks once per site (plan mode asks every time). Needs Ludworks Browser with AI agent access on: \(LudworksBrowser.accessHint).")
                 Toggle(isOn: Binding(
                     get: { model.config.daemonMode },
                     set: { model.config.daemonMode = $0 })) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Keep running when the window is closed (daemon)")
-                        Text("The task queue, automations, background agents and the API server keep working; a brain icon in the menu bar brings the window back.")
+                        Text("Keep running when the window is closed")
+                        Text("The queue, automations, background agents and API server keep working.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                .help("Daemon mode: the task queue, automations, background agents and the API server keep working; a brain icon in the menu bar brings the window back.")
                 Toggle(isOn: Binding(
                     get: { model.config.gitAutoSync },
                     set: { model.config.gitAutoSync = $0 })) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Keep the working branch synced with origin")
-                        Text("Before turns: fetch, fast-forward when clean, push when ahead — never force, never touch uncommitted work. Per-chat /git-sync overrides this.")
+                        Text("Fetch, fast-forward when clean, push when ahead — never force.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                .help("Before turns: fetch, fast-forward when clean, push when ahead — never force, never touch uncommitted work. Per-chat /git-sync overrides this.")
                 Toggle(isOn: Binding(
                     get: { model.transport.worktreePreferences.cleanUpWhenArchived },
                     set: { model.transport.worktreePreferences.cleanUpWhenArchived = $0 })) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Clean up a worktree when its chat is archived")
-                        Text("Worktree chats can be archived from the sidebar; the worktree and branch go with them only when they hold nothing that isn't merged. Unmerged work is never deleted — Finish… opens instead.")
+                        Text("Only when everything is merged; otherwise Finish… opens.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                .help("Worktree chats can be archived from the sidebar; the worktree and branch go with them only when they hold nothing that isn't merged. Unmerged work is never deleted — Finish… opens instead.")
                 Toggle(isOn: Binding(
                     get: { model.config.apiServerEnabled },
                     set: { newValue in
@@ -148,13 +157,14 @@ private struct GeneralSettings: View {
                         model.apiServerSettingChanged()
                     })) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Local API server (other programs can use the default model)")
+                        Text("Local API server")
                         Text(model.apiServerRunning
                              ? "Serving on 127.0.0.1:\(model.apiServerPort ?? model.config.apiServerPort) — POST /v1/chat/completions, GET /v1/models, GET /health"
-                             : "Off. An OpenAI-compatible endpoint on 127.0.0.1 that always serves the current main model.")
+                             : "Off. Lets other programs use the main model.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                .help("An OpenAI-compatible endpoint on 127.0.0.1 that always serves the current main model, so other programs can use it.")
                 if model.config.apiServerEnabled {
                     Stepper(value: Binding(
                         get: { model.config.apiServerPort },
@@ -166,10 +176,18 @@ private struct GeneralSettings: View {
                             .font(.caption)
                     }
                 }
+                Toggle(isOn: Binding(get: { model.config.agentSavesSkills },
+                                     set: { model.config.agentSavesSkills = $0 })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Let the agent save skills on its own (Agent mode)")
+                        Text("Off: skills it writes wait in Skills as drafts for you to approve.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .help("On: skills the agent writes in Agent mode go live straight away. Off: they wait in Skills as drafts for you to approve.")
             }
 
             backupSection
-            agentSection
             Section("Setup") {
                 LabeledContent("Configuration wizard") {
                     Button("Run Again…") { model.showWizard = true }
@@ -199,36 +217,25 @@ private struct GeneralSettings: View {
                         .disabled(exporting)
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Full backup: chats, skills, memory, vault, keychain, automations, settings, OpenClaw")
-                        Text("Writes a timestamped folder + zip. Includes both the Vision and DSHMac data folders, keychain secrets, preference plists, and OpenClaw's durable state (skills, memory, secrets, credentials, cron — never the caches).")
+                        Text("Full backup")
+                        Text("Chats, skills, memory, vault, keychain, automations, settings and OpenClaw.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    .help("Writes a timestamped folder + zip. Includes both the Vision and DSHMac data folders, keychain secrets, preference plists, and OpenClaw's durable state (skills, memory, secrets, credentials, cron — never the caches).")
                 }
                 LabeledContent {
                     Button("Import…", action: chooseImport)
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Bring in a backup from another DSH or Vision")
-                        Text("Choose what to take from its folder or zip. The backup holds your secrets in readable form, so keep it somewhere safe and delete it when you're done.")
+                        Text("Import a backup")
+                        Text("From another DSH or Vision — choose what to take.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    .help("Choose what to take from its folder or zip. The backup holds your secrets in readable form, so keep it somewhere safe and delete it when you're done.")
                 }
                 if let exportStatus {
                     Text(exportStatus).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-    }
-
-    private var agentSection: some View {
-            Section("Agent Mode") {
-                Toggle(isOn: Binding(get: { model.config.agentSavesSkills },
-                                     set: { model.config.agentSavesSkills = $0 })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Let the agent save skills on its own")
-                        Text("On: skills it writes go live straight away. Off: they wait in Skills as drafts for you to approve.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
                 }
             }
     }

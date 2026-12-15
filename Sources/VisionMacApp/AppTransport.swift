@@ -3437,7 +3437,9 @@ public final class AppTransport {
 
     /// Reload the approval queue (and tell open views to reload).
     public func refreshDrafts() {
-        pendingDrafts = SkillDrafts.list(locations: skillLocations)
+        // Assigned only when the queue changed, so the composer's skills badge in every chat doesn't redraw.
+        let drafts = SkillDrafts.list(locations: skillLocations)
+        if drafts != pendingDrafts { pendingDrafts = drafts }
         skillsRevision += 1
     }
 

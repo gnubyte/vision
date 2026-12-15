@@ -358,6 +358,11 @@ public final class PromptHistoryStore: @unchecked Sendable {
     private static let io = DispatchQueue(label: "vision.PromptHistory.io", qos: .utility)
     private let fileURL: URL?
     private var records: [PromptHistoryRecord]
+    /// Each record's search text (prompt, chat title, attachment names), lowercased once, by record id — built on
+    /// the first search that needs it and dropped when the title changes or the record falls off.
+    private var haystacks: [String: String] = [:]
+    /// Bumped on every change, so a viewer can re-read only when something changed.
+    private var changes = 0
     /// How many records to keep. The oldest fall off the front.
     public var capacity: Int
 
@@ -378,8 +383,9 @@ public final class PromptHistoryStore: @unchecked Sendable {
     }
 
     private func persistLocked() {
+        changes &+= 1
         guard let fileURL else { return }
-        if records.count > capacity { records.removeFirst(records.count - capacity) }
+        if records.count > capacity { dropOldestLocked(records.count - capacity) }
         let capped = Array(records.suffix(capacity))
         let url = fileURL
         // Off the caller's thread (often the main actor — a prompt is recorded as it is sent, and again when the chat
@@ -407,7 +413,7 @@ public final class PromptHistoryStore: @unchecked Sendable {
     public func add(_ record: PromptHistoryRecord) -> PromptHistoryRecord {
         lock.lock()
         records.append(record)
-        if records.count > capacity { records.removeFirst(records.count - capacity) }
+        if records.count > capacity { dropOldestLocked(records.count - capacity) }
         persistLocked()
         lock.unlock()
         return record
@@ -449,6 +455,7 @@ public final class PromptHistoryStore: @unchecked Sendable {
         var changed = false
         for i in records.indices where records[i].chatID == chatID && records[i].chatTitle != title {
             records[i].chatTitle = title
+            haystacks[records[i].id] = nil
             changed = true
         }
         if changed { persistLocked() }
@@ -465,19 +472,41 @@ public final class PromptHistoryStore: @unchecked Sendable {
         lock.withLock { records.count }
     }
 
+    /// A number that changes whenever the ledger does (a prompt added, finished or retitled).
+    public var changeCount: Int {
+        lock.withLock { changes }
+    }
+
+    private func dropOldestLocked(_ n: Int) {
+        for record in records.prefix(n) { haystacks[record.id] = nil }
+        records.removeFirst(n)
+    }
+
+    private func haystackLocked(_ record: PromptHistoryRecord) -> String {
+        if let cached = haystacks[record.id] { return cached }
+        let haystack = ([record.text, record.chatTitle] + record.attachments).joined(separator: " ").lowercased()
+        haystacks[record.id] = haystack
+        return haystack
+    }
+
     /// Newest first. `query` matches the prompt text and the chat title;
     /// `mode` nil means every surface.
     public func search(query: String, mode: PromptHistoryRecord.Mode? = nil, chatID: String? = nil,
                        limit: Int = 200) -> [PromptHistoryRecord] {
         lock.withLock {
             let words = query.lowercased().split(separator: " ").map(String.init)
-            return records.reversed().filter { record in
-                guard mode == nil || record.mode == mode else { return false }
-                guard chatID == nil || record.chatID == chatID else { return false }
-                guard !words.isEmpty else { return true }
-                let haystack = ([record.text, record.chatTitle] + record.attachments).joined(separator: " ").lowercased()
-                return words.allSatisfy { haystack.contains($0) }
-            }.prefix(limit).map { $0 }
+            var found: [PromptHistoryRecord] = []
+            for record in records.reversed() {
+                guard mode == nil || record.mode == mode else { continue }
+                guard chatID == nil || record.chatID == chatID else { continue }
+                if !words.isEmpty {
+                    let haystack = haystackLocked(record)
+                    guard words.allSatisfy({ haystack.contains($0) }) else { continue }
+                }
+                found.append(record)
+                if found.count >= limit { break }
+            }
+            return found
         }
     }
 

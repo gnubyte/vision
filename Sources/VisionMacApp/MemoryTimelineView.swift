@@ -16,30 +16,24 @@ struct MemoryTimelineView: View {
     @State private var editBuffer = ""
     @State private var deleting: MemoryEntry?
     @State private var failure: String?
+    /// The entries that match the search, grouped by day — worked out when the entries or the search change, not
+    /// on every render.
+    @State private var groups: [DayGroup] = []
+    @State private var visibleCount = 0
 
     private var memory: HarnessMemory { model.transport.memory }
-
-    private var visible: [MemoryEntry] { entries.filter { $0.matches(query) } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search memories", text: $query)
-                    .textFieldStyle(.plain)
-                if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                }
-                Spacer()
+                SearchField(text: $query, prompt: "Search memories")
                 Text(countLabel).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize()
                 Button { reload() } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
                     .help("Read the memory files again")
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .overlay(RoundedRectangle(cornerRadius: Theme.corner).strokeBorder(Theme.hairline))
             if let failure {
                 Text(failure).font(.caption).foregroundStyle(Theme.errorTint)
             }
@@ -47,6 +41,14 @@ struct MemoryTimelineView: View {
         }
         .padding(12)
         .task { reload() }
+        .task(id: query) {
+            // After a pause in the typing (clearing the search regroups at once).
+            if !query.isEmpty {
+                try? await Task.sleep(for: .milliseconds(150))
+                if Task.isCancelled { return }
+            }
+            regroup()
+        }
         .confirmationDialog("Delete this memory?", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { entry in
             Button("Delete", role: .destructive) { delete(entry) }
@@ -56,7 +58,7 @@ struct MemoryTimelineView: View {
     }
 
     private var countLabel: String {
-        let shown = visible.count
+        let shown = visibleCount
         return query.isEmpty ? "\(shown) memor\(shown == 1 ? "y" : "ies")" : "\(shown) of \(entries.count)"
     }
 
@@ -67,15 +69,17 @@ struct MemoryTimelineView: View {
         } else if entries.isEmpty {
             EmptyStateView(icon: "clock.arrow.circlepath", title: "No memories yet",
                            message: "When the agent saves something with `save_memory`, or a long chat is compacted, it shows up here — newest first, with the chat it came from.") {}
-        } else if visible.isEmpty {
+        } else if visibleCount == 0 {
             EmptyStateView(icon: "magnifyingglass", title: "Nothing matches",
                            message: "No memory mentions “\(query)”.") {}
         } else {
+            // The chats' titles, looked up once per render rather than scanned for every row.
+            let titles = chatTitles()
             List {
-                ForEach(Self.groups(visible), id: \.key) { group in
+                ForEach(groups, id: \.key) { group in
                     Section(group.title) {
-                        ForEach(group.entries) { entry in
-                            row(entry)
+                        ForEach(group.rows, id: \.entry.id) { row in
+                            self.row(row, titles: titles)
                         }
                     }
                 }
@@ -86,9 +90,11 @@ struct MemoryTimelineView: View {
 
     // MARK: Rows
 
-    private func row(_ entry: MemoryEntry) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(entry.exactTime ? (entry.at?.formatted(date: .omitted, time: .shortened) ?? "") : "—")
+    private func row(_ row: DayGroup.Row, titles: [String: String]) -> some View {
+        let entry = row.entry
+        let chatTitle = entry.source.flatMap { titles[$0.chatID] }
+        return HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(row.time)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(width: 58, alignment: .trailing)
@@ -113,14 +119,16 @@ struct MemoryTimelineView: View {
                     chip(entry.durable ? "durable" : "day log", system: entry.durable ? "pin" : "calendar")
                     if entry.imported { chip("imported", system: "square.and.arrow.down") }
                     if let source = entry.source {
+                        let isOpen = chatTitle != nil
                         Button {
                             open(source)
                         } label: {
-                            chip("from " + title(of: source), system: "bubble.left")
+                            // The chat's title now (it may have been renamed since), else as it was then.
+                            chip("from " + (chatTitle ?? source.chatTitle ?? "a chat"), system: "bubble.left")
                         }
                         .buttonStyle(.plain)
-                        .disabled(!isOpenChat(source))
-                        .help(isOpenChat(source) ? "Open the chat this came from" : "That chat is archived or deleted")
+                        .disabled(!isOpen)
+                        .help(isOpen ? "Open the chat this came from" : "That chat is archived or deleted")
                     }
                 }
             }
@@ -151,7 +159,7 @@ struct MemoryTimelineView: View {
             .lineLimit(1)
             .padding(.horizontal, 6)
             .padding(.vertical, 1)
-            .background(Color.primary.opacity(0.06), in: Capsule())
+            .background(Theme.surfaceStrong, in: Capsule())
     }
 
     // MARK: Chats
@@ -160,10 +168,9 @@ struct MemoryTimelineView: View {
         model.transport.sessions.contains { $0.id == source.chatID }
     }
 
-    /// The chat's title now (it may have been renamed since), else as it was then.
-    private func title(of source: MemorySource) -> String {
-        if let vm = model.transport.sessions.first(where: { $0.id == source.chatID }) { return vm.title }
-        return source.chatTitle ?? "a chat"
+    /// Every open chat's title, by id.
+    private func chatTitles() -> [String: String] {
+        Dictionary(model.transport.sessions.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
     }
 
     private func open(_ source: MemorySource) {
@@ -179,6 +186,23 @@ struct MemoryTimelineView: View {
         let key: String
         let title: String
         let entries: [MemoryEntry]
+        /// Each entry with its time label, formatted once.
+        let rows: [Row]
+
+        struct Row {
+            let entry: MemoryEntry
+            let time: String
+        }
+
+        init(key: String, title: String, entries: [MemoryEntry]) {
+            self.key = key
+            self.title = title
+            self.entries = entries
+            rows = entries.map { entry in
+                Row(entry: entry,
+                    time: entry.exactTime ? (entry.at?.formatted(date: .omitted, time: .shortened) ?? "") : "—")
+            }
+        }
     }
 
     /// Consecutive entries of one day under one heading; undated ones last.
@@ -222,8 +246,15 @@ struct MemoryTimelineView: View {
         Task {
             let read = await Task.detached(priority: .userInitiated) { memory.timeline() }.value
             entries = read
+            regroup()
             loading = false
         }
+    }
+
+    private func regroup() {
+        let visible = query.isEmpty ? entries : entries.filter { $0.matches(query) }
+        visibleCount = visible.count
+        groups = Self.groups(visible)
     }
 
     private func startEdit(_ entry: MemoryEntry) {

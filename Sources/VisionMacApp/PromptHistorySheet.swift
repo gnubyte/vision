@@ -20,35 +20,44 @@ struct PromptHistorySheet: View {
     @State private var chatID: String?
     @State private var expanded: String?
     @State private var copied: String?
-    /// Re-reads on change (records land as turns finish).
+    /// Bumped when the ledger changed (records land as turns finish).
     @State private var revision = 0
+    /// The prompts listed, and the footer's summary of them — worked out when the search, scope, order or ledger
+    /// changes, off the main thread, not on every render.
+    @State private var shown: [PromptHistoryRecord] = []
+    @State private var summaryText = ""
+    @State private var loaded = false
+    /// The chat the sheet can be scoped to, resolved once when it opens.
+    @State private var scopeChat: ScopeChat?
+
+    private struct ScopeChat: Equatable {
+        var id: String
+        var title: String
+    }
 
     private var store: PromptHistoryStore { model.transport.promptHistory }
 
-    private var records: [PromptHistoryRecord] {
-        _ = revision
-        let found = store.search(query: query, mode: chatID == nil ? modeFilter : nil, chatID: chatID, limit: 2_000)
-        return sort.apply(found)
+    /// What the list depends on.
+    private struct Key: Equatable {
+        var query: String
+        var mode: PromptHistoryRecord.Mode?
+        var chatID: String?
+        var sort: PromptHistorySort
+        var revision: Int
     }
 
-    /// The chat the sheet can be scoped to: the one it was opened on, else the selected one.
-    private var scopeChat: (id: String, title: String)? {
-        let id = model.promptHistoryChatID ?? model.selectedSession?.id
-        guard let id else { return nil }
-        let title = model.transport.sessions.first { $0.id == id }?.title
-            ?? store.records(inChat: id).last?.chatTitle
-        return title.map { (id, $0) }
+    private var listKey: Key {
+        Key(query: query, mode: chatID == nil ? modeFilter : nil, chatID: chatID, sort: sort, revision: revision)
     }
 
     var body: some View {
-        let shown = records
         VStack(spacing: 0) {
             header(shown)
             Divider()
             filterBar
             Divider()
             if shown.isEmpty {
-                emptyState
+                if loaded { emptyState } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
             } else {
                 List {
                     ForEach(shown) { record in
@@ -60,23 +69,58 @@ struct PromptHistorySheet: View {
                 .listStyle(.plain)
             }
             Divider()
-            footer(shown)
+            SheetFooter(done: { dismiss() }) {
+                Text(summaryText).font(.caption2).foregroundStyle(.tertiary)
+            }
         }
         .frame(minWidth: 680, idealWidth: 780, minHeight: 480, idealHeight: 660)
         .onAppear {
             chatID = model.promptHistoryChatID
+            scopeChat = resolveScopeChat()
             if let focus = model.promptHistoryFocus {
                 expanded = focus
                 model.promptHistoryFocus = nil
             }
         }
+        .task(id: listKey) { await reload(listKey) }
         .task {
-            // Records land as turns finish; re-read gently while open.
+            // Records land as turns finish: look every 2 s, and re-read only when the ledger changed.
+            var seen = store.changeCount
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                revision += 1
+                let now = store.changeCount
+                if now != seen {
+                    seen = now
+                    revision += 1
+                }
             }
         }
+    }
+
+    /// Search, sort and summarise off the main thread, after a moment's pause in the typing.
+    private func reload(_ key: Key) async {
+        if loaded {
+            try? await Task.sleep(for: .milliseconds(150))
+            if Task.isCancelled { return }
+        }
+        let store = self.store
+        let (found, text) = await Task.detached(priority: .userInitiated) {
+            let found = key.sort.apply(store.search(query: key.query, mode: key.mode, chatID: key.chatID, limit: 2_000))
+            return (found, Self.summary(found))
+        }.value
+        if Task.isCancelled { return }
+        if found != shown { shown = found }
+        summaryText = text
+        loaded = true
+    }
+
+    /// The chat the sheet can be scoped to: the one it was opened on, else the selected one.
+    private func resolveScopeChat() -> ScopeChat? {
+        let id = model.promptHistoryChatID ?? model.selectedSession?.id
+        guard let id else { return nil }
+        let title = model.transport.sessions.first { $0.id == id }?.title
+            ?? store.records(inChat: id).last?.chatTitle
+        return title.map { ScopeChat(id: id, title: $0) }
     }
 
     // MARK: Header
@@ -125,22 +169,8 @@ struct PromptHistorySheet: View {
 
     private var filterBar: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(.secondary)
-                TextField(chatID == nil ? "Search prompts, chats and attachment names" : "Search this chat's prompts",
-                          text: $query)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                if !query.isEmpty {
-                    Button { query = "" } label: {
-                        Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+            SearchField(text: $query,
+                        prompt: chatID == nil ? "Search prompts, chats and attachment names" : "Search this chat's prompts")
             if chatID == nil {
                 Picker("", selection: $modeFilter) {
                     Text("All modes").tag(PromptHistoryRecord.Mode?.none)
@@ -178,19 +208,7 @@ struct PromptHistorySheet: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func footer(_ shown: [PromptHistoryRecord]) -> some View {
-        HStack {
-            Text(summary(shown))
-                .font(.caption2).foregroundStyle(.tertiary)
-            Spacer()
-            Button("Done") { dismiss() }
-                .keyboardShortcut(.defaultAction)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
-    private func summary(_ shown: [PromptHistoryRecord]) -> String {
+    nonisolated private static func summary(_ shown: [PromptHistoryRecord]) -> String {
         var parts = ["\(shown.count) prompt\(shown.count == 1 ? "" : "s")"]
         if let first = shown.map(\.at).min(), let last = shown.map(\.at).max(), shown.count > 1 {
             parts.append("\(Self.day.string(from: first)) – \(Self.day.string(from: last))")
@@ -204,7 +222,7 @@ struct PromptHistorySheet: View {
 
     // MARK: Rows
 
-    private static let day: DateFormatter = {
+    nonisolated private static let day: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "d MMM yyyy"
         return formatter
@@ -232,7 +250,7 @@ struct PromptHistorySheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(record.text)
                             .font(.system(size: 12))
-                            .lineLimit(isOpen ? 1 : 2)
+                            .lineLimit(2)
                             .multilineTextAlignment(.leading)
                         if chatID == nil {
                             HStack(spacing: 4) {
@@ -263,7 +281,7 @@ struct PromptHistorySheet: View {
             }
             .buttonStyle(.plain)
 
-            if isOpen { detail(record) }
+            if isOpen { detail(record).transition(.opacity) }
         }
         .background(isOpen ? Theme.surface.opacity(0.5) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
     }
@@ -366,7 +384,7 @@ struct PromptHistorySheet: View {
     private func modeChip(_ mode: PromptHistoryRecord.Mode) -> some View {
         let (icon, tint): (String, Color) = switch mode {
         case .chat: ("bubble.left", .secondary)
-        case .code: ("chevron.left.forwardslash.chevron.right", .orange)
+        case .code: ("chevron.left.forwardslash.chevron.right", Theme.noticeTint)
         case .agent: ("brain.head.profile", .accentColor)
         case .automation: ("clock.badge.checkmark", Theme.successTint)
         }

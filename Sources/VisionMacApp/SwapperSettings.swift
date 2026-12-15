@@ -48,7 +48,8 @@ struct SwapperSettings: View {
             }
             .padding(10)
         }
-        .task { await spark.refreshAll() }
+        // The monitor polls in the background; skip a round that one just did.
+        .task { await spark.refreshAllIfStale() }
     }
 }
 
@@ -147,10 +148,12 @@ struct SwapperBoxRow: View {
                         Circle().fill(dotColor).frame(width: 7, height: 7)
                             .help(box.isOnline ? "Answering" : box.lastError ?? "Not checked yet")
                         Text(box.name).font(.callout.weight(.semibold))
-                        if box.refreshing || box.working != nil {
-                            ProgressView().controlSize(.mini)
-                                .accessibilityLabel(box.working ?? "Checking \(box.name)")
-                        }
+                        // A fixed slot, so the row doesn't shift when a check starts or ends.
+                        ProgressView().controlSize(.mini)
+                            .frame(width: 12, height: 12)
+                            .opacity(box.refreshing || box.working != nil ? 1 : 0)
+                            .accessibilityHidden(!(box.refreshing || box.working != nil))
+                            .accessibilityLabel(box.working ?? "Checking \(box.name)")
                     }
                     Text(box.summary).font(.caption).foregroundStyle(.secondary)
                     Text(box.servingLine)
@@ -161,8 +164,12 @@ struct SwapperBoxRow: View {
                     if box.lastError != nil, box.untrustedFingerprint == nil {
                         // Not answering: say since when, and offer the one thing that can help from here.
                         HStack(spacing: 8) {
-                            if let since = box.lastAnsweredText() {
-                                Text(since).font(.caption).foregroundStyle(.secondary)
+                            // Ticks on its own: a box that keeps not answering changes nothing observed, so the
+                            // row isn't redrawn by the polls any more.
+                            TimelineView(.periodic(from: .now, by: 30)) { context in
+                                if let since = box.lastAnsweredText(now: context.date) {
+                                    Text(since).font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                             Button("Try Again") { Task { await spark.refresh(box) } }
                                 .controlSize(.small)
@@ -194,7 +201,10 @@ struct SwapperBoxRow: View {
                         }
                     }
                     if let line = box.progressLine {
-                        Label(line, systemImage: "hourglass").font(.caption)
+                        // The elapsed time ticks by itself; a poll that brings the same status no longer redraws.
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            Label(box.progressLine ?? line, systemImage: "hourglass").font(.caption)
+                        }
                     }
                     if let line = box.installProgressLine {
                         TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -213,14 +223,21 @@ struct SwapperBoxRow: View {
                 HStack(spacing: 6) {
                     Button("Open Its Web Page") { if let url = box.webPage { NSWorkspace.shared.open(url) } }
                         .controlSize(.small)
-                    Button("Rename…") {
-                        newName = box.name
-                        renaming = true
+                    Menu {
+                        Button("Rename…") {
+                            newName = box.name
+                            renaming = true
+                        }
+                        Divider()
+                        Button("Remove…", role: .destructive) { removing = true }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
                     }
-                    .controlSize(.small)
-                    Button(role: .destructive) { removing = true } label: { Image(systemName: "trash") }
-                        .controlSize(.small)
-                        .help("Remove this box")
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Rename or remove this box")
+                    .accessibilityLabel("More actions for \(box.name)")
                 }
             }
             if let fp = box.untrustedFingerprint {

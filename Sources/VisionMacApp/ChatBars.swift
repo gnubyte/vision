@@ -359,7 +359,7 @@ struct ChatArchiveView: View {
             guard !Task.isCancelled else { return }
             let query = search
             let chats = archive.chats
-            let found = await Task.detached(priority: .userInitiated) { ChatArchive.search(query, in: chats) }.value
+            let found = await ChatArchive.matching(query, in: chats)
             if !Task.isCancelled { results = found }
         }
         .task(id: selectedID) {

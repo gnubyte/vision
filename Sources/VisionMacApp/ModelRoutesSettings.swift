@@ -63,15 +63,24 @@ struct ProviderSettings: View {
                     editing = ProviderProfile(kind: .openAICompat, name: "New server",
                                               baseURL: "http://127.0.0.1:8002/v1", model: "")
                 }
+                Divider()
+                Button("Setup Wizard…") { model.showWizard = true }
             } label: {
                 Label("Add", systemImage: "plus")
             }
             .fixedSize()
-            Button("Test Primary") { Task { await testMain() } }
-                .disabled(config.activeProvider == nil)
-            Button("Test All") { Task { await testAll() } }
-                .disabled(config.providers.isEmpty)
-                .help("Ask every route whether it answers, and show the result on each row")
+            // Test All, with Test Primary in its menu.
+            Menu {
+                Button("Test Primary Only") { Task { await testMain() } }
+                    .disabled(config.activeProvider == nil)
+            } label: {
+                Text("Test All")
+            } primaryAction: {
+                Task { await testAll() }
+            }
+            .fixedSize()
+            .disabled(config.providers.isEmpty)
+            .help("Ask every route whether it answers, and show the result on each row (the menu tests only the primary)")
             if let status {
                 Text(status.text)
                     .font(.caption)
@@ -80,7 +89,6 @@ struct ProviderSettings: View {
                     .textSelection(.enabled)
             }
             Spacer()
-            Button("Wizard…") { model.showWizard = true }
         }
         .padding(10)
     }
@@ -175,7 +183,7 @@ private enum RosterColumn {
     static let role: CGFloat = 62
     static let privacy: CGFloat = 70
     static let status: CGFloat = 14
-    static let actions: CGFloat = 124
+    static let actions: CGFloat = 84
 }
 
 /// The intro, the fleet card, the table of routes, and what the roles mean: everything that scrolls on the page.
@@ -216,9 +224,21 @@ struct ProviderRoutesList: View {
             Text("Primary answers you. Subagents take side tasks in parallel. Backups take over if the primary stops answering. Private models may see sensitive data; the others get it masked.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            SensitiveDataSection()
+            // The masking settings, folded away under the roster until wanted.
+            DisclosureGroup(isExpanded: $showsSensitiveData) {
+                SensitiveDataSection(showsTitle: false)
+                    .padding(.top, 6)
+            } label: {
+                HStack(spacing: 8) {
+                    Label("Sensitive data", systemImage: "eye.slash").font(.headline)
+                    Text(config.shield.enabled ? "Masked for models that aren't private" : "Not masked")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
     }
+
+    @State private var showsSensitiveData = false
 
     private var header: some View {
         HStack(spacing: 10) {
@@ -259,12 +279,16 @@ struct FleetCard: View {
                     Label("\(AppTransport.routeLabel(main)) leads · subagents run on \(workers.count == 1 ? "1 other model" : "\(workers.count) other models")",
                           systemImage: "point.3.connected.trianglepath.dotted")
                         .font(.callout.weight(.semibold))
-                    HStack(alignment: .center, spacing: 8) {
-                        chip(AppTransport.routeLabel(main), systemImage: "crown.fill", filled: true)
-                        Image(systemName: "arrow.right").foregroundStyle(.secondary)
-                        ForEach(workers, id: \.routeID) { worker in
-                            chip("\(AppTransport.routeLabel(worker)) · \(worker.subagentParallel ?? 2) at a time",
-                                 systemImage: "gearshape.2", filled: false)
+                    // Scrolls sideways rather than squeezing the chips when there are many workers.
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .center, spacing: 8) {
+                            chip(AppTransport.routeLabel(main), systemImage: "crown.fill", filled: true)
+                            Image(systemName: "arrow.right").foregroundStyle(.secondary)
+                            ForEach(workers, id: \.routeID) { worker in
+                                chip("\(AppTransport.routeLabel(worker)) ×\(worker.subagentParallel ?? 2)",
+                                     systemImage: "gearshape.2", filled: false)
+                                    .help("\(AppTransport.routeLabel(worker)): \(worker.subagentParallel ?? 2) subagents at a time")
+                            }
                         }
                     }
                     Toggle("When those are all busy, let subagents use the primary too",
@@ -296,6 +320,7 @@ struct FleetCard: View {
             .padding(.horizontal, 9).padding(.vertical, 4)
             .background(filled ? Color.accentColor.opacity(0.18) : Theme.surfaceStrong, in: Capsule())
             .lineLimit(1)
+            .fixedSize()
     }
 }
 
@@ -381,12 +406,19 @@ struct RouteRow: View {
 
                 HStack(spacing: 6) {
                     Button("Edit…", action: edit).controlSize(.small)
-                    Button(action: duplicate) { Image(systemName: "plus.square.on.square") }
-                        .controlSize(.small)
-                        .help("Duplicate — a copy of this model's setup, key included, to change the model or anything else")
-                    Button(role: .destructive, action: remove) { Image(systemName: "trash") }
-                        .controlSize(.small)
-                        .help("Remove this model")
+                    Menu {
+                        Button("Duplicate", action: duplicate)
+                            .help("A copy of this model's setup, key included, to change the model or anything else")
+                        Divider()
+                        Button("Remove…", role: .destructive, action: remove)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Duplicate or remove this model")
+                    .accessibilityLabel("More actions")
                 }
                 .frame(width: RosterColumn.actions, alignment: .trailing)
             }

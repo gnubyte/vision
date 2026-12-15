@@ -90,6 +90,7 @@ struct SkillPicker: View {
     let session: SessionVM
     let close: () -> Void
     @State private var skills: [Skill] = []
+    @State private var loaded = false
     @State private var query = ""
 
     private var visible: [Skill] {
@@ -102,8 +103,7 @@ struct SkillPicker: View {
         let selection = transport.selection(for: session.id)
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search skills", text: $query).textFieldStyle(.plain)
+                SearchField(text: $query, prompt: "Search skills")
                 if !selection.pinned.isEmpty {
                     Button("Clear selection") { transport.clearPinnedSkills(in: session) }
                         .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
@@ -141,7 +141,9 @@ struct SkillPicker: View {
                 Divider()
             }
 
-            if visible.isEmpty {
+            if !loaded {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if visible.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "graduationcap").font(.system(size: 26, weight: .light)).foregroundStyle(.tertiary)
                     Text(skills.isEmpty ? "No skills yet" : "Nothing matches").font(.callout.weight(.medium))
@@ -171,8 +173,11 @@ struct SkillPicker: View {
             .padding(10)
         }
         .frame(width: 420, height: 480)
-        .task(id: transport.skillsRevision) { skills = transport.skills(for: session) }
-        .onAppear { skills = transport.skills(for: session) }
+        // (Runs on appear too.) The scan reads every skill file, so it runs off the main thread.
+        .task(id: transport.skillsRevision) {
+            skills = await transport.loadSkills(for: session)
+            loaded = true
+        }
     }
 
     private func openSettings() {
@@ -231,6 +236,9 @@ struct SkillsManagerView: View {
     }
 
     @State private var skills: [Skill] = []
+    @State private var loaded = false
+    /// Bumped to read the skills again (after an edit, an import…).
+    @State private var reloadTick = 0
     @State private var query = ""
     @State private var filter: Filter = .all
     @State private var editor: SkillEditorSheet.Target?
@@ -263,7 +271,7 @@ struct SkillsManagerView: View {
 
     private struct Group: Identifiable { let id: String; let title: String; let skills: [Skill] }
 
-    private var groups: [Group] {
+    private func groups(_ filtered: [Skill]) -> [Group] {
         var order: [String] = []
         var buckets: [String: [Skill]] = [:]
         for s in filtered {
@@ -277,11 +285,19 @@ struct SkillsManagerView: View {
         return order.map { Group(id: $0, title: $0, skills: buckets[$0] ?? []) }
     }
 
+    private struct LoadKey: Equatable {
+        var revision: Int
+        var tick: Int
+    }
+
     var body: some View {
+        let drafts = self.drafts
         VStack(spacing: 0) {
             toolbar
             Divider()
-            if skills.isEmpty && drafts.isEmpty {
+            if !loaded {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if skills.isEmpty && drafts.isEmpty {
                 EmptyStateView(icon: "graduationcap", title: "No skills yet",
                                message: "A skill is a saved procedure the agent loads when a task matches. Write one, have the AI write one from what you want, or import from Claude Code or Cursor.") {
                     HStack {
@@ -290,13 +306,19 @@ struct SkillsManagerView: View {
                     }
                 }
             } else {
-                list
+                list(drafts: drafts)
             }
             Divider()
             footer
         }
-        .task(id: transport.skillsRevision) { reload() }
-        .onAppear { reload(); consumeAction() }
+        // (Runs on appear too.) The scan reads every skill file, so it runs off the main thread.
+        .task(id: LoadKey(revision: transport.skillsRevision, tick: reloadTick)) {
+            let found = await transport.loadSkills(for: model.selectedSession)
+            if Task.isCancelled { return }
+            skills = found
+            loaded = true
+        }
+        .onAppear { consumeAction() }
         .onChange(of: model.skillsAction) { _, _ in consumeAction() }
         .sheet(item: $editor) { target in
             SkillEditorSheet(target: target) { reload() }.environment(model)
@@ -324,7 +346,7 @@ struct SkillsManagerView: View {
         }
     }
 
-    private func reload() { skills = transport.skills(for: model.selectedSession) }
+    private func reload() { reloadTick += 1 }
 
     private func consumeAction() {
         guard let action = model.skillsAction else { return }
@@ -340,12 +362,7 @@ struct SkillsManagerView: View {
 
     private var toolbar: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search", text: $query).textFieldStyle(.plain)
-            }
-            .padding(.horizontal, 8).padding(.vertical, 5)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 7))
+            SearchField(text: $query, prompt: "Search")
 
             Picker("", selection: $filter) {
                 ForEach(Filter.allCases) { f in
@@ -375,7 +392,8 @@ struct SkillsManagerView: View {
             sourceToggle("Cursor", .cursor)
             sourceToggle("Agents / Qwen", [.agents, .qwen])
             Spacer()
-            Button("Reload") { transport.refreshDrafts(); reload() }
+            // (refreshDrafts bumps the revision, which reads the skills again.)
+            Button("Reload") { transport.refreshDrafts() }
         }
         .font(.caption)
         .padding(10)
@@ -394,8 +412,9 @@ struct SkillsManagerView: View {
 
     // MARK: List
 
-    private var list: some View {
-        List {
+    private func list(drafts: [SkillDraft]) -> some View {
+        let filtered = self.filtered
+        return List {
             if !drafts.isEmpty && filter != .on && filter != .off {
                 Section {
                     ForEach(drafts) { draft in DraftRow(draft: draft, review: { editor = .draft(draft) }, changed: reload) }
@@ -403,7 +422,7 @@ struct SkillsManagerView: View {
                     Label("Awaiting your approval", systemImage: "tray.and.arrow.down").foregroundStyle(Theme.noticeTint)
                 }
             }
-            ForEach(groups) { group in
+            ForEach(groups(filtered)) { group in
                 Section(group.title) {
                     ForEach(group.skills) { skill in row(skill) }
                 }
@@ -540,6 +559,8 @@ struct SkillEditorSheet: View {
     @State private var conflict = false
     @State private var improving = false
     @State private var improveNote = ""
+    /// The lint findings for `text`, checked after a pause in the typing rather than on every keystroke.
+    @State private var issues: [SkillIssue] = []
 
     private var readOnly: Bool {
         if case .skill(let s) = target { return !s.isOwned }
@@ -568,7 +589,6 @@ struct SkillEditorSheet: View {
                 .font(Theme.mono(12))
                 .disabled(readOnly)
                 .padding(4)
-            let issues = SkillLint.check(text)
             if !issues.isEmpty && !readOnly {
                 Divider()
                 ScrollView {
@@ -589,6 +609,12 @@ struct SkillEditorSheet: View {
         }
         .frame(width: 720, height: 600)
         .onAppear(perform: load)
+        .task(id: text) {
+            try? await Task.sleep(for: .milliseconds(250))
+            if Task.isCancelled { return }
+            let found = SkillLint.check(text)
+            if found != issues { issues = found }
+        }
         .confirmationDialog("A skill with that name already exists.", isPresented: $conflict, titleVisibility: .visible) {
             Button("Replace it", role: .destructive) { activate(.replace) }
             Button("Keep both") { activate(.rename) }
@@ -740,6 +766,8 @@ struct GenerateSkillSheet: View {
     @State private var text = ""
     @State private var error: String?
     @State private var task: Task<Void, Never>?
+    /// Warnings for `text`, checked after a pause in the typing.
+    @State private var lintWarnings: [SkillIssue] = []
 
     private var chat: SessionVM? { model.selectedSession }
     private var chatHasHistory: Bool { !(chat?.entries.isEmpty ?? true) }
@@ -772,7 +800,7 @@ struct GenerateSkillSheet: View {
                     .font(Theme.mono(12))
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.hairline))
                     .frame(minHeight: 280)
-                ForEach(SkillLint.check(text).filter { $0.severity >= .warning }) { issue in
+                ForEach(lintWarnings) { issue in
                     Label(issue.message, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(Theme.noticeTint)
                 }
             }
@@ -794,6 +822,12 @@ struct GenerateSkillSheet: View {
         }
         .padding(16)
         .frame(width: 640, height: generated == nil ? 430 : 620)
+        .task(id: text) {
+            try? await Task.sleep(for: .milliseconds(250))
+            if Task.isCancelled { return }
+            let found = SkillLint.check(text).filter { $0.severity >= .warning }
+            if found != lintWarnings { lintWarnings = found }
+        }
         .onAppear { scope = model.project == nil ? .user : .project }
     }
 
@@ -1105,5 +1139,16 @@ struct ExportSkillsSheet: View {
         } catch let e as SkillError {
             if case .exists = e { conflictFolder = folder } else { message = e.localizedDescription; isError = true }
         } catch { message = error.localizedDescription; isError = true }
+    }
+}
+
+extension AppTransport {
+    /// `skills(for:)` off the main thread: the catalog reads and parses every skill, rule and command file it finds.
+    func loadSkills(for vm: SessionVM?) async -> [Skill] {
+        let project = vm.map(\.workspaceURL) ?? projectContext?.root
+        let locations = skillLocations, sources = config.skillSources
+        return await Task.detached(priority: .userInitiated) {
+            SkillCatalog.loadAll(project: project, locations: locations, sources: sources)
+        }.value
     }
 }

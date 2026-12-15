@@ -26,9 +26,10 @@ final class ChatArchiveTests: XCTestCase {
         log.flush(wait: true)
     }
 
-    func testArchivingMovesTheChatAndKeepsAReadableCopy() throws {
+    func testArchivingMovesTheChatAndKeepsAReadableCopy() async throws {
         seed("c1")
         archive.archive("c1", from: log, reason: "Merged")
+        await archive.pendingWrite?.value
         XCTAssertNil(log.session("c1"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: log.directory.appendingPathComponent("c1.json").path))
         XCTAssertEqual(archive.chats.map(\.title), ["Fix login"])

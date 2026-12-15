@@ -5,7 +5,11 @@ import VisionHarnessCore
 /// user's own terms, and a box to try it.
 struct SensitiveDataSection: View {
     @Environment(AppModel.self) private var model
+    /// Off when the page shows its own heading for it (a disclosure group).
+    var showsTitle = true
     @State private var terms = ""
+    /// Set once the box holds the stored terms, so an empty box from before then is never committed.
+    @State private var termsLoaded = false
     @State private var sample = "Email jane.doe@example.com or call 415-555-0132 about card 4111 1111 1111 1111; the key is sk-proj-Abc123Def456Ghi789Jkl0."
     /// The sample as a model that isn't private would get it.
     @State private var masked = ""
@@ -13,7 +17,9 @@ struct SensitiveDataSection: View {
     var body: some View {
         let config = model.config
         VStack(alignment: .leading, spacing: 10) {
-            Label("Sensitive data", systemImage: "eye.slash").font(.headline)
+            if showsTitle {
+                Label("Sensitive data", systemImage: "eye.slash").font(.headline)
+            }
             Toggle("Mask sensitive data before sending it to models that aren't private",
                    isOn: binding(\.enabled))
                 .toggleStyle(.switch)
@@ -42,11 +48,12 @@ struct SensitiveDataSection: View {
                     .background(Theme.surface, in: RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.hairline))
                     .disabled(!config.shield.enabled || !config.shield.terms)
-                    .onChange(of: terms) { _, text in
-                        let lines = text.components(separatedBy: .newlines)
-                            .map { $0.trimmingCharacters(in: .whitespaces) }
-                            .filter { !$0.isEmpty }
-                        if lines != config.shield.customTerms { config.shield.customTerms = lines }
+                    // Committed after a pause in the typing, not per keystroke: each commit is a Keychain write
+                    // and read and a route-cache reset.
+                    .task(id: terms) {
+                        try? await Task.sleep(for: .milliseconds(500))
+                        guard !Task.isCancelled else { return }
+                        commitTerms()
                     }
                 Text("One per line: client names, patient names, project code names — matched as whole words, in any case. Start a line with re: for a regular expression.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -73,7 +80,11 @@ struct SensitiveDataSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.surface.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.corner))
         .overlay(RoundedRectangle(cornerRadius: Theme.corner).strokeBorder(Theme.hairline))
-        .onAppear { terms = config.shield.customTerms.joined(separator: "\n") }
+        .onAppear {
+            terms = config.shield.customTerms.joined(separator: "\n")
+            termsLoaded = true
+        }
+        .onDisappear { commitTerms() }
         .task(id: TryIt(sample: sample, settings: config.shield)) { await updateMasked() }
     }
 
@@ -96,6 +107,19 @@ struct SensitiveDataSection: View {
             return Shield.mask(request, detector: detector).request.messages.first?.content ?? sample
         }.value
         if !Task.isCancelled { masked = result }
+    }
+
+    /// The terms box's lines into the shield's settings, when they differ.
+    private func commitTerms() {
+        guard termsLoaded else { return }
+        let lines = Self.lines(terms)
+        if lines != model.config.shield.customTerms { model.config.shield.customTerms = lines }
+    }
+
+    nonisolated static func lines(_ text: String) -> [String] {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
     }
 
     private func binding(_ key: WritableKeyPath<ShieldSettings, Bool>) -> Binding<Bool> {
