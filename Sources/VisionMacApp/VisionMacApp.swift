@@ -26,6 +26,10 @@ struct VisionMacApp: App {
         _model = State(initialValue: model)
         // Siri, Shortcuts, vision:// links and the menu-bar launcher reach the model through here.
         AgentLauncher.attach(model)
+        // The menu-bar launcher's mic dictates through the app's voice input.
+        TrayDictation.provider = DictationController.shared
+        // Siri's "Start an agent on <project>" learns the recent projects.
+        VisionShortcuts.projectsChanged()
     }
 
     var body: some Scene {
@@ -91,9 +95,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        // A launch to take a vision:// link (Shortcuts starting an agent) doesn't pull the window in front of what the
+        // user is doing: the links that need the window bring it forward themselves (`MainWindow.open`), and one that
+        // asks first activates the app for its alert.
+        let forLink = MainActor.assumeIsolated { URLCommandHandler.shared.finishLaunching() }
+        if !forLink { NSApp.activate(ignoringOtherApps: true) }
         // After "Reset & Re-request" reopened the app: ask macOS for the permissions once.
         MainActor.assumeIsolated { PermissionsCenter.requestAfterRelaunchIfNeeded() }
+        // A new time zone (a flight): Foundation keeps the old one until told, so the stamps would too.
+        NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { _ in
+            NSTimeZone.resetSystemTimeZone()
+        }
     }
 
     /// Quitting with unsaved edits in the editor asks first: Save All, Discard, or Cancel the quit.

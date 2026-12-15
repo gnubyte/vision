@@ -151,6 +151,15 @@ struct StopAllAgentsIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         guard let model = await AgentLauncher.waitForModel() else { throw SiriLaunch.notRunning }
         let count = model.activeAgentsNow().count
+        guard count > 0 || model.transport.anythingRunning else {
+            return .result(dialog: "\(LaunchReplies.stopped(0))")
+        }
+        // Everything stops at once and work in progress is lost: a misheard "stop Vision agents" asks first.
+        let what = count == 1 ? "the agent that is working" : count > 1 ? "all \(count) agents" : "everything that is working"
+        try await requestConfirmation(
+            result: .result(dialog: "Stop \(what) in \(AppIdentity.name), the task queue included?"),
+            confirmationActionName: .custom(acceptLabel: "Stop All", acceptAlternatives: ["Stop"],
+                                            denyLabel: "Cancel", denyAlternatives: [], destructive: true))
         model.stopAll()
         return .result(dialog: "\(LaunchReplies.stopped(count))")
     }
@@ -194,6 +203,16 @@ enum SiriLaunch {
 }
 
 // MARK: - Siri phrases
+
+extension VisionShortcuts {
+    /// The recent projects changed: Siri learns the new names for "Start an agent on <project>" (it only knows the
+    /// ones it was last told). Only in the app itself: a test run has no App Shortcuts to update.
+    @MainActor
+    static func projectsChanged() {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        updateAppShortcutParameters()
+    }
+}
 
 /// The phrases Siri knows without any setup, and the actions Shortcuts and Spotlight list for Vision.
 struct VisionShortcuts: AppShortcutsProvider {

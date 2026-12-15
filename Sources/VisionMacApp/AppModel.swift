@@ -424,7 +424,9 @@ final class AppModel {
         }
         if remember {
             config.additionalFolders[url.path] = additionalProjects.map(\.path)
+            let before = config.recentProjects
             config.touchProject(url.path)
+            if config.recentProjects != before { VisionShortcuts.projectsChanged() }
         }
         transport.adoptProject(url, additional: additionalProjects)
         // The file tree, editors and terminals follow only while code mode is on screen: re-rooting them closes
@@ -451,6 +453,7 @@ final class AppModel {
 
     func forgetProject(_ url: URL) {
         config.forgetProject(url.path)
+        VisionShortcuts.projectsChanged()
         if project == url { closeProject() }
     }
 

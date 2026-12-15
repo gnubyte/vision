@@ -176,11 +176,12 @@ enum VisionURLCommand: Equatable {
     }
 
     /// Whether the app that opened a link may start an agent without asking first. Shortcuts and Siri (what
-    /// "Hey Siri, <shortcut>" and a Shortcuts "Open URL" action run as) and Vision itself may; a browser or any
-    /// other app — a web page can open a `vision://` link — gets a confirmation showing the prompt.
+    /// "Hey Siri, <shortcut>" and a Shortcuts "Open URL" action run as) may; a browser or any other app — a web page
+    /// can open a `vision://` link — gets a confirmation showing the prompt. So does Vision itself: a link it opens is
+    /// one clicked in a reply (or a file the agent wrote), which a model steered by a page or a tool's output can
+    /// write. Vision's own ways to start an agent call `AppModel.launchAgent` and never go through a link.
     static func senderMayStartWithoutAsking(_ bundleID: String?) -> Bool {
         guard let bundleID else { return false }
-        if bundleID == AppIdentity.bundleIdentifier { return true }
         let trusted = ["com.apple.shortcuts", "com.apple.WorkflowKit", "com.apple.siri", "com.apple.Siri",
                        "com.apple.assistant"]
         return trusted.contains { bundleID.hasPrefix($0) }
@@ -194,6 +195,15 @@ enum VisionURLCommand: Equatable {
 @MainActor
 final class URLCommandHandler: NSObject {
     static let shared = URLCommandHandler()
+    /// A link arrived before launch finished: the app was opened to take it (see `applicationDidFinishLaunching`).
+    private var receivedDuringLaunch = false
+    private var launched = false
+
+    /// Launch finished. Returns whether the app was opened to take a link.
+    func finishLaunching() -> Bool {
+        launched = true
+        return receivedDuringLaunch
+    }
 
     func install() {
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleGetURL(_:withReply:)),
@@ -204,6 +214,7 @@ final class URLCommandHandler: NSObject {
     @objc private func handleGetURL(_ event: NSAppleEventDescriptor, withReply reply: NSAppleEventDescriptor) {
         guard let string = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
               let url = URL(string: string) else { return }
+        if !launched { receivedDuringLaunch = true }
         // Who sent it: Shortcuts may start an agent straight away, a browser asks first.
         let pid = event.attributeDescriptor(forKeyword: keySenderPIDAttr)?.int32Value
         let sender = pid.flatMap { NSRunningApplication(processIdentifier: pid_t($0)) }
@@ -227,11 +238,16 @@ final class URLCommandHandler: NSObject {
         case .showAgents:
             model.showActiveAgentsInSidebar()
             MainWindow.open()
-        case .startAgent(let request):
+        case .startAgent(var request):
             let trusted = VisionURLCommand.senderMayStartWithoutAsking(senderBundleID)
             if !trusted {
                 // Where it will really run: with no project named, code mode works in the open project.
                 let plan = AgentLaunchPlan.make(request, currentProject: model.project?.path, agentFolder: "")
+                // And that is where it runs: the open project can change while the alert waits (the app following a
+                // chat into its new worktree), so the folder shown is pinned into the request.
+                if request.projectPath == nil, !plan.isAgentThread, plan.bucket == .code, let cwd = plan.cwd {
+                    request.projectPath = cwd
+                }
                 let place = plan.isAgentThread ? "in an Agent thread (its own folder)"
                     : plan.cwd.map { "in \(URL(fileURLWithPath: $0).lastPathComponent) (\($0))" } ?? "without a project"
                 guard await confirm(request, place: place, senderName: senderName) else { return }
@@ -263,7 +279,7 @@ final class URLCommandHandler: NSObject {
     private static func runConfirmation(_ request: AgentLaunchRequest, place: String, senderName: String?) -> Bool {
         let alert = NSAlert()
         alert.messageText = "Start an agent from a link?"
-        let from = senderName.map { "“\($0)”" } ?? "Another app"
+        let from = senderName.map { $0 == AppIdentity.name ? "A link clicked in \($0)" : "“\($0)”" } ?? "Another app"
         alert.informativeText = "\(from) opened a vision:// link asking \(AppIdentity.name) to start "
             + (request.asGoal ? "a /goal " : "an agent ") + "\(place) with the task below. "
             + "It runs with the permissions new chats start with."

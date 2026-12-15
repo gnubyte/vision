@@ -90,12 +90,14 @@ final class AgentLaunchTests: XCTestCase {
         XCTAssertEqual(AgentLaunchRequest.matchProject("~/proj", in: [home + "/proj"]), home + "/proj")
     }
 
-    func testOnlyShortcutsSiriAndVisionStartWithoutAsking() {
+    func testOnlyShortcutsAndSiriStartWithoutAsking() {
         for trusted in ["com.apple.shortcuts", "com.apple.shortcuts.macos", "com.apple.WorkflowKit.BackgroundShortcutRunner",
-                        "com.apple.siri.launcher", "com.apple.siriactionsd", "com.apple.Siri", AppIdentity.bundleIdentifier] {
+                        "com.apple.siri.launcher", "com.apple.siriactionsd", "com.apple.Siri"] {
             XCTAssertTrue(VisionURLCommand.senderMayStartWithoutAsking(trusted), trusted)
         }
-        for other in ["com.apple.Safari", "com.google.Chrome", "com.apple.Terminal", "com.example.siri"] {
+        // Vision itself asks too: a link it opens is one clicked in a reply, which a steered model can write.
+        for other in ["com.apple.Safari", "com.google.Chrome", "com.apple.Terminal", "com.example.siri",
+                      AppIdentity.bundleIdentifier] {
             XCTAssertFalse(VisionURLCommand.senderMayStartWithoutAsking(other), other)
         }
         XCTAssertFalse(VisionURLCommand.senderMayStartWithoutAsking(nil))

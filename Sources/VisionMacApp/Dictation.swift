@@ -506,6 +506,18 @@ final class DictationController {
     }
 }
 
+// MARK: - The menu-bar launcher's mic
+
+extension DictationController: TrayDictationProvider {
+    var isListening: Bool { phase == .starting || phase == .listening }
+
+    func startDictation(update: @escaping @MainActor (String) -> Void) {
+        start(target: .handler { text, _ in update(text) })
+    }
+
+    func stopDictation() { stop() }
+}
+
 // MARK: - Where the words land
 
 @MainActor
