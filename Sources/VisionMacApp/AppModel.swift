@@ -206,6 +206,9 @@ final class AppModel {
             return true
         }
 
+        // A chat whose first message made it a worktree: the code panes follow it there.
+        transport.onWorktreeAttached = { [weak self] session in self?.followIntoWorktree(session) }
+
         // The agent's file writes drive the editor's live reload.
         transport.onFilesChanged = { [weak self] changes in
             self?.code.applyExternalChanges(changes)
@@ -572,7 +575,7 @@ final class AppModel {
     @discardableResult
     func newChat() -> SessionVM {
         if mode == .agent { return newAgentThread() }
-        let session = transport.newSession(cwd: project?.path)
+        let session = transport.newSession(cwd: mode == .code ? newCodeChatFolder : project?.path)
         // Chat mode keeps its own history: a conversation, even about a project.
         transport.setBucket(mode == .code ? .code : .chat, of: session)
         transport.ensureContextProbe()

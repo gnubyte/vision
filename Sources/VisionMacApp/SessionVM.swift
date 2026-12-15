@@ -147,6 +147,11 @@ public final class SessionVM: Identifiable {
     public var worktree: WorktreeRef?
     /// What the worktree holds, refreshed after each turn.
     public var worktreeStatus: WorktreeStatus?
+    /// The worktree being made for this chat's first message, or why it couldn't be (see
+    /// `AppTransport.sendInNewWorktree`). Not persisted.
+    var worktreeSetup: WorktreeSetup?
+    /// The user chose to run this chat in the main checkout although its project uses worktrees.
+    public var worktreeOptOut = false
     /// An Agent mode thread rather than an ordinary chat.
     public var isAgent = false
     /// Which history this chat belongs to. Chat mode and code mode keep

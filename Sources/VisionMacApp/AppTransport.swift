@@ -1710,7 +1710,13 @@ public final class AppTransport {
                      attachments: [MessageAttachment] = [], folders: [String] = []) -> Bool {
         guard let vm = sessions.first(where: { $0.id == sessionID }) else { return false }
         guard !vm.running, runTasks[sessionID] == nil else {
-            vm.note("The agent is still working; your message is still in the box — send it when this is done.")
+            vm.note(vm.worktreeSetup?.isCreating == true
+                    ? "This chat's worktree is still being made; your message is still in the box — send it once the first one is running."
+                    : "The agent is still working; your message is still in the box — send it when this is done.")
+            return false
+        }
+        if case .failed = vm.worktreeSetup {
+            vm.note("Your first message is still waiting above the box: send it in your checkout, try the worktree again, or edit it.")
             return false
         }
         autoContinuations[sessionID] = 0
@@ -1729,6 +1735,10 @@ public final class AppTransport {
             let joined = addFolders(folders.map { URL(fileURLWithPath: $0) }, to: vm)
             let display = ChatFolders.compose("/\(skill.slug)" + (args.isEmpty ? "" : " \(args)"), folders: joined)
             let modelText = ChatFolders.compose(expanded, folders: joined)
+            if needsNewWorktree(vm) {
+                sendInNewWorktree(vm, PendingWorktreeSend(text: display, modelText: modelText, attachments: [], prompt: text))
+                return true
+            }
             runTasks[sessionID] = Task { await runTurn(vm, text: display, modelText: modelText) }
             return true
         }
@@ -1738,6 +1748,10 @@ public final class AppTransport {
         }
         let joined = addFolders(folders.map { URL(fileURLWithPath: $0) }, to: vm)
         let sent = ChatFolders.compose(text, folders: joined)
+        if needsNewWorktree(vm) {
+            sendInNewWorktree(vm, PendingWorktreeSend(text: sent, modelText: nil, attachments: attachments, prompt: text))
+            return true
+        }
         runTasks[sessionID] = Task { await runTurn(vm, text: sent, attachments: attachments) }
         return true
     }
@@ -1853,6 +1867,10 @@ public final class AppTransport {
                     return
                 }
                 runTasks[vm.id] = Task { await runTurn(vm, text: previous, attachments: [], goal: previous, resumingGoal: true) }
+                return
+            }
+            if needsNewWorktree(vm) {
+                sendInNewWorktree(vm, PendingWorktreeSend(text: goal, attachments: [], prompt: goal, goal: goal))
                 return
             }
             runTasks[vm.id] = Task { await runTurn(vm, text: goal, attachments: [], goal: goal) }
@@ -2642,6 +2660,96 @@ public final class AppTransport {
     }
 
     public let worktrees = GitWorktrees()
+
+    /// Which projects give each new code chat its own worktree (tests use their own).
+    @ObservationIgnored var worktreePreferences = WorktreePreferences.shared
+    /// A chat moved into the worktree made for its first message (the app follows it there).
+    @ObservationIgnored var onWorktreeAttached: ((SessionVM) -> Void)?
+
+    /// This message is a code chat's first, and its project uses worktrees (see `AutoWorktree.shouldCreate`).
+    func needsNewWorktree(_ vm: SessionVM) -> Bool {
+        guard let cwd = vm.cwd else { return false }
+        let facts = AutoWorktree.ChatFacts(
+            isCodeChat: vm.historyBucket == .code, isAgent: vm.isAgent, hasProject: !cwd.isEmpty,
+            inWorktree: vm.worktree != nil,
+            hasMessages: vm.hasConversation || !(transcripts[vm.id] ?? []).isEmpty,
+            optedOut: vm.worktreeOptOut)
+        return AutoWorktree.shouldCreate(projectUsesWorktrees: worktreePreferences.usesWorktrees(cwd), chat: facts)
+    }
+
+    /// Make the chat's worktree in the background ("Creating worktree…" above the composer), move the chat into
+    /// it, then run the message there. When git can't make one the message waits, with the reason, for the user
+    /// to send it in the main checkout, try again, or take it back to edit: it never runs anywhere unasked.
+    func sendInNewWorktree(_ vm: SessionVM, _ pending: PendingWorktreeSend) {
+        guard let project = vm.workspaceURL else { return }
+        let sessionID = vm.id
+        vm.worktreeSetup = .creating
+        let git = worktrees
+        runTasks[sessionID] = Task { [weak self] in
+            let made: Result<WorktreeRef, Error>
+            do { made = .success(try await git.create(from: project, prompt: pending.prompt)) } catch { made = .failure(error) }
+            guard let self else { return }
+            switch made {
+            case .failure(let error):
+                vm.worktreeSetup = .failed(reason: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription,
+                                           pending: pending)
+                runTasks[sessionID] = nil
+            case .success(let ref):
+                vm.worktreeSetup = nil
+                guard sessions.contains(where: { $0.id == sessionID }) else {
+                    // Deleted or archived while git worked: the fresh worktree holds nothing, so it goes too.
+                    // (Archiving leaves the task's entry behind; nothing else would clear it.)
+                    runTasks[sessionID] = nil
+                    try? await git.cleanUp(ref)
+                    return
+                }
+                attachWorktree(ref, to: vm)
+                if Task.isCancelled {
+                    vm.returnedDraft = pending.draft
+                    runTasks[sessionID] = nil
+                    return
+                }
+                await runTurn(vm, text: pending.text, attachments: pending.attachments, goal: pending.goal, modelText: pending.modelText)
+            }
+        }
+    }
+
+    /// The chat now works in `ref`: its folder, the stored record, and an engine made afresh for the new folder.
+    private func attachWorktree(_ ref: WorktreeRef, to vm: SessionVM) {
+        vm.cwd = ref.worktreePath
+        vm.worktree = ref
+        vm.worktreeStatus = WorktreeStatus()
+        log.updateMeta(vm.id) {
+            $0.cwd = ref.worktreePath
+            $0.worktree = ref
+        }
+        engines[vm.id] = nil
+        engineKeys[vm.id] = nil
+        systemPrompts[vm.id] = nil
+        onWorktreeAttached?(vm)
+    }
+
+    /// After a worktree couldn't be made: run the waiting message in the project folder itself.
+    func sendInMainCheckout(_ vm: SessionVM) {
+        guard case .failed(_, let pending) = vm.worktreeSetup, runTasks[vm.id] == nil else { return }
+        vm.worktreeSetup = nil
+        vm.worktreeOptOut = true
+        runTasks[vm.id] = Task { await runTurn(vm, text: pending.text, attachments: pending.attachments, goal: pending.goal, modelText: pending.modelText) }
+    }
+
+    func retryWorktreeSend(_ vm: SessionVM) {
+        guard case .failed(_, let pending) = vm.worktreeSetup, runTasks[vm.id] == nil else { return }
+        sendInNewWorktree(vm, pending)
+    }
+
+    /// Give the waiting message back to the composer. Returns its attachments, for the composer to stage again.
+    @discardableResult
+    func cancelWorktreeSend(_ vm: SessionVM) -> [MessageAttachment] {
+        guard case .failed(_, let pending) = vm.worktreeSetup else { return [] }
+        vm.worktreeSetup = nil
+        vm.returnedDraft = pending.draft
+        return pending.attachments
+    }
 
     // MARK: - Archive
 

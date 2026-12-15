@@ -147,6 +147,18 @@ public struct GitWorktrees: Sendable {
 
     /// Cut a new branch and worktree from the branch the main checkout is on.
     public func create(from folder: URL, title: String) async throws -> WorktreeRef {
+        try await create(from: folder, name: Self.slug(title), branchPrefix: "dsh")
+    }
+
+    /// A worktree for a chat's first message: the branch is named after the
+    /// prompt, under `vision/` (see `AutoWorktree`).
+    public func create(from folder: URL, prompt: String) async throws -> WorktreeRef {
+        try await create(from: folder, name: AutoWorktree.slug(fromPrompt: prompt), branchPrefix: AutoWorktree.branchPrefix)
+    }
+
+    /// Cut `<prefix>/<name>` (or `<name>-2`… when that's taken, as a branch or
+    /// as a folder) into `<repo>-worktrees/<name>`.
+    public func create(from folder: URL, name slug: String, branchPrefix: String) async throws -> WorktreeRef {
         guard let repo = await mainCheckout(of: folder) else {
             throw WorktreeError.notARepository(folder.path)
         }
@@ -160,23 +172,32 @@ public struct GitWorktrees: Sendable {
         let container = Self.container(forRepo: repoURL)
         try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
 
-        let slug = Self.slug(title)
-        var name = slug
-        var attempt = 1
+        // Another chat may be making a worktree with the same name at this moment (two chats sent the same first
+        // message): git refuses the second (the name is taken, or a lock is held), and it tries the next name.
+        var claimed: Set<String> = []
+        var attempts = 0
         while true {
-            let branchTaken = await git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/dsh/\(name)"])
-            let folderTaken = FileManager.default.fileExists(atPath: container.appendingPathComponent(name).path)
-            if branchTaken.code != 0 && !folderTaken { break }
-            attempt += 1
-            name = "\(slug)-\(attempt)"
+            attempts += 1
+            // Every branch under the prefix at once, rather than one git call per candidate.
+            let listed = await git(repo, ["for-each-ref", "--format=%(refname)", "refs/heads/\(branchPrefix)/"])
+            let branches = Set(listed.output.split(separator: "\n").map { Self.trimmed(String($0)) })
+            let name = AutoWorktree.uniqueName(slug) { candidate in
+                claimed.contains(candidate)
+                    || branches.contains("refs/heads/\(branchPrefix)/\(candidate)")
+                    || FileManager.default.fileExists(atPath: container.appendingPathComponent(candidate).path)
+            }
+            let branch = "\(branchPrefix)/\(name)"
+            let path = container.appendingPathComponent(name, isDirectory: true).path
+            let added = await git(repo, ["worktree", "add", "-b", branch, path, base])
+            if added.code == 0 {
+                return WorktreeRef(repoPath: repo, worktreePath: path, branch: branch, baseBranch: base)
+            }
+            let output = Self.trimmed(added.output)
+            guard attempts < 5, output.contains("already exists") || output.contains(".lock") else {
+                throw WorktreeError.git("Couldn't create the worktree: \(output)")
+            }
+            claimed.insert(name)
         }
-        let branch = "dsh/\(name)"
-        let path = container.appendingPathComponent(name, isDirectory: true).path
-        let added = await git(repo, ["worktree", "add", "-b", branch, path, base])
-        guard added.code == 0 else {
-            throw WorktreeError.git("Couldn't create the worktree: \(Self.trimmed(added.output))")
-        }
-        return WorktreeRef(repoPath: repo, worktreePath: path, branch: branch, baseBranch: base)
     }
 
     // MARK: Status

@@ -47,6 +47,7 @@ struct ChatContextBars: View {
             if let worktree = session.worktree {
                 worktreeBar(worktree)
             }
+            AutoWorktreeBar(session: session)
         }
     }
 

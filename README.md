@@ -762,6 +762,25 @@ Tick **Auto-merge** on the bar and every turn or goal that finishes merges the b
 itself — fast-forward when possible, otherwise a merge commit — under the same rules; a conflict is aborted
 and reported in the chat. Nothing is forced or pushed.
 
+**Use worktree** works the way Claude Code does: tick the box above the composer of a new code chat (or
+**New Chat ▾ ▸ Use Worktrees for New Code Chats**) and every new code chat in that repository gets its own
+worktree, with nothing to name. It's made when you send the first message, on a branch named after it —
+"Fix the login bug" becomes `vision/fix-login-bug` (`-2`, `-3`… when that's taken) in
+`<repo>-worktrees/fix-login-bug` — while a "Creating worktree…" line shows above the box. Then the chat
+moves in: the worktree bar, **Finish…**, the sidebar's branch icon and the VS Code layout's status bar all
+treat it like any other worktree chat. Chats running side by side each have their own, so they never edit
+the same files. The box only shows in a git repository, is remembered per repository (a project opened at
+one of its own worktrees shares it), is off until you turn it on, and only matters before a chat's first
+message; a chat that began in your checkout stays there. Uncommitted changes in your checkout don't stop
+it (the worktree is cut from the last commit). When git can't make one — a detached HEAD, a repository
+with no commits — the message waits above the box with the reason: **Send in My Checkout**, **Try Again**,
+or **Edit Message** to take it back. It never runs anywhere you didn't choose.
+
+With **Settings ▸ General ▸ Clean up a worktree when its chat is archived** (on by default), a worktree
+chat's sidebar menu offers **Archive** beside **Finish Worktree…**: the worktree and branch go with it when
+they hold nothing that isn't on the base branch. Anything unmerged is never removed — Finish… opens
+instead.
+
 **+ ▸ Add Folder to This Chat…** (⌘⇧O) lets one chat work across another folder: its instruction files
 load and it's inside the permission boundary, for that chat only.
 
@@ -1129,7 +1148,7 @@ VisionHarnessCore/         the harness. No AppKit, no SwiftUI — headlessly tes
   AWS/                     SigV4, event streams, the AWS CLI (run, sign in, install), Bedrock setup
   Bedrock/                 the Converse client, its request mapping and per-model table
   Guardian/                people, local models, uploads, AI Coders, boards, chat streaming
-  Worktree/                a chat's own git worktree: create, status, merge, clean up, discard
+  Worktree/                a chat's own git worktree: create, status, merge, clean up, discard; "Use worktree" names
   AgentTools.swift         create_skill, schedule_task, list_scheduled_tasks, cancel_scheduled_task
   BackupImport.swift       restore a backup into this install
   Permissions.swift        presets, path containment (multi-root), shell gating
@@ -1172,6 +1191,7 @@ VisionMacApp/              SwiftUI
   ModelPicker.swift        the searchable model picker shared by toolbar and composer
   SidebarView.swift        New Chat, search, chats by project or by recency, Agent threads
   ChatBars.swift           the folder and worktree bars, the finish sheet, the archive browser
+  AutoWorktreeSupport.swift  "Use worktree": the per-repository choice, "Creating worktree…", archive clean-up
   ChatArchive.swift        chats kept on disk after they leave the sidebar
   SendToGuardian.swift     send a chat to Guardian; the backup import sheet
   ModelRoutesSettings.swift  Settings › AI Models: a row per route (on, primary, subagent, backup, private)
