@@ -111,8 +111,8 @@ struct SidebarView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(config.sidebarByRecent ? "Chats newest first — click to group them under their projects"
-                                     : "Chats grouped under their projects — click to list them newest first")
+        .help(config.sidebarByRecent ? "Chats newest first — or group them under their projects"
+                                     : "Chats grouped under their projects — or list them newest first")
         .accessibilityLabel("Show chats by project or most recent")
     }
 
@@ -542,12 +542,19 @@ private struct SessionRow: View, Equatable {
                 .buttonStyle(.plain)
                 .foregroundStyle(Theme.errorTint)
                 .help("Stop this agent")
+                .accessibilityLabel("Stop this agent")
             }
         }
         .padding(.vertical, 2)
         .padding(.leading, session.isAgent || showProject ? 0 : SidebarLayout.treeIndent)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
+        // VoiceOver can't hover: the stop is an action of the row while the chat works.
+        .accessibilityActions {
+            if session.running {
+                Button("Stop this agent") { model.transport.stopSession(session.id) }
+            }
+        }
         .help(startedHelp)
     }
 

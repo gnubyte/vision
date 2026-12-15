@@ -464,8 +464,16 @@ public final class AppTransport {
                 let loaded = await Task.detached(priority: .utility) { LoadedProject.load(url, extras: extras) }.value
                 guard let self else { return }
                 if loaded != self.loadedProjects[key] { self.loadedProjects[key] = loaded }
-                guard generation == self.adoptionGeneration, loaded != cached else { return }
-                self.apply(loaded, extras: extras, changed: true)
+                guard loaded != cached else { return }
+                if generation == self.adoptionGeneration {
+                    self.apply(loaded, extras: extras, changed: true)
+                } else {
+                    // Another project was opened meanwhile, so this one isn't applied, but engines built while the
+                    // stale copy was current still carry its instructions; the next adoption of this project finds
+                    // the fresh copy cached (equal, so no rebuild then). Let them be made again now.
+                    self.engines.removeAll()
+                    self.systemPrompts.removeAll()
+                }
             }
         } else {
             let loaded = LoadedProject.load(url, extras: extras)
@@ -1233,6 +1241,8 @@ public final class AppTransport {
         var kept = Array(recentlyOpened.prefix(Self.openedChatsKept))
         for id in recentlyOpened.dropFirst(Self.openedChatsKept) {
             guard let old = sessions.first(where: { $0.id == id }) else { continue }
+            // Nothing in memory (and none on its way): nothing to let go, and nothing to keep track of.
+            if !old.loaded, !hydrating.contains(id) { continue }
             // One that can't go yet (working, waiting on the user) is tried again next time.
             if !releaseTimeline(old) { kept.append(id) }
         }
