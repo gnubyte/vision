@@ -25,14 +25,23 @@ struct AutomationsView: View {
         return Automation(name: "", prompt: "", schedule: .once(at: when))
     }
 
-    private var store: AutomationStore { model.automations.currentStore() }
-    private var upcoming: [(date: Date, automation: Automation)] {
-        model.automations.upcoming(now: .now, perAutomation: 10, total: 200)
+    /// (Reading the revision is what makes this screen follow changes: the scheduler itself isn't observable.)
+    private var store: AutomationStore {
+        _ = model.automationsRevision
+        return model.automations.currentStore()
+    }
+    private var upcomingRuns: [(date: Date, automation: Automation)] {
+        _ = model.automationsRevision
+        return model.automations.upcoming(now: .now, perAutomation: 10, total: 200)
     }
 
     var body: some View {
+        // Worked out once per pass and handed down: the calendar, the agenda and the subtitle each used to expand
+        // every schedule's next runs again.
+        let store = store
+        let upcoming = upcomingRuns
         VStack(spacing: 0) {
-            header
+            header(store: store, upcoming: upcoming)
             Divider()
             HSplitView {
                 // Left: the calendar and the next runs.
@@ -64,7 +73,7 @@ struct AutomationsView: View {
                 .frame(minWidth: 360, maxWidth: .infinity)
             }
         }
-        .background(.background)
+        .background(Theme.canvas)
         .sheet(isPresented: $isAdding) {
             AutomationEditor(existing: nil) { draft in
                 model.saveAutomation(draft)
@@ -83,32 +92,28 @@ struct AutomationsView: View {
         }
     }
 
-    private var header: some View {
+    private func header(store: AutomationStore, upcoming: [(date: Date, automation: Automation)]) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "clock.badge.checkmark").foregroundStyle(.tint)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Automations").font(.system(size: 14, weight: .semibold))
-                Text(subtitle).font(.system(size: 10)).foregroundStyle(.secondary)
+                Text(Self.subtitle(store: store, upcoming: upcoming)).font(Theme.metaFont).foregroundStyle(.secondary)
             }
             Spacer()
             if !model.transport.runningAutomations.isEmpty {
                 ProgressView().controlSize(.small)
                 Text("\(model.transport.runningAutomations.count) running")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .font(Theme.metaFont).foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
 
-    private var subtitle: String {
+    private static func subtitle(store: AutomationStore, upcoming: [(date: Date, automation: Automation)]) -> String {
         let enabled = store.automations.filter(\.enabled).count
-        let next = upcoming.first
-        if let next {
-            let f = DateFormatter()
-            f.dateStyle = .none
-            f.timeStyle = .short
-            return "\(enabled) scheduled — next: “\(next.automation.name)” at \(f.string(from: next.date))"
+        if let next = upcoming.first {
+            return "\(enabled) scheduled — next: “\(next.automation.name)” at \(AutomationFormat.time.string(from: next.date))"
         }
         return enabled == 0 ? "Nothing scheduled" : "\(enabled) scheduled"
     }
@@ -131,6 +136,7 @@ struct AutomationsView: View {
     }
 
     private func exportOpenClaw() {
+        let store = store
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "jobs.json"
         panel.message = "Export as an OpenClaw jobs.json (compatible with OpenClaw's cron)"
@@ -231,11 +237,7 @@ private struct CalendarHeaderView: View {
         .padding(.vertical, 8)
     }
 
-    private var monthTitle: String {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMMM y")
-        return f.string(from: month)
-    }
+    private var monthTitle: String { AutomationFormat.month.string(from: month) }
 
     private func shift(_ months: Int) {
         var cal = Calendar.current
@@ -252,30 +254,27 @@ private struct AutomationCalendar: View {
     let store: AutomationStore
     @Binding var selectedDay: Date?
 
-    private var counts: [String: Int] {
-        var out: [String: Int] = [:]
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        for entry in upcoming where Calendar.current.isDate(entry.date, equalTo: month, toGranularity: .month) {
-            out[f.string(from: entry.date), default: 0] += 1
+    /// Runs per day of this month (the 1st is 1).
+    private var counts: [Int: Int] {
+        let calendar = Calendar.current
+        var out: [Int: Int] = [:]
+        for entry in upcoming where calendar.isDate(entry.date, equalTo: month, toGranularity: .month) {
+            out[calendar.component(.day, from: entry.date), default: 0] += 1
         }
         return out
     }
 
     private var dayCells: [DayCell] {
-        var cal = Calendar.current
-        cal.timeZone = .current
+        let cal = Calendar.current
         let components = cal.dateComponents([.year, .month], from: month)
         guard let first = cal.date(from: components) else { return [] }
         let daysInMonth = cal.range(of: .day, in: .month, for: first)?.count ?? 30
-        // Weekday of the 1st (Mon-first grid), 0 = Monday.
-        let leading = (cal.component(.weekday, from: first) + 5) % 7
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM"
-        let prefix = f.string(from: first)
-        var cells: [DayCell] = (0..<leading).map { DayCell(id: $0, day: nil, key: "") }
+        // Blank cells before the 1st, counted from the first day of the week where the user lives.
+        let leading = AutomationFormat.leadingBlanks(weekdayOfFirst: cal.component(.weekday, from: first),
+                                                     firstWeekday: cal.firstWeekday)
+        var cells: [DayCell] = (0..<leading).map { DayCell(id: $0, day: nil) }
         for day in 1...daysInMonth {
-            cells.append(DayCell(id: leading + day - 1, day: day, key: String(format: "%@-%02d", prefix, day)))
+            cells.append(DayCell(id: leading + day - 1, day: day))
         }
         return cells
     }
@@ -287,15 +286,22 @@ private struct AutomationCalendar: View {
     struct DayCell: Identifiable {
         let id: Int
         let day: Int?
-        let key: String
     }
 
     var body: some View {
+        // Each worked out once for the grid (they were properties read again by every one of its cells).
+        let counts = counts
+        let calendar = Calendar.current
+        let today: Int? = calendar.isDate(.now, equalTo: month, toGranularity: .month)
+            ? calendar.component(.day, from: .now) : nil
+        let selected: Int? = selectedDay.flatMap { day in
+            calendar.isDate(day, equalTo: month, toGranularity: .month) ? calendar.component(.day, from: day) : nil
+        }
         VStack(spacing: 2) {
             HStack(spacing: 2) {
-                ForEach(["M", "T", "W", "T", "F", "S", "S"], id: \.self) { weekday in
+                ForEach(Array(AutomationFormat.weekdaySymbols(calendar).enumerated()), id: \.offset) { _, weekday in
                     Text(weekday)
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity)
                 }
@@ -303,25 +309,24 @@ private struct AutomationCalendar: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 7), spacing: 2) {
                 ForEach(dayCells) { cell in
                     if let day = cell.day {
-                        let count = counts[cell.key] ?? 0
-                        let isToday = Calendar.current.isDateInToday(
-                            Calendar.current.date(bySetting: .day, value: day, of: month) ?? month)
+                        let count = counts[day] ?? 0
+                        let isToday = day == today
                         VStack(spacing: 2) {
                             Text("\(day)")
                                 .font(.system(size: 10).monospacedDigit())
-                                .foregroundStyle(isToday ? Color.accentColor : Color.primary)
+                                .foregroundStyle(isToday ? Theme.accent : Color.primary)
                             Circle()
-                                .fill(count > 0 ? Color.accentColor : .clear)
+                                .fill(count > 0 ? Theme.accent : .clear)
                                 .frame(width: count > 2 ? 7 : 5, height: count > 2 ? 7 : 5)
                                 .opacity(count > 0 ? 1 : 0)
                         }
                         .frame(minHeight: 30)
                         .frame(maxWidth: .infinity)
-                        .background(isToday ? Color.accentColor.opacity(0.10) : .clear,
+                        .background(isToday ? Theme.accent.opacity(0.10) : .clear,
                                     in: RoundedRectangle(cornerRadius: 5))
                         .overlay {
-                            if let selectedDay, Calendar.current.isDate(selectedDay, inSameDayAs: date(of: day)) {
-                                RoundedRectangle(cornerRadius: 5).strokeBorder(Color.accentColor, lineWidth: 1.5)
+                            if day == selected {
+                                RoundedRectangle(cornerRadius: 5).strokeBorder(Theme.accent, lineWidth: 1.5)
                             }
                         }
                         .contentShape(Rectangle())
@@ -429,7 +434,7 @@ private struct AutomationList: View {
                                 .onTapGesture { selectedID = automation.id }
                                 .contextMenu {
                                     Button("Edit…") { onEdit(automation) }
-                                    Button("Run now") { onRunNow(automation.id) }
+                                    Button("Run Now") { onRunNow(automation.id) }
                                     Button(automation.enabled ? "Disable" : "Enable") { onToggle(automation.id) }
                                     Divider()
                                     Button("Delete", role: .destructive) { onDelete(automation.id) }
@@ -460,21 +465,22 @@ private struct AutomationRow: View {
         HStack(spacing: 8) {
             Image(systemName: automation.enabled ? "clock.badge.checkmark" : "clock.badge.xmark")
                 .font(.system(size: 11))
-                .foregroundStyle(automation.enabled ? Color.accentColor : Color.secondary)
+                .foregroundStyle(automation.enabled ? Theme.accent : Color.secondary)
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 1) {
                 Text(automation.name).font(.system(size: 12)).lineLimit(1)
                 HStack(spacing: 5) {
                     Text(automation.schedule.label)
-                        .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
+                        .foregroundStyle(.secondary).lineLimit(1)
                     if automation.runCount > 0 {
-                        Text("· ran \(automation.runCount)×").font(.system(size: 9)).foregroundStyle(.tertiary)
+                        Text("· ran \(automation.runCount)×").foregroundStyle(.tertiary)
                         if let status = automation.lastStatus {
-                            let tint: Color = status == "complete" ? .green : (status == "failed" ? .red : .secondary)
-                            Text("· \(status)").font(.system(size: 9)).foregroundStyle(tint)
+                            let tint: Color = status == "complete" ? Theme.successTint : (status == "failed" ? Theme.errorTint : .secondary)
+                            Text("· \(status)").foregroundStyle(tint)
                         }
                     }
                 }
+                .font(.system(size: 10))
             }
             Spacer()
             if automation.lastRunAt != nil && !automation.enabled && automation.isOnceDone {
@@ -483,8 +489,8 @@ private struct AutomationRow: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(selected ? Color.accentColor.opacity(0.14) : .clear,
-                    in: RoundedRectangle(cornerRadius: 7))
+        .background(selected ? Theme.accent.opacity(0.14) : .clear,
+                    in: RoundedRectangle(cornerRadius: Theme.corner))
         .contentShape(Rectangle())
     }
 }
@@ -504,35 +510,45 @@ private struct AutomationDetail: View {
                 Text(automation.name).font(.system(size: 12, weight: .semibold)).lineLimit(1)
                 Spacer()
                 Button("Edit", action: onEdit).controlSize(.small)
-                Button(automation.enabled ? "Disable" : "Enable", action: onToggle).controlSize(.small)
-                Button("Run now", action: onRunNow).controlSize(.small)
-                Button { onDelete() } label: { Image(systemName: "trash") }
-                    .controlSize(.small).foregroundStyle(.red)
+                // The rest one click further: four buttons crowded the name at the narrowest width.
+                Menu {
+                    Button("Run Now", action: onRunNow)
+                    Button(automation.enabled ? "Disable" : "Enable", action: onToggle)
+                    Divider()
+                    Button("Delete", role: .destructive, action: onDelete)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Run now, disable or delete")
             }
-            Text(automation.schedule.label).font(.system(size: 10)).foregroundStyle(.secondary)
+            Text(automation.schedule.label).font(.system(size: 11)).foregroundStyle(.secondary)
             if let project = automation.projectPath {
                 Label(URL(fileURLWithPath: project).lastPathComponent, systemImage: "folder")
-                    .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    .font(.system(size: 11)).foregroundStyle(.tertiary)
             }
             if !automation.prompt.isEmpty {
-                Text(automation.prompt).font(.system(size: 10)).foregroundStyle(.secondary)
+                Text(automation.prompt).font(.system(size: 11)).foregroundStyle(.secondary)
                     .lineLimit(3)
             }
             if !automation.history.isEmpty {
-                Button(showHistory ? "Hide history" : "History (\(automation.history.count))") {
+                Button(showHistory ? "Hide History" : "History (\(automation.history.count))") {
                     showHistory.toggle()
                 }
                 .controlSize(.small).buttonStyle(.plain).foregroundStyle(.tint)
                 if showHistory {
                     ForEach(Array(automation.history.suffix(8).enumerated().reversed()), id: \.offset) { _, run in
                         HStack(spacing: 6) {
-                            Text(Automation.when(run.at)).font(.system(size: 9).monospacedDigit())
+                            Text(Automation.when(run.at)).monospacedDigit()
                                 .foregroundStyle(.tertiary).frame(width: 100, alignment: .leading)
-                            let tint: Color = run.status == "complete" ? .green : (run.status == "failed" ? .red : .secondary)
-                            Text(run.status).font(.system(size: 9)).foregroundStyle(tint)
-                            if let d = run.duration { Text("· \(d.formattedDuration)").font(.system(size: 9)).foregroundStyle(.tertiary) }
-                            if let detail = run.detail { Text("· \(detail)").font(.system(size: 9)).foregroundStyle(.tertiary).lineLimit(1) }
+                            let tint: Color = run.status == "complete" ? Theme.successTint : (run.status == "failed" ? Theme.errorTint : .secondary)
+                            Text(run.status).foregroundStyle(tint)
+                            if let d = run.duration { Text("· \(d.formattedDuration)").foregroundStyle(.tertiary) }
+                            if let detail = run.detail { Text("· \(detail)").foregroundStyle(.tertiary).lineLimit(1) }
                         }
+                        .font(.system(size: 10))
                     }
                 }
             }
@@ -592,7 +608,7 @@ struct AutomationEditor: View {
                         .lineLimit(1)
                 }
                 Text("minute · hour · day-of-month · month · day-of-week  —  e.g. “30 8 * * 1-5” = weekdays at 08:30")
-                    .font(.system(size: 9)).foregroundStyle(.tertiary)
+                    .font(.system(size: 10)).foregroundStyle(.tertiary)
             case 1:
                 Stepper(value: $intervalMinutes, in: 1...10_080) {
                     Text("Every \(intervalMinutes) minute\(intervalMinutes == 1 ? "" : "s")")
@@ -729,16 +745,55 @@ struct AutomationEditor: View {
 
 extension Automation {
     /// "Wed 14:32" (this week) / "Nov 12 14:32".
+    @MainActor
     static func when(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = Calendar.current.isDate(date, equalTo: .now.addingTimeInterval(86400 * 6), toGranularity: .weekOfYear)
-            ? "EEE HH:mm" : "MMM d HH:mm"
-        return f.string(from: date)
+        let thisWeek = Calendar.current.isDate(date, equalTo: .now.addingTimeInterval(86400 * 6), toGranularity: .weekOfYear)
+        return (thisWeek ? AutomationFormat.weekdayTime : AutomationFormat.dayTime).string(from: date)
     }
 
     /// A `.once` automation whose moment has passed.
     var isOnceDone: Bool {
         if case .once(let at) = schedule { return at <= .now }
         return false
+    }
+}
+
+/// The Automations screen's formatters, made once (each used to be made again per call: per row, per calendar
+/// cell, per pass), and its calendar arithmetic.
+@MainActor
+enum AutomationFormat {
+    static let time: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .none
+        f.timeStyle = .short
+        return f
+    }()
+    static let month: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("MMMM y")
+        return f
+    }()
+    static let weekdayTime: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "EEE HH:mm"
+        return f
+    }()
+    static let dayTime: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d HH:mm"
+        return f
+    }()
+
+    /// The weekday initials across the top of the grid, starting on `calendar`'s first day of the week.
+    static func weekdaySymbols(_ calendar: Calendar) -> [String] {
+        let symbols = calendar.veryShortWeekdaySymbols
+        guard symbols.count == 7 else { return ["M", "T", "W", "T", "F", "S", "S"] }
+        let start = (calendar.firstWeekday - 1) % 7
+        return Array(symbols[start...] + symbols[..<start])
+    }
+
+    /// Blank cells before the 1st: `weekdayOfFirst` and `firstWeekday` count 1 = Sunday … 7 = Saturday.
+    nonisolated static func leadingBlanks(weekdayOfFirst: Int, firstWeekday: Int) -> Int {
+        ((weekdayOfFirst - firstWeekday) % 7 + 7) % 7
     }
 }

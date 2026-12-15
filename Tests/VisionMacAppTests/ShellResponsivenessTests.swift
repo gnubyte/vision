@@ -247,6 +247,22 @@ final class ShellResponsivenessTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(TaskQueue.self, from: Data(contentsOf: file)).tasks.count, 4)
     }
 
+    // MARK: The automations calendar
+
+    func testCalendarStartsTheWeekWhereTheUserDoes() {
+        // A month starting on a Wednesday (weekday 4).
+        XCTAssertEqual(AutomationFormat.leadingBlanks(weekdayOfFirst: 4, firstWeekday: 2), 2, "Monday-first")
+        XCTAssertEqual(AutomationFormat.leadingBlanks(weekdayOfFirst: 4, firstWeekday: 1), 3, "Sunday-first")
+        XCTAssertEqual(AutomationFormat.leadingBlanks(weekdayOfFirst: 1, firstWeekday: 2), 6, "a Sunday 1st, Monday-first")
+        var sundayFirst = Calendar(identifier: .gregorian)
+        sundayFirst.locale = Locale(identifier: "en_US")
+        sundayFirst.firstWeekday = 1
+        XCTAssertEqual(AutomationFormat.weekdaySymbols(sundayFirst), ["S", "M", "T", "W", "T", "F", "S"])
+        var mondayFirst = sundayFirst
+        mondayFirst.firstWeekday = 2
+        XCTAssertEqual(AutomationFormat.weekdaySymbols(mondayFirst), ["M", "T", "W", "T", "F", "S", "S"])
+    }
+
     private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() {

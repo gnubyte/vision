@@ -122,6 +122,11 @@ final class AppModel {
     /// Scheduled automations: the pure engine, its persisted store, and the
     /// app-side tick that turns due schedules into runs.
     let automations = AutomationScheduler()
+    /// Bumped whenever the automations change (added, edited, toggled, deleted, imported, a run recorded or
+    /// started): the scheduler is a locked class views can't observe, so the Automations screen reads this to know
+    /// when to look again.
+    private(set) var automationsRevision = 0
+    private func automationsChanged() { automationsRevision &+= 1 }
     private var automationFile: URL {
         AppPaths.support.appendingPathComponent("automations.json")
     }
@@ -223,6 +228,7 @@ final class AppModel {
                 self.automations.recordRun(id: id, status: status, duration: duration,
                                            sessionID: sessionID, detail: detail)
                 self.persistAutomations()
+                self.automationsChanged()
             }
         }
         loadAutomations()
@@ -486,6 +492,7 @@ final class AppModel {
             guard !transport.runningAutomations.contains(automation.id) else { continue }
             transport.runAutomation(automation)
         }
+        automationsChanged()
     }
 
     /// Add or update an automation (UI), persisting the store.
@@ -494,6 +501,7 @@ final class AppModel {
         if store.automation(id: automation.id) != nil { store.update(automation) } else { store.add(automation) }
         automations.replaceStore(store)
         persistAutomations()
+        automationsChanged()
     }
 
     func deleteAutomation(id: String) {
@@ -501,6 +509,7 @@ final class AppModel {
         store.remove(id: id)
         automations.replaceStore(store)
         persistAutomations()
+        automationsChanged()
     }
 
     func toggleAutomation(id: String) {
@@ -508,11 +517,13 @@ final class AppModel {
         store.toggle(id: id)
         automations.replaceStore(store)
         persistAutomations()
+        automationsChanged()
     }
 
     func runAutomationNow(_ id: String) {
         guard let automation = automations.currentStore().automation(id: id) else { return }
         transport.runAutomation(automation)
+        automationsChanged()
     }
 
     /// Import OpenClaw's scheduled tasks (jobs.json) into the harness library.
@@ -526,6 +537,7 @@ final class AppModel {
         }
         automations.replaceStore(store)
         persistAutomations()
+        automationsChanged()
         return jobs.count
     }
 

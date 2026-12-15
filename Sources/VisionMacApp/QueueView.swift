@@ -149,7 +149,7 @@ struct QueueHeaderView: View {
             Spacer()
             Button(action: onAdd) { Image(systemName: "plus") }
                 .help("Add a task")
-            Button(action: onLog) { Image(systemName: "text.bubble") }
+            Button(action: onLog) { Image(systemName: "doc.text.magnifyingglass") }
                 .help("View the queue log")
             if running {
                 Button(action: onStop) { Label("Stop", systemImage: "stop.fill") }
@@ -179,7 +179,7 @@ struct QueueEmptyView: View {
             Text("Queue up work — one per item. Press ▶ and the harness runs them autonomously, one after another, all week if it has to.")
                 .font(.system(size: 11)).foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center).padding(.horizontal, 18)
-            Button("Add the first task", action: onAdd).controlSize(.small)
+            Button("Add the First Task", action: onAdd).controlSize(.small)
             Spacer()
         }
     }
@@ -259,8 +259,8 @@ private struct TaskRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .background(selected ? Color.accentColor.opacity(0.14) : .clear,
-                    in: RoundedRectangle(cornerRadius: 7))
+        .background(selected ? Theme.accent.opacity(0.14) : .clear,
+                    in: RoundedRectangle(cornerRadius: Theme.corner))
     }
 
     @ViewBuilder
@@ -287,7 +287,7 @@ private struct TaskRow: View {
                 Text("skipped")
             }
         }
-        .font(.system(size: 9))
+        .font(.system(size: 10))
         .foregroundStyle(.tertiary)
     }
 
@@ -303,7 +303,7 @@ private struct TaskRow: View {
     }
     private var color: Color {
         switch task.status {
-        case .running: .accentColor
+        case .running: Theme.accent
         case .complete: .green
         case .blocked: .orange
         case .failed: .red
@@ -495,7 +495,7 @@ private struct TaskActionBar: View {
     var body: some View {
         HStack(spacing: 6) {
             if task.sessionID != nil {
-                Button("Open chat", action: onOpenChat).controlSize(.small)
+                Button("Open Chat", action: onOpenChat).controlSize(.small)
             }
             if task.status == .blocked || task.status == .failed || task.status == .skipped {
                 Button(action: onResume) { Label("Resume", systemImage: "arrow.clockwise") }

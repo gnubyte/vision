@@ -89,8 +89,9 @@ public final class AppTransport {
     @ObservationIgnored private var autoNamed: Set<String> = []
     /// Per-chat unsent prompt drafts, persisted as the user types.
     @ObservationIgnored private let draftsDirectory: URL
-    /// Automations currently running (by id), so two ticks never double-run.
-    @ObservationIgnored public private(set) var runningAutomations: Set<String> = []
+    /// Automations currently running (by id), so two ticks never double-run. Observed: the Automations screen
+    /// shows how many are running (it changes only when a run starts or ends).
+    public private(set) var runningAutomations: Set<String> = []
     /// How engines retry model calls that fail transiently (tests shorten it).
     @ObservationIgnored var retryPolicy: RetryPolicy = .standard
     /// Pause before re-running a goal round that failed on an error, by how
