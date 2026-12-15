@@ -48,6 +48,8 @@ public final class EditorBuffer: Identifiable {
     /// What the editor gives us for the current text when edits are pending (see `text`).
     @ObservationIgnored private var pendingText: (() -> String?)?
     @ObservationIgnored private var takingEditorText = false
+    /// Bumped per asynchronous disk read, so a slow read never lands after a newer one.
+    @ObservationIgnored private var diskReadGeneration = 0
 
     public nonisolated var id: String { url.path }
     public nonisolated var name: String { url.lastPathComponent }
@@ -130,10 +132,12 @@ public final class EditorBuffer: Identifiable {
     /// `externalChangeDetected`, with the file read off the main actor.
     public func externalChangeDetectedAsync() async {
         let url = url
+        diskReadGeneration &+= 1
+        let generation = diskReadGeneration
         let contents = await Task.detached(priority: .utility) {
             try? String(contentsOf: url, encoding: .utf8)
         }.value
-        guard let contents else { return }
+        guard let contents, generation == diskReadGeneration else { return }
         applyExternalContents(contents)
     }
 

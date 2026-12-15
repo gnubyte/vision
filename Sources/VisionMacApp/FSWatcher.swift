@@ -19,7 +19,11 @@ final class FSWatcher: @unchecked Sendable {
     /// `queue` after the stream is gone, so it outlives any callback already running.
     private final class HandlerBox: @unchecked Sendable {
         let handler: @Sendable ([URL]) -> Void
-        init(_ handler: @escaping @Sendable ([URL]) -> Void) { self.handler = handler }
+        let rootPath: String
+        init(_ handler: @escaping @Sendable ([URL]) -> Void, rootPath: String) {
+            self.handler = handler
+            self.rootPath = rootPath
+        }
     }
     private var box: Unmanaged<HandlerBox>?
 
@@ -34,7 +38,7 @@ final class FSWatcher: @unchecked Sendable {
     deinit { stop() }
 
     private func start() {
-        let box = Unmanaged.passRetained(HandlerBox(handler))
+        let box = Unmanaged.passRetained(HandlerBox(handler, rootPath: root.path))
         var context = FSEventStreamContext(
             version: 0,
             info: box.toOpaque(),
@@ -45,10 +49,19 @@ final class FSWatcher: @unchecked Sendable {
 
         let callback: FSEventStreamCallback = { _, info, count, eventPaths, _, _ in
             guard let info else { return }
-            let handler = Unmanaged<HandlerBox>.fromOpaque(info).takeUnretainedValue().handler
+            let box = Unmanaged<HandlerBox>.fromOpaque(info).takeUnretainedValue()
+            let handler = box.handler
             // `kFSEventStreamCreateFlagUseCFTypes` makes this a CFArray of CFString.
             guard let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] else { return }
-            let urls = paths.prefix(count).map { URL(fileURLWithPath: $0) }
+            // Drop noise (a build writes thousands of paths under .build) and duplicates here, on the watcher's
+            // queue, and only wake the main thread when something worth showing is left.
+            var seen = Set<String>()
+            var urls: [URL] = []
+            for path in paths.prefix(count) {
+                let relative = path.hasPrefix(box.rootPath + "/") ? String(path.dropFirst(box.rootPath.count)) : path
+                guard !FileFilter.isNoise(path: relative), seen.insert(path).inserted else { continue }
+                urls.append(URL(fileURLWithPath: path))
+            }
             guard !urls.isEmpty else { return }
             DispatchQueue.main.async { handler(urls) }
         }
@@ -110,11 +123,21 @@ enum FileFilter {
 
     /// Anything under an ignored directory is noise for reload purposes too.
     static func isNoise(_ url: URL) -> Bool {
-        for component in url.pathComponents {
-            if ignoredDirectories.contains(component) || ignoredFiles.contains(component) { return true }
+        isNoise(path: url.path)
+    }
+
+    /// `isNoise` on a path string, by substring search (splitting into components allocated for every path of every
+    /// event).
+    static func isNoise(path: String) -> Bool {
+        for name in noiseNames {
+            if path.contains("/\(name)/") || path.hasSuffix("/\(name)") || path == name || path.hasPrefix("\(name)/") {
+                return true
+            }
         }
         return false
     }
+
+    private static let noiseNames: [String] = Array(ignoredDirectories) + Array(ignoredFiles)
 
     /// Extensions the editor will open as text. Anything else opens in Finder.
     static let textExtensions: Set<String> = [
