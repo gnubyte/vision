@@ -22,23 +22,23 @@ struct VaultView: View {
     @State private var choosingKeeperFile = false
     @State private var keeperFile: KeeperImportFile?
 
+    /// Every entry, sorted, with its search text — read once per change to the vault, not several times per render.
+    @State private var all: [VaultEntry] = []
+    @State private var haystacks: [String: String] = [:]
+    /// The entries the search matches, filtered after a pause in the typing.
+    @State private var entries: [VaultEntry] = []
+
     private var vault: CredentialVault { model.transport.vault }
     private var revision: Int { model.transport.vaultRevision }
 
-    private var entries: [VaultEntry] {
-        _ = revision
-        return vault.search(query)
-    }
-
     private var selected: VaultEntry? {
-        _ = revision
         guard let selectedID else { return nil }
-        return vault.all.first { $0.id == selectedID }
+        return all.first { $0.id == selectedID }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            VaultHeader(count: vault.all.count, unlocked: unlocked, query: $query,
+            VaultHeader(count: all.count, unlocked: unlocked, query: $query,
                         onAdd: { adding = true; selectedID = nil },
                         onImport: { choosingKeeperFile = true },
                         onLock: { unlocked = false })
@@ -62,26 +62,31 @@ struct VaultView: View {
                                     onExtrasChange: { model.transport.vaultDidChange() })
                             .id(entry.id)
                     } else {
-                        VaultEmptyDetail(isEmpty: vault.all.isEmpty) { adding = true }
+                        VaultEmptyDetail(isEmpty: all.isEmpty) { adding = true }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if let error {
-                Text(error).font(.system(size: 11)).foregroundStyle(.red)
+                Text(error).font(Theme.metaFont).foregroundStyle(Theme.errorTint)
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             Divider()
-            HStack {
+            SheetFooter(done: { dismiss() }) {
                 Text("Values are encrypted in your macOS Keychain. The agent writes {{vault:NAME}} and never sees them.")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                    .font(.caption2).foregroundStyle(.secondary)
             }
-            .padding(12)
         }
         .frame(width: 820, height: 560)
+        .onAppear { refresh() }
+        .onChange(of: revision) { _, _ in refresh() }
+        .task(id: query) {
+            // After a pause in the typing (clearing the search filters at once).
+            guard !query.isEmpty else { return applyFilter() }
+            try? await Task.sleep(for: .milliseconds(120))
+            if !Task.isCancelled { applyFilter() }
+        }
         .fileImporter(isPresented: $choosingKeeperFile, allowedContentTypes: [.json, .commaSeparatedText]) { result in
             if case .success(let url) = result { keeperFile = KeeperImportFile(url: url) }
         }
@@ -92,6 +97,22 @@ struct VaultView: View {
                 model.transport.vaultDidChange()
             }
         }
+    }
+
+    /// Read the vault's entries again (it changed, or the sheet opened).
+    private func refresh() {
+        all = vault.all
+        haystacks = Dictionary(all.map { ($0.id, $0.haystack) }, uniquingKeysWith: { first, _ in first })
+        applyFilter()
+    }
+
+    private func applyFilter() {
+        let words = CredentialVault.searchWords(query)
+        let found = words.isEmpty ? all : all.filter { entry in
+            let haystack = haystacks[entry.id] ?? entry.haystack
+            return words.allSatisfy { haystack.contains($0) }
+        }
+        if found != entries { entries = found }
     }
 
     private func save(new entry: VaultEntry, value: String) {
@@ -167,8 +188,7 @@ private struct VaultHeader: View {
             Label("Credentials Vault", systemImage: "key.horizontal.fill").font(.headline)
             Text("\(count) credential\(count == 1 ? "" : "s")").font(.caption).foregroundStyle(.secondary)
             Spacer()
-            TextField("Search name, service, tag…", text: $query)
-                .textFieldStyle(.roundedBorder)
+            SearchField(text: $query, prompt: "Search name, service, tag…")
                 .frame(width: 220)
             if unlocked {
                 Button(action: onLock) { Image(systemName: "lock.open") }
@@ -203,7 +223,7 @@ private struct VaultList: View {
             LazyVStack(alignment: .leading, spacing: 2) {
                 if entries.isEmpty {
                     Text(query.isEmpty ? "No credentials yet." : "Nothing matches “\(query)”.")
-                        .font(.system(size: 11)).foregroundStyle(.tertiary).padding(10)
+                        .font(Theme.metaFont).foregroundStyle(.tertiary).padding(10)
                 }
                 ForEach(entries) { entry in
                     Button { onSelect(entry.id) } label: { VaultRow(entry: entry, selected: entry.id == selectedID) }
@@ -225,7 +245,7 @@ private struct VaultRow: View {
             Image(systemName: icon).foregroundStyle(.secondary).frame(width: 16)
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.name).font(Theme.mono(12)).lineLimit(1)
-                Text(subtitle).font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1)
+                Text(subtitle).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
             }
             Spacer()
             if entry.hasOneTimeCode {
@@ -235,7 +255,7 @@ private struct VaultRow: View {
             }
             if entry.access != .allowed {
                 Image(systemName: entry.access == .never ? "hand.raised.fill" : "questionmark.circle")
-                    .font(.system(size: 10)).foregroundStyle(.orange)
+                    .font(.caption2).foregroundStyle(Theme.noticeTint)
                     .help(entry.access.label)
             }
         }
@@ -271,7 +291,7 @@ private struct VaultEmptyDetail: View {
             Text(isEmpty ? "Keep API keys, tokens and passwords here." : "Select a credential.")
                 .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
             Text("The agent finds them with vault_search and uses them as {{vault:NAME}} — in a shell command, a .env file, a request header — without ever seeing the value. Skills can refer to them the same way.")
-                .font(.system(size: 11)).foregroundStyle(.tertiary)
+                .font(Theme.metaFont).foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center).padding(.horizontal, 40)
             if isEmpty { Button("Add a credential", action: onAdd).buttonStyle(.borderedProminent) }
         }

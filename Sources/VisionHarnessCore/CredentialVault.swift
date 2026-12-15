@@ -128,8 +128,8 @@ public struct VaultEntry: Codable, Identifiable, Hashable, Sendable {
     /// The placeholder the agent writes to use this credential.
     public var placeholder: String { "{{vault:\(name)}}" }
 
-    /// Every word a search can match.
-    var haystack: String {
+    /// Every word a search can match, lowercased.
+    public var haystack: String {
         ([name, kind.label, description, username ?? "", url ?? "", folder ?? "", fingerprint] + tags)
             .joined(separator: " ").lowercased()
     }
@@ -246,7 +246,10 @@ public final class CredentialVault: @unchecked Sendable {
 
     // MARK: Reading
 
-    public var all: [VaultEntry] { lock.withLock { entries.sorted { $0.name.lowercased() < $1.name.lowercased() } } }
+    /// Every entry, by name (case ignored). Each name is lowercased once, not once per comparison.
+    public var all: [VaultEntry] {
+        lock.withLock { entries.map { ($0.name.lowercased(), $0) }.sorted { $0.0 < $1.0 }.map(\.1) }
+    }
     public var isEmpty: Bool { lock.withLock { entries.isEmpty } }
 
     public func entry(named name: String) -> VaultEntry? {
@@ -256,8 +259,18 @@ public final class CredentialVault: @unchecked Sendable {
     /// Entries matching every word of `query` (name, kind, description, tags,
     /// username, URL, fingerprint). An empty query matches everything.
     public func search(_ query: String) -> [VaultEntry] {
-        let words = query.lowercased().split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
-        return all.filter { entry in words.allSatisfy { entry.haystack.contains($0) } }
+        let words = Self.searchWords(query)
+        let sorted = all
+        guard !words.isEmpty else { return sorted }
+        return sorted.filter { entry in
+            let haystack = entry.haystack
+            return words.allSatisfy { haystack.contains($0) }
+        }
+    }
+
+    /// A search's words: lowercased, split on spaces and commas.
+    public static func searchWords(_ query: String) -> [String] {
+        query.lowercased().split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
     }
 
     /// The secret value (for the engine's substitution and the UI's reveal).
