@@ -78,6 +78,10 @@ public final class AppTransport {
     @ObservationIgnored private var lastGitSyncAt: [String: Date] = [:]
     /// Chats where the user (or a prompt) declined the automatic git sync.
     @ObservationIgnored private var gitSyncDeclined: Set<String> = []
+    /// Each chat's unfinished `/goal` progress on disk (see `GoalCheckpoint`).
+    @ObservationIgnored let goalCheckpoints: GoalCheckpointStore
+    /// The auto-merge running now: merges go one at a time, since worktree chats share their main checkout.
+    @ObservationIgnored var autoMergeChain: Task<Void, Never>?
     /// Chats whose titles the user set by hand — auto-naming never overrides.
     @ObservationIgnored private var userRenamed: Set<String> = []
     /// Chats the harness has already auto-named (it names once, not every turn).
@@ -321,6 +325,8 @@ public final class AppTransport {
         self.attachments = AttachmentStore(
             root: skillLocations.appSupport.appendingPathComponent("attachments", isDirectory: true))
         self.draftsDirectory = skillLocations.appSupport.appendingPathComponent("drafts", isDirectory: true)
+        self.goalCheckpoints = GoalCheckpointStore(
+            directory: skillLocations.appSupport.appendingPathComponent("goals", isDirectory: true))
         self.gitSync = GitSync(runner: GitSync.processRunner())
         self.phaseRunner = TurnPhaseRunner(
             fileURL: skillLocations.appSupport.appendingPathComponent("eta-cache.json"))
@@ -330,6 +336,7 @@ public final class AppTransport {
         // Harness memory exists from the first launch; scaffold is cheap.
         try? self.memory.setUp()
         reload()
+        loadGoalCheckpoints()
         refreshDrafts()
         loadQueue()
         // Chats that can't be written, or couldn't be read back, are said out loud.
@@ -464,6 +471,8 @@ public final class AppTransport {
         systemPrompts[id] = nil
         log.delete(id)
         sessions.removeAll { $0.id == id }
+        // Its unfinished goal goes with it (a goal stopped by the cancel above sees the chat gone and doesn't re-save).
+        goalCheckpoints.remove(id)
         // Tasks that used this chat start a fresh one next time.
         queue.detachSession(id)
         if selectedID == id {
@@ -1231,7 +1240,7 @@ public final class AppTransport {
                                      scheduled: { [weak self] in await self?.scheduledList?() ?? [] }))
         // The harness's memory: the model records what it thinks it will need
         // (about the user, a person, a project) and can re-read what it knows.
-        extra.append(SaveMemoryTool(memory: memory))
+        extra.append(SaveMemoryTool(memory: memory, source: MemorySource(chatID: sessionID, chatTitle: vm.title)))
         extra.append(ReadMemoryTool(memory: memory))
         // Peering into adjacent chats: a fresh snapshot each turn (see turn()),
         // read by the tools from a thread-safe box.
@@ -1816,6 +1825,13 @@ public final class AppTransport {
         case .agents:
             agentsCommand(vm)
 
+        case .goalResume:
+            guard vm.goalCheckpoint != nil || vm.lastGoal != nil || Self.lastGoal(in: vm.entries) != nil else {
+                vm.note("There's no unfinished goal in this chat to resume. Start one with `/goal <what you want done>`.")
+                return
+            }
+            runCommand(.goal(""), vm: vm)
+
         case .goal(let goal):
             if let route = config.interactiveOnlyMain {
                 vm.note(Self.interactiveOnlyGoalMessage(route), role: .error)
@@ -1828,7 +1844,7 @@ public final class AppTransport {
             // A bare `/goal` picks the chat's unfinished goal back up (after a
             // Stop, a block the user has since answered, or a failure).
             if goal.isEmpty {
-                guard let previous = vm.lastGoal ?? Self.lastGoal(in: vm.entries) else {
+                guard let previous = vm.goalCheckpoint?.goal ?? vm.lastGoal ?? Self.lastGoal(in: vm.entries) else {
                     vm.note("Usage: `/goal <what you want done>` — the agent keeps working, round after round, "
                             + "until it declares the goal complete (or needs you). Stop it any time with ⌘.")
                     return
@@ -2239,10 +2255,14 @@ public final class AppTransport {
         }
 
         do {
+            // Whether the work finished (a goal only when it completed): an auto-merge chat merges it then.
+            var finished = true
             if let goal {
-                try await runGoal(vm, goal: goal, resuming: resumingGoal)
+                finished = try await runGoal(vm, goal: goal, resuming: resumingGoal) == .complete
             } else {
-                _ = try await turn(vm, modelText: modelText ?? text, displayText: text, attachments: attachments)
+                let result = try await turn(vm, modelText: modelText ?? text, displayText: text, attachments: attachments)
+                // Cut off by the step limit: mid-work, whatever it said — not finished.
+                finished = !result.hitIterationLimit
             }
             // The engine run ended: validate what happened. Only a turn that
             // got as far as executing validates; a stopped one is closed out.
@@ -2254,11 +2274,14 @@ public final class AppTransport {
                 phasesPlanFromProse(vm)
                 phasesValidate(vm, result: nil)
             }
+            // Only work that finished merges by itself: a goal the model declared complete, or a turn that passed
+            // validation (a resumed goal may carry an earlier turn's phase card, so its verdict is the goal's own).
+            if finished, goal != nil || vm.turnPhase?.lastValidationFailure == nil { autoMergeAfterTurn(vm) }
         } catch is CancellationError {
             endedByItself = false
             phasesAbandon(vm, reason: "Stopped before finishing.", completed: false)
             vm.endStreaming()
-            let text = goal != nil ? "Stopped. The goal was not finished — send `/goal` to pick it back up." : "Stopped."
+            let text = goal != nil ? "Stopped. The goal was not finished — send `/goal-resume` (or click Resume Goal) to pick it back up where it left off." : "Stopped."
             vm.note(text)
             log.recordItem(sessionID, kind: "notice", text: text, toolName: nil, argSummary: nil, output: nil, isError: false)
         } catch {
@@ -2311,12 +2334,14 @@ public final class AppTransport {
 
     /// `/goal`: run rounds until the model writes GOAL_COMPLETE (or GOAL_BLOCKED),
     /// re-stating the goal every round so it survives compaction.
-    private func runGoal(_ vm: SessionVM, goal: String, resuming: Bool) async throws {
+    @discardableResult
+    private func runGoal(_ vm: SessionVM, goal: String, resuming: Bool) async throws -> GoalOutcome {
         vm.lastGoal = goal
         let outcome = try await goalLoop(vm, goal: goal, auto: false, resuming: resuming)
         if outcome == .complete { vm.lastGoal = nil }
         // Stopped between rounds: report it like a Stop mid-round.
         if outcome == .stopped { throw CancellationError() }
+        return outcome
     }
 
     /// The goal loop, interactive (`/goal`) or unattended (`auto`, the task
@@ -2332,7 +2357,12 @@ public final class AppTransport {
     /// or returns `.stopped`.
     private func goalLoop(_ vm: SessionVM, goal: String, auto: Bool, resuming: Bool = false,
                           attachments: [MessageAttachment] = []) async throws -> GoalOutcome {
-        var state = SessionVM.GoalState(text: goal, round: 1)
+        // An interactive goal saves its progress every round; resumed, it starts from what it saved.
+        let resumeFrom = !auto && resuming ? vm.goalCheckpoint.flatMap { $0.goal == goal ? $0 : nil } : nil
+        var checkpoint = auto ? nil : goalCheckpointBegin(vm, goal: goal, from: resumeFrom)
+        var checkpointEnd: (status: GoalCheckpoint.Status, reason: String?)? = (.stopped, nil)
+        defer { if let checkpoint { goalCheckpointEnd(vm, checkpoint, checkpointEnd) } }
+        var state = SessionVM.GoalState(text: goal, round: (resumeFrom?.roundsDone ?? 0) + 1)
         vm.goal = state
         let goalStartedAt = Date()
         let awake = keepAwake("Working a goal")
@@ -2358,7 +2388,7 @@ public final class AppTransport {
                            argSummary: nil, output: nil, isError: error)
         }
 
-        var round = 1
+        var round = state.round
         var kickedOff = false        // the kickoff reached the model's transcript
         var hitLimit = false
         var lastError: String? = nil
@@ -2372,6 +2402,7 @@ public final class AppTransport {
             if let route = config.interactiveOnlyMain {
                 let why = auto ? Self.interactiveOnlyQueueMessage(route) : Self.interactiveOnlyGoalMessage(route)
                 notice(why, error: true)
+                checkpointEnd = (.blocked, why)
                 return .blocked(why)
             }
             let modelText: String
@@ -2381,7 +2412,8 @@ public final class AppTransport {
                     modelText = resuming ? GoalProtocol.resumeAuto(goal) : GoalProtocol.kickoffAuto(goal)
                     displayText = resuming ? "🚀 queue (resuming): \(goal)" : "🚀 queue: \(goal)"
                 } else {
-                    modelText = resuming ? GoalProtocol.resume(goal) : GoalProtocol.kickoff(goal)
+                    modelText = resuming ? (resumeFrom.map(GoalProtocol.resume(from:)) ?? GoalProtocol.resume(goal))
+                        : GoalProtocol.kickoff(goal)
                     displayText = resuming ? "🎯 /goal (resuming) \(goal)" : "🎯 /goal \(goal)"
                 }
             } else {
@@ -2397,6 +2429,7 @@ public final class AppTransport {
                 let result = try await turn(vm, modelText: modelText, displayText: displayText,
                                             attachments: round == 1 ? attachments : [])
                 report(round, result.usage)
+                if checkpoint != nil { goalCheckpointRound(vm, &checkpoint!, round: round, reply: result.lastReplyText) }
                 kickedOff = true
                 errorsInARow = 0
                 lastError = nil
@@ -2411,11 +2444,13 @@ public final class AppTransport {
                         if !auto {
                             notice("✅ Goal complete after \(round) round\(round == 1 ? "" : "s") — elapsed \(Date().timeIntervalSince(goalStartedAt).formattedDuration).")
                         }
+                        checkpointEnd = nil
                         return .complete
                     case .blocked(let why):
                         if !auto {
-                            notice("⏸ Goal paused after \(Date().timeIntervalSince(goalStartedAt).formattedDuration) — the agent needs you: \(why)\nReply, then send `/goal` to pick it back up.")
+                            notice("⏸ Goal paused after \(Date().timeIntervalSince(goalStartedAt).formattedDuration) — the agent needs you: \(why)\nReply, then send `/goal-resume` to pick it back up.")
                         }
+                        checkpointEnd = (.blocked, why)
                         return .blocked(why)
                     case .working:
                         break
@@ -2443,7 +2478,10 @@ public final class AppTransport {
                 markerMisplaced = false
                 errorsInARow += 1
                 let why = Self.describe(error)
-                if errorsInARow >= GoalProtocol.maxConsecutiveErrors { throw error }
+                if errorsInARow >= GoalProtocol.maxConsecutiveErrors {
+                    checkpointEnd = (.failed, why)
+                    throw error
+                }
                 let wait = max(0, goalErrorBackoff(errorsInARow))
                 notice("Round \(round) failed: \(why)\nThe goal carries on — trying again in \(Int(wait))s "
                        + "(\(errorsInARow) of \(GoalProtocol.maxConsecutiveErrors - 1) retries).", error: true)
@@ -3791,7 +3829,7 @@ public final class AppTransport {
         // conversation learned about the user or project outlives it, and is
         // offered to every later chat (never written into the code folder).
         let facts = Compaction.keyFacts(from: summary)
-        if !facts.isEmpty { memory.recordKeyFacts(facts) }
+        if !facts.isEmpty { memory.recordKeyFacts(facts, source: MemorySource(chatID: sessionID, chatTitle: vm.title)) }
         // Reset the gauge: the model now carries a small context.
         let prompt = systemPrompts[sessionID] ?? basePrompt
         vm.contextUsed = TokenEstimate.request(systemPrompt: prompt, messages: newMessages)

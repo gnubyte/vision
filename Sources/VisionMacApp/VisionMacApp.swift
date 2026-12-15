@@ -74,6 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        // After "Reset & Re-request" reopened the app: ask macOS for the permissions once.
+        MainActor.assumeIsolated { PermissionsCenter.requestAfterRelaunchIfNeeded() }
     }
 
     /// Quitting with unsaved edits in the editor asks first: Save All, Discard, or Cancel the quit.
@@ -93,6 +95,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated {
             ConversationLog.shared.flush(wait: true)
             Snapshot.cleanUp()
+            // "Reset & Re-request" is quitting to reopen: start the copy that asks again.
+            PermissionsCenter.relaunchIfPending()
         }
         // Drafts and the prompt ledger are written on queues of their own; let the last writes land.
         AppTransport.waitForDraftWrites()
@@ -241,6 +245,10 @@ struct AppCommands: Commands {
 
         CommandGroup(replacing: .help) {
             Button("Run Setup Wizard…") { model.showWizard = true }
+            Button("Re-request Permissions…") {
+                model.settingsTab = .computer
+                model.showSettings = true
+            }
         }
     }
 }

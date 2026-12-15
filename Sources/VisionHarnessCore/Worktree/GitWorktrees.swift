@@ -23,13 +23,18 @@ public struct WorktreeRef: Codable, Hashable, Sendable {
     /// The branch it was cut from, and where it merges back.
     public var baseBranch: String
     public var createdAt: Date
+    /// Merge the branch into its base by itself after every turn or goal that
+    /// finishes (see `GitWorktrees.autoMerge`). Nil (off) in older chats.
+    public var autoMerge: Bool?
 
-    public init(repoPath: String, worktreePath: String, branch: String, baseBranch: String, createdAt: Date = .now) {
+    public init(repoPath: String, worktreePath: String, branch: String, baseBranch: String, createdAt: Date = .now,
+                autoMerge: Bool? = nil) {
         self.repoPath = repoPath
         self.worktreePath = worktreePath
         self.branch = branch
         self.baseBranch = baseBranch
         self.createdAt = createdAt
+        self.autoMerge = autoMerge
     }
 }
 
@@ -207,12 +212,17 @@ public struct GitWorktrees: Sendable {
     // MARK: Merge
 
     /// Merge the worktree's branch into its base branch, in the main checkout.
-    public func merge(_ ref: WorktreeRef, title: String) async -> WorktreeMergeOutcome {
+    /// Always a merge commit, unless `fastForward` lets git fast-forward when
+    /// it can. `ignoreUntracked` lets untracked files (build output) stay in
+    /// the worktree; uncommitted changes to tracked files still refuse.
+    public func merge(_ ref: WorktreeRef, title: String, fastForward: Bool = false,
+                      ignoreUntracked: Bool = false) async -> WorktreeMergeOutcome {
         let current = await status(of: ref)
         guard current.exists else {
             return .refused("The worktree folder is gone: \(ref.worktreePath)")
         }
-        guard !current.isDirty else {
+        let uncommitted = ignoreUntracked ? current.changedFiles.filter { !$0.hasPrefix("??") } : current.changedFiles
+        guard uncommitted.isEmpty else {
             return .refused("The worktree has uncommitted changes. Commit them before merging.")
         }
         guard current.ahead > 0 else { return .nothingToMerge }
@@ -230,7 +240,7 @@ public struct GitWorktrees: Sendable {
         }
 
         let oneLine = title.split(separator: "\n").first.map(String.init) ?? title
-        let merged = await git(ref.repoPath, ["merge", "--no-ff", "--no-edit",
+        let merged = await git(ref.repoPath, ["merge", fastForward ? "--ff" : "--no-ff", "--no-edit",
                                               "-m", "Merge \(ref.branch): \(oneLine)", ref.branch])
         if merged.code == 0 { return .merged(commits: current.ahead) }
 

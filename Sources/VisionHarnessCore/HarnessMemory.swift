@@ -108,11 +108,16 @@ public struct HarnessMemory: Sendable {
 
     /// Append a fact. `durable: true` writes into `MEMORY.md` (facts that
     /// should outlive the day); otherwise the daily log. Returns the file written.
+    /// The moment it was saved, and the chat it came from (`source`), go to
+    /// the memory timeline (see `MemoryTimeline`); the line itself is unchanged.
     @discardableResult
-    public func append(_ text: String, durable: Bool, at date: Date = .now) -> URL {
+    public func append(_ text: String, durable: Bool, at date: Date = .now, source: MemorySource? = nil) -> URL {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return memoryFile }
         let target = durable ? memoryFile : dailyFile(date)
+        // The same lock as the timeline's edits and deletes, so an edit can't write over a line saved meanwhile.
+        Self.timelineLock.lock()
+        defer { Self.timelineLock.unlock() }
         var body = (try? String(contentsOf: target, encoding: .utf8)) ?? ""
         let entry = "- [\(Self.dayStamp(date))] \(clean.replacingOccurrences(of: "\n", with: " "))"
         if body.isEmpty {
@@ -123,6 +128,7 @@ public struct HarnessMemory: Sendable {
             body += entry + "\n"
         }
         try? body.write(to: target, atomically: true, encoding: .utf8)
+        appendTimelineRecord(file: target, line: entry, at: date, source: source)
         return target
     }
 
@@ -130,10 +136,10 @@ public struct HarnessMemory: Sendable {
     /// daily log (not durable MEMORY.md) — the summarizer decides what is
     /// merely today's state vs. what earns a permanent line.
     @discardableResult
-    public func recordKeyFacts(_ facts: [String], at date: Date = .now) -> URL {
+    public func recordKeyFacts(_ facts: [String], at date: Date = .now, source: MemorySource? = nil) -> URL {
         guard !facts.isEmpty else { return dailyFile(date) }
         let body = "Key facts from compaction: " + facts.joined(separator: " · ")
-        return append(body, durable: false, at: date)
+        return append(body, durable: false, at: date, source: source)
     }
 
     // MARK: Importing (OpenClaw, Vision, backups)
@@ -282,14 +288,19 @@ public struct SaveMemoryTool: ToolExecutor {
         """)
 
     public let memory: HarnessMemory
+    /// The chat the tool works for, so the memory timeline can say where a memory came from.
+    public let source: MemorySource?
 
-    public init(memory: HarnessMemory) { self.memory = memory }
+    public init(memory: HarnessMemory, source: MemorySource? = nil) {
+        self.memory = memory
+        self.source = source
+    }
 
     public func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
         let content = Self.string(args, "content") ?? ""
         let durable = Self.bool(args, "durable", default: true)
         guard !content.isEmpty else { return ToolResult(output: "Error: content is required.") }
-        memory.append(content, durable: durable)
+        memory.append(content, durable: durable, source: source)
         return ToolResult(output: durable ? "Saved to harness memory (durable)." : "Saved to today's harness memory log.")
     }
 }

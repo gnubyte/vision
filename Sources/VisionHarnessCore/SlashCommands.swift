@@ -10,6 +10,8 @@ public enum SlashCommand: Equatable, Sendable {
     case compact(focus: String?)
     /// Work on a task in a loop until the model declares it complete.
     case goal(String)
+    /// Pick the chat's last unfinished goal back up from its saved progress.
+    case goalResume
     /// Show or set this chat's thinking level ("default" clears the override).
     case think(String?)
     /// Show the detected context window and usage.
@@ -39,6 +41,7 @@ public enum SlashCommand: Equatable, Sendable {
 
     public static let catalog: [Info] = [
         .init(usage: "/goal <task>", summary: "Keep working, round after round, until the model says GOAL_COMPLETE (bare /goal resumes)"),
+        .init(usage: "/goal-resume", summary: "Pick the last stopped or interrupted goal back up where it left off"),
         .init(usage: "/compact [focus]", summary: "Summarize the conversation now to free up context"),
         .init(usage: "/think off|low|medium|high|max|default", summary: "Set how hard the model thinks in this chat"),
         .init(usage: "/context", summary: "Show the model's context window and how much is used"),
@@ -60,6 +63,7 @@ public enum SlashCommand: Equatable, Sendable {
         switch head.lowercased() {
         case "/compact", "/compress", "/summarize": return .compact(focus: arg)
         case "/goal": return .goal(rest)
+        case "/goal-resume", "/resume-goal": return .goalResume
         case "/think", "/thinking", "/effort", "/reasoning": return .think(arg)
         case "/context", "/ctx": return .context
         case "/swap", "/model", "/models", "/serve": return .swap(arg)

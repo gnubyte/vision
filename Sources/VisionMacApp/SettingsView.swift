@@ -33,6 +33,9 @@ struct SettingsView: View {
             EditorSettings()
                 .tabItem { Label("Editor", systemImage: "text.cursor") }
                 .tag(SettingsTab.editor)
+            ComputerSettings()
+                .tabItem { Label("Computer", systemImage: "desktopcomputer") }
+                .tag(SettingsTab.computer)
         }
         .frame(width: 860, height: 640)
         .toolbar {

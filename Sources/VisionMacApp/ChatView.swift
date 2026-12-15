@@ -272,6 +272,8 @@ struct ChatView: View {
             ChatContextBars(session: session)
             if let goal = session.goal {
                 GoalBanner(goal: goal, session: session)
+            } else if let checkpoint = session.goalCheckpoint, !session.running {
+                GoalResumeBanner(checkpoint: checkpoint, session: session)
             }
             if !session.runningBackgroundJobs.isEmpty || !session.runningAgentRuns.isEmpty {
                 SubagentsBar(session: session)
