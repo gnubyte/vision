@@ -677,6 +677,18 @@ Chats sit under collapsible projects, or newest-first with the **Projects | Rece
 keeps every chat that leaves the sidebar under `archive/` in the data folder: JSON plus a readable Markdown
 copy. Search titles and messages, read them, restore them.
 
+**Active Agents**, under Memory & Skills, is everything working right now in every mode, with the count on the
+button. Unfold it (it remembers) for the list, grouped: **Chats**, **Code Agents**, **Agent Threads**, **Queue &
+Automations**, and **Subagents & Background** — the subagents and background agents any chat started, still
+listed after that chat's own turn ends. Each row has its title, the model (a subagent's: the server it runs on),
+what it is doing ("Execution · Running bash", "Waiting for your permission") and how long it has been at it.
+Click a row to open its chat, switching to Chat, Code or Agent mode if it lives there; a subagent opens the chat
+that started it. The stop button stops a chat's turn, a background agent on its own, or the task queue (its task
+goes back in line); a foreground subagent stops with its chat. **Stop All** is at the bottom (folded, a stop beside
+the button does the same). The list reads what
+the chats already track and refreshes at most about once a second, so a streaming answer doesn't redraw the
+sidebar on every token (`ActiveAgents` in the core, `ActiveAgentsRegistry` in the app).
+
 ## Vision for iPhone
 
 `iOS/` holds a SwiftUI app for iPhone and iPad (iOS 17+) that talks to your
@@ -922,8 +934,8 @@ that, models generally attempt the same write three more times.
 
 ## Stopping
 
-A running agent is reachable without opening its chat: the running bar at the top of the sidebar
-(with Stop All), a stop button on the chat's own row, the toolbar, and **Session ▸ Stop Turn (⌘.)** /
+A running agent is reachable without opening its chat: **Active Agents** at the top of the sidebar
+(every agent in every mode, each with its own stop, and Stop All), a stop button on the chat's own row, the toolbar, and **Session ▸ Stop Turn (⌘.)** /
 **Stop All Agents (⇧⌘.)**. Running chats sort to the top of the sidebar.
 
 ## Talking to Guardian

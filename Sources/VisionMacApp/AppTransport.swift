@@ -3499,6 +3499,12 @@ public final class AppTransport {
         !runningSessions.isEmpty || sessions.contains { !$0.runningBackgroundJobs.isEmpty }
     }
 
+    /// The model a chat is running on: a retry's backup, else what its engine was built with, else (no engine
+    /// yet) the active route's. For the sidebar's Active Agents list.
+    public func modelInUse(for sessionID: String) -> String? {
+        (retryRoute[sessionID] ?? engineKeys[sessionID]?.profile ?? config.activeProvider.map(effective))?.model
+    }
+
     public func note(_ message: String) { banner = message }
 
     // MARK: - The fleet's routes
