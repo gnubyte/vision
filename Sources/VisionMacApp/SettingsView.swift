@@ -128,6 +128,15 @@ private struct GeneralSettings: View {
                     }
                 }
                 Toggle(isOn: Binding(
+                    get: { model.transport.worktreePreferences.cleanUpWhenArchived },
+                    set: { model.transport.worktreePreferences.cleanUpWhenArchived = $0 })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Clean up a worktree when its chat is archived")
+                        Text("Worktree chats can be archived from the sidebar; the worktree and branch go with them only when they hold nothing that isn't merged. Unmerged work is never deleted — Finish… opens instead.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Toggle(isOn: Binding(
                     get: { model.config.apiServerEnabled },
                     set: { newValue in
                         model.config.apiServerEnabled = newValue

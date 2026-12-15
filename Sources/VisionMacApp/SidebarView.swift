@@ -343,6 +343,11 @@ struct SidebarView: View {
             // Archiving alone would strand the worktree; finishing deals with it.
             Button("Finish Worktree…") { model.finishingWorktree = session }
                 .disabled(session.running)
+            if model.transport.worktreePreferences.cleanUpWhenArchived {
+                // Removes the worktree only when it holds nothing unmerged; otherwise Finish… opens.
+                Button("Archive") { model.archiveWorktreeChat(session) }
+                    .disabled(session.running)
+            }
         } else {
             Button("Archive") { transport.archiveSession(session.id, reason: "Archived from the sidebar") }
                 .disabled(session.running)
@@ -430,6 +435,7 @@ private struct NewChatButton: View {
                     Button("New Chat Without a Project") { model.select(model.newPlainChat().id) }
                     Button("New Chat in a Worktree…") { model.requestWorktreeChat() }
                         .disabled(model.project == nil)
+                    UseWorktreesMenuToggle()
                 } label: {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 11, weight: .bold))
@@ -447,6 +453,10 @@ private struct NewChatButton: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .shadow(color: Self.green.opacity(0.35), radius: 4, y: 1)
+        // Whether the project is a git repository, for the menu's "Use Worktrees" checkbox (git, in the background).
+        .task(id: model.worktreeChoiceFolder) {
+            if let folder = model.worktreeChoiceFolder { await model.transport.worktreePreferences.resolve(folder) }
+        }
     }
 }
 
