@@ -221,7 +221,9 @@ final class DictationController {
             text = stripped
             sink.show(text)
             sink.finish(text)
-            if !text.isEmpty || sink.hasOtherContent { sink.submit() }
+            // Always: the composer's own send decides whether there is anything to go (words typed before, pictures,
+            // file or folder chips), and does nothing when there isn't.
+            sink.submit()
         } else {
             sink?.finish(text)
             if wantsSend, let sink, sink.canSubmit, !text.isEmpty { sink.submit() }
@@ -513,8 +515,6 @@ private protocol Sink: AnyObject {
     /// Listening stopped; `text` is final.
     func finish(_ text: String)
     var canSubmit: Bool { get }
-    /// Whether there is something to send besides the dictated words (text typed before, attachments).
-    var hasOtherContent: Bool { get }
     func submit()
 }
 
@@ -525,7 +525,6 @@ private final class HandlerSink: Sink {
     func show(_ text: String) { handler(text, false) }
     func finish(_ text: String) { handler(text, true) }
     var canSubmit: Bool { false }
-    var hasOtherContent: Bool { false }
     func submit() {}
 }
 
@@ -550,11 +549,6 @@ private final class TextViewSink: Sink {
     }
 
     var canSubmit: Bool { (textView as? ComposerTextView)?.onSubmit != nil }
-
-    var hasOtherContent: Bool {
-        guard let textView else { return false }
-        return textView.string.trimmingCharacters(in: .whitespacesAndNewlines) != placed.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 
     func show(_ transcript: String) {
         guard let textView else { return }

@@ -1267,7 +1267,14 @@ private struct EntryRow: View, Equatable {
                 if body.role == .error, let prompt = retryPrompt {
                     HStack(spacing: 8) {
                         Button {
-                            model.send(prompt, in: session)
+                            // Pictures the prompt names by path ("Attached image: /…") go as pictures again, as they
+                            // did from the composer (read off the main thread first).
+                            let pictures = ComposerLinks.referenced(in: prompt).filter { $0.kind == .image }.map(\.path)
+                            guard !pictures.isEmpty else { model.send(prompt, in: session); return }
+                            Task { @MainActor in
+                                let loaded = await ReferencedPictures.load(pictures)
+                                model.send(prompt, in: session, attachments: loaded.attachments)
+                            }
                         } label: {
                             Label("Try Again", systemImage: "arrow.clockwise")
                         }
