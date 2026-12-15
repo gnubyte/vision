@@ -222,6 +222,38 @@ public struct GitWorktrees: Sendable {
         return status
     }
 
+    /// Files in the worktree that `.gitignore` hides, other than build output and dependencies (`node_modules`,
+    /// `.build`, …). `status` doesn't see them and `cleanUp`'s `git worktree remove` deletes them without asking, so
+    /// a `.env.local` or a local fixtures folder would go with a worktree that looked clean.
+    public func ignoredFiles(in ref: WorktreeRef) async -> [String] {
+        guard FileManager.default.fileExists(atPath: ref.worktreePath) else { return [] }
+        let listed = await git(ref.worktreePath, ["status", "--porcelain", "--ignored"])
+        guard listed.code == 0 else { return [] }
+        return Self.ignoredWorthKeeping(porcelain: listed.output)
+    }
+
+    /// Folders that hold what a build or a package manager makes again: nothing in them is worth asking about.
+    static let rebuiltFolders: Set<String> = [
+        "node_modules", ".build", "build", "DerivedData", "dist", "target", ".next", ".nuxt", "out", "coverage",
+        ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".gradle", "Pods", ".swiftpm", ".cache",
+        ".turbo", ".parcel-cache",
+    ]
+
+    /// The ignored paths (`!! path` lines of `git status --porcelain --ignored`) outside `rebuiltFolders`, and not
+    /// Finder's `.DS_Store`.
+    public static func ignoredWorthKeeping(porcelain: String) -> [String] {
+        porcelain.split(separator: "\n").compactMap { line -> String? in
+            guard line.hasPrefix("!! ") else { return nil }
+            var path = String(line.dropFirst(3))
+            if path.hasPrefix("\""), path.hasSuffix("\""), path.count >= 2 { path = String(path.dropFirst().dropLast()) }
+            let parts = path.split(separator: "/").map(String.init)
+            guard let last = parts.last, last != ".DS_Store" else { return nil }
+            if parts.contains(where: { rebuiltFolders.contains($0) }) { return nil }
+            if last.hasSuffix(".pyc") || last.hasSuffix(".o") { return nil }
+            return path
+        }
+    }
+
     /// Commit everything in the worktree, so it can merge.
     public func commitAll(_ ref: WorktreeRef, message: String) async throws {
         let add = await git(ref.worktreePath, ["add", "-A"])

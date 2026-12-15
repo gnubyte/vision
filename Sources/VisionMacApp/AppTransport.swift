@@ -338,6 +338,7 @@ public final class AppTransport {
         // Harness memory exists from the first launch; scaffold is cheap.
         try? self.memory.setUp()
         reload()
+        restoreWaitingSends()
         loadGoalCheckpoints()
         refreshDrafts()
         loadQueue()
@@ -2889,33 +2890,93 @@ public final class AppTransport {
         guard let project = vm.workspaceURL else { return }
         let sessionID = vm.id
         vm.worktreeSetup = .creating
+        keepWaitingSend(pending, in: vm)
         let git = worktrees
+        let branchPrompt = pending.branchPrompt
         runTasks[sessionID] = Task { [weak self] in
             let made: Result<WorktreeRef, Error>
-            do { made = .success(try await git.create(from: project, prompt: pending.prompt)) } catch { made = .failure(error) }
+            do { made = .success(try await git.create(from: project, prompt: branchPrompt)) } catch { made = .failure(error) }
             guard let self else { return }
             switch made {
             case .failure(let error):
-                vm.worktreeSetup = .failed(reason: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription,
-                                           pending: pending)
+                let reason = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                vm.worktreeSetup = .failed(reason: reason, pending: pending)
                 runTasks[sessionID] = nil
+                // A chat started from Siri, a link or the menu bar isn't on screen: say so, or the message would wait
+                // there unseen.
+                if selectedID != sessionID {
+                    banner = "“\(vm.title)” hasn't started: couldn't create its worktree. \(reason) Open the chat to send it in your checkout, try again, or edit it."
+                }
             case .success(let ref):
                 vm.worktreeSetup = nil
                 guard sessions.contains(where: { $0.id == sessionID }) else {
                     // Deleted or archived while git worked: the fresh worktree holds nothing, so it goes too.
                     // (Archiving leaves the task's entry behind; nothing else would clear it.)
                     runTasks[sessionID] = nil
+                    forgetWaitingSend(sessionID)
                     try? await git.cleanUp(ref)
                     return
                 }
                 attachWorktree(ref, to: vm)
+                forgetWaitingSend(sessionID)
                 if Task.isCancelled {
-                    vm.returnedDraft = pending.draft
+                    // Stopped while git worked: the message goes back to the box, its pictures and files included.
+                    returnToBox(pending.draft, attachments: pending.attachments, in: vm)
                     runTasks[sessionID] = nil
                     return
                 }
                 await runTurn(vm, text: pending.text, attachments: pending.attachments, goal: pending.goal, modelText: pending.modelText)
             }
+        }
+    }
+
+    /// Where the first message waiting on its worktree is kept (see `keepWaitingSend`).
+    private func waitingSendURL(_ sessionID: String) -> URL {
+        draftsDirectory.appendingPathComponent("\(sessionID).waiting.txt")
+    }
+
+    /// Keep the first message waiting on its worktree on disk, beside the chat's draft, until it runs or goes back to
+    /// the box. Nothing of it is in the chat's log yet and the composer has let it go, so a quit (or crash) while
+    /// "Creating worktree…" shows, or while it waits after a failure, would otherwise lose it. The next launch puts it
+    /// back in the chat's box (`restoreWaitingSends`), its pictures and files as their kept lines.
+    private func keepWaitingSend(_ pending: PendingWorktreeSend, in vm: SessionVM) {
+        let url = waitingSendURL(vm.id)
+        let directory = draftsDirectory
+        let store = attachments
+        let items = pending.attachments
+        let draft = pending.draft
+        Task { [weak vm] in
+            let kept = items.isEmpty ? [] : await Task.detached(priority: .utility) { items.map { store.reference($0) } }.value
+            // It ran, or came back to the box, while its pictures were being kept: there is nothing to keep.
+            guard let vm, vm.worktreeSetup != nil else { return }
+            let text = ComposerLinks.recallText(draft, attachments: kept)
+            guard !text.isEmpty else { return }
+            // On the drafts' queue, so a `forgetWaitingSend` asked for after this lands after it.
+            Self.draftIO.async {
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try? text.write(to: url, atomically: true, encoding: .utf8)
+            }
+        }
+    }
+
+    private func forgetWaitingSend(_ sessionID: String) {
+        let url = waitingSendURL(sessionID)
+        Self.draftIO.async { try? FileManager.default.removeItem(at: url) }
+    }
+
+    /// At launch: first messages that were still waiting on their worktree when the app quit go back into their chats'
+    /// boxes, ahead of anything the draft held.
+    private func restoreWaitingSends() {
+        let suffix = ".waiting.txt"
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: draftsDirectory.path) else { return }
+        for name in names where name.hasSuffix(suffix) {
+            let id = String(name.dropLast(suffix.count))
+            if sessions.contains(where: { $0.id == id }),
+               let text = try? String(contentsOf: waitingSendURL(id), encoding: .utf8), !text.isEmpty {
+                let draft = savedDraft(id)
+                saveDraft(id, draft.isEmpty ? text : text + "\n\n" + draft)
+            }
+            forgetWaitingSend(id)
         }
     }
 
@@ -2939,6 +3000,7 @@ public final class AppTransport {
         guard case .failed(_, let pending) = vm.worktreeSetup, runTasks[vm.id] == nil else { return }
         vm.worktreeSetup = nil
         vm.worktreeOptOut = true
+        forgetWaitingSend(vm.id)
         runTasks[vm.id] = Task { await runTurn(vm, text: pending.text, attachments: pending.attachments, goal: pending.goal, modelText: pending.modelText) }
     }
 
@@ -2947,13 +3009,14 @@ public final class AppTransport {
         sendInNewWorktree(vm, pending)
     }
 
-    /// Give the waiting message back to the composer. Returns its attachments, for the composer to stage again.
-    @discardableResult
-    func cancelWorktreeSend(_ vm: SessionVM) -> [MessageAttachment] {
-        guard case .failed(_, let pending) = vm.worktreeSetup else { return [] }
+    /// Give the waiting message back to the composer: its words, and its pictures and files as their kept lines
+    /// (`returnToBox`). A picture the words already name by a line ("Attached image: /…") comes back once, not as a
+    /// line and a card.
+    func cancelWorktreeSend(_ vm: SessionVM) {
+        guard case .failed(_, let pending) = vm.worktreeSetup else { return }
         vm.worktreeSetup = nil
-        vm.returnedDraft = pending.draft
-        return pending.attachments
+        forgetWaitingSend(vm.id)
+        returnToBox(pending.draft, attachments: pending.attachments, in: vm)
     }
 
     // MARK: - Archive

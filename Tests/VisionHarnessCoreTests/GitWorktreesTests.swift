@@ -164,4 +164,21 @@ final class GitWorktreesTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: ref.worktreePath))
         XCTAssertTrue(sh("git branch --list dsh/bin").out.isEmpty)
     }
+
+    func testIgnoredFilesWorthKeepingLeaveBuildOutputOut() async throws {
+        try write(".gitignore", ".env.local\nnode_modules/\n.build/\nfixtures/\n", in: repo)
+        sh("git add -A && git commit -qm ignore")
+        let ref = try await git.create(from: repo, title: "keep")
+        let tree = URL(fileURLWithPath: ref.worktreePath)
+        try write(".env.local", "SECRET=1\n", in: tree)
+        try FileManager.default.createDirectory(at: tree.appendingPathComponent("node_modules/x"), withIntermediateDirectories: true)
+        try write("node_modules/x/index.js", "1\n", in: tree)
+        let ignored = await git.ignoredFiles(in: ref)
+        XCTAssertEqual(ignored, [".env.local"])
+        let status = await git.status(of: ref)
+        XCTAssertFalse(status.hasWork, "status alone calls it clean")
+
+        XCTAssertEqual(GitWorktrees.ignoredWorthKeeping(porcelain: "!! .build/\n!! fixtures/\n?? new.txt\n!! a/.DS_Store\n!! \"with space.txt\"\n"),
+                       ["fixtures/", "with space.txt"])
+    }
 }

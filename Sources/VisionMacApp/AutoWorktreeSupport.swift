@@ -34,6 +34,14 @@ struct PendingWorktreeSend {
     var goal: String?
     /// What goes back in the composer when the message is taken back.
     var draft: String { goal != nil ? "/goal " + prompt : prompt }
+    /// What names the branch: the words, without the lines a chip or a recalled picture adds ("Attached file: /…"),
+    /// so a message of only an attachment gets the default name rather than one made of a local path.
+    var branchPrompt: String {
+        guard ComposerLinks.mayName(prompt) else { return prompt }
+        return prompt.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { ComposerLinks.parse(line: $0) == nil }
+            .joined(separator: "\n")
+    }
 }
 
 /// Where a chat's own worktree is, before its first message runs.
@@ -170,6 +178,15 @@ extension AppModel {
                 finishingWorktree = session
                 return
             }
+            // Files `.gitignore` hides (a `.env.local`, local fixtures) don't count as work, but removing the
+            // worktree would delete them: ask rather than archive.
+            let ignored = await transport.worktrees.ignoredFiles(in: ref)
+            if !ignored.isEmpty {
+                let named = ignored.prefix(4).map { "“\($0)”" }.joined(separator: ", ") + (ignored.count > 4 ? " and \(ignored.count - 4) more" : "")
+                transport.banner = "“\(ref.branch)” wasn't archived: its worktree holds files .gitignore hides (\(named)), which removing it would delete. Copy what you need, then use Finish…"
+                finishingWorktree = session
+                return
+            }
             // A message sent while git looked: the chat is working in that folder now, so it stays.
             guard !session.running,
                   transport.sessions.contains(where: { $0.id == session.id }) else { return }
@@ -177,12 +194,19 @@ extension AppModel {
                 ? "Archived; its worktree held nothing to merge, so \(ref.branch) was removed"
                 : "Archived; its worktree folder was already gone"
             if status.exists {
-                do {
-                    try await transport.worktrees.cleanUp(ref)
-                } catch {
-                    // `cleanUp` refuses rather than lose anything; what it kept stays on disk.
-                    reason = "Archived; \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+                // One git job at a time in the main checkout (see `exclusiveMerge`): `branch -d` racing another chat's
+                // auto-merge would fail on its locks.
+                let git = transport.worktrees
+                let failure: String? = await transport.exclusiveMerge {
+                    do {
+                        try await git.cleanUp(ref)
+                        return nil
+                    } catch {
+                        // `cleanUp` refuses rather than lose anything; what it kept stays on disk.
+                        return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    }
                 }
+                if let failure { reason = "Archived; \(failure)" }
             }
             transport.archiveSession(session.id, reason: reason)
         }
@@ -199,10 +223,14 @@ struct AutoWorktreeBar: View {
     let session: SessionVM
     private var prefs: WorktreePreferences { model.transport.worktreePreferences }
 
-    /// A code chat that hasn't started: the checkbox decides where it will run.
-    private var offersChoice: Bool {
-        session.historyBucket == .code && !session.isAgent && session.cwd != nil
-            && session.worktree == nil && !session.hasConversation && !session.worktreeOptOut
+    /// The folder of a code chat that may still choose where it runs, by what is cheap to read: the bar asks
+    /// `hasConversation` (which reads the timeline, so the bar would follow every streamed token) only after these,
+    /// and only for a folder known to be a repository.
+    fileprivate static func choiceFolder(_ session: SessionVM) -> String? {
+        guard !session.worktreeOptOut, session.worktree == nil, session.historyBucket == .code, !session.isAgent else {
+            return nil
+        }
+        return session.cwd
     }
 
     var body: some View {
@@ -222,13 +250,27 @@ struct AutoWorktreeBar: View {
             case .failed(let reason, _):
                 failure(reason)
             case nil:
-                if offersChoice, let cwd = session.cwd, case .repository = prefs.repoState(of: cwd) {
+                if let cwd = Self.choiceFolder(session), case .repository = prefs.repoState(of: cwd),
+                   !session.hasConversation {
                     checkbox(cwd)
                 }
             }
         }
-        .task(id: offersChoice ? session.cwd : nil) {
-            if offersChoice, let cwd = session.cwd { await prefs.resolve(cwd) }
+    }
+
+    /// Finds out whether the chat's folder is a repository, so the checkbox can show. It hangs off a view that is
+    /// always there (`ChatContextBars`' background): a `.task` on the bar's `Group` attached to nothing while the
+    /// bar was empty, which is exactly when the answer was needed.
+    struct Resolver: View {
+        @Environment(AppModel.self) private var model
+        let session: SessionVM
+
+        var body: some View {
+            Color.clear.task(id: AutoWorktreeBar.choiceFolder(session)) {
+                // Read here, not in the body: a chat that has begun has nothing to choose.
+                guard let cwd = AutoWorktreeBar.choiceFolder(session), !session.hasConversation else { return }
+                await model.transport.worktreePreferences.resolve(cwd)
+            }
         }
     }
 
@@ -257,10 +299,7 @@ struct AutoWorktreeBar: View {
             }
             HStack(spacing: 6) {
                 Spacer(minLength: 0)
-                Button("Edit Message") {
-                    let attachments = model.transport.cancelWorktreeSend(session)
-                    if !attachments.isEmpty { model.pendingComposerAttachments = attachments }
-                }
+                Button("Edit Message") { model.transport.cancelWorktreeSend(session) }
                 Button("Try Again") { model.transport.retryWorktreeSend(session) }
                 Button("Send in My Checkout") { model.transport.sendInMainCheckout(session) }
                     .buttonStyle(.borderedProminent)

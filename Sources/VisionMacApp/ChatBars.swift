@@ -55,6 +55,7 @@ struct ChatContextBars: View {
             }
             AutoWorktreeBar(session: session)
         }
+        .background(AutoWorktreeBar.Resolver(session: session))
     }
 
     private func worktreeBar(_ worktree: WorktreeRef) -> some View {
@@ -283,7 +284,12 @@ struct FinishWorktreeSheet: View {
         Task {
             defer { working = false }
             do {
-                try await transport.worktrees.discard(worktree)
+                // In line with the merges into the same checkout: removing a branch takes its ref locks too.
+                let git = transport.worktrees
+                let discarded: Result<Void, Error> = await transport.exclusiveMerge {
+                    do { try await git.discard(worktree); return .success(()) } catch { return .failure(error) }
+                }
+                try discarded.get()
                 transport.archiveSession(session.id, reason: "Discarded worktree \(worktree.branch) without merging")
                 dismiss()
             } catch {
