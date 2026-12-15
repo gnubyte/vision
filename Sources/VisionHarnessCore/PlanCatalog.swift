@@ -349,7 +349,11 @@ public enum PlanCatalog {
             ids = listed.filter(isOpenAIChatModel)
             if let best = recommendedOpenAIModel(listed) { ids = [best] + ids.filter { $0 != best } }
         } else {
-            if plan.id == "fireworks" || plan.id == "digitalocean" { ids = listed.filter(isChatModel) }
+            if plan.id == "fireworks" || plan.id == "digitalocean" {
+                ids = listed.filter(isChatModel)
+                // Nothing that looks like a chat model (a key limited to embeddings, say): offer the plan's own.
+                if ids.isEmpty { return plan.models }
+            }
             // The plan's own models that are served, in its order, then everything else as listed.
             let known = plan.models.map(\.id).filter(ids.contains)
             ids = known + ids.filter { !known.contains($0) }

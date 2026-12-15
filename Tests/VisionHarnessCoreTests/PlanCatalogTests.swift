@@ -98,6 +98,8 @@ final class PlanCatalogTests: XCTestCase {
         XCTAssertEqual(offered.first?.contextWindow, 1_000_000)
         XCTAssertEqual(PlanCatalog.models(for: plan("digitalocean"), listed: nil).map(\.id).first, "glm-5.3",
                        "without a list, the plan's own models")
+        XCTAssertEqual(PlanCatalog.models(for: plan("fireworks"), listed: ["accounts/fireworks/models/nomic-embed-text-v1.5"]).map(\.id),
+                       plan("fireworks").models.map(\.id), "a list with nothing that chats falls back to the plan's own")
     }
 
     func testOnlyTheQwenCodingPlanIsInteractiveOnly() {
