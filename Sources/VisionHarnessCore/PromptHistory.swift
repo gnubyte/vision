@@ -151,6 +151,26 @@ public struct PromptRecall: Equatable, Sendable {
         return out
     }
 
+    /// A prompt as the history keys find it: its words and the pictures and files it carried.
+    public struct Source: Sendable {
+        public var text: String
+        public var attachments: [AttachmentReference]
+
+        public init(text: String, attachments: [AttachmentReference] = []) {
+            self.text = text
+            self.attachments = attachments
+        }
+    }
+
+    /// The candidates from prompts that may have carried pictures and files: each one's words with a line for every
+    /// one of them still kept ("Attached image: /…", see `ComposerLinks.recallText`), so a recalled prompt brings them
+    /// back as text the composer shows as cards and sends as pictures again.
+    public static func candidates(chat: [Source], others: [Source], limit: Int = 300) -> [String] {
+        candidates(chat: chat.map { ComposerLinks.recallText($0.text, attachments: $0.attachments) },
+                   others: others.map { ComposerLinks.recallText($0.text, attachments: $0.attachments) },
+                   limit: limit)
+    }
+
     public var isBrowsing: Bool { position != nil }
 
     /// The text the walk has in the box now (nil while not walking).

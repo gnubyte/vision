@@ -112,6 +112,37 @@ final class ComposerMediaHostTests: XCTestCase {
         XCTAssertEqual(vm.entries.first { $0.id == "m3" }?.message?.attachments, [late, shot])
     }
 
+    // MARK: Pictures a prompt names by path
+
+    func testAPictureNamedByPathGoesAsAPictureAgain() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let kept = folder.appendingPathComponent("0123456789abcdef-Pasted-Image-1.png")
+        try png().write(to: kept)
+        let notPicture = folder.appendingPathComponent("notes.txt")
+        try Data("words".utf8).write(to: notPicture)
+        let gone = folder.appendingPathComponent("gone.png").path
+
+        let loaded = await ReferencedPictures.load([kept.path, gone, notPicture.path])
+        XCTAssertEqual(loaded.attachments, [MessageAttachment(kind: .image, name: "Pasted-Image-1.png", data: png())])
+        XCTAssertEqual(loaded.missing, [gone, notPicture.path])
+    }
+
+    func testFilesTheCardsLinkToAreReadOffTheDisk() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("plan.md")
+        try Data(repeating: 7, count: 1234).write(to: file)
+        let read = await LinkedFileInfo.read(file.path)
+        XCTAssertEqual(read, LinkedFileInfo(exists: true, isFolder: false, bytes: 1234, packageKind: nil))
+        let dir = await LinkedFileInfo.read(folder.path)
+        XCTAssertTrue(dir.exists && dir.isFolder)
+        let missing = await LinkedFileInfo.read(folder.appendingPathComponent("nope").path)
+        XCTAssertFalse(missing.exists)
+    }
+
     // MARK: Copying a picture
 
     func testAPictureKnowsItsOwnType() {

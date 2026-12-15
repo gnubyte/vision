@@ -297,7 +297,10 @@ struct PromptHistorySheet: View {
                     Self.copyToPasteboard(PromptHistoryExport.markdown([record]))
                 }
                 Button("Reuse in composer") {
-                    model.pendingComposerText = record.text
+                    // Its pictures and files come back as lines with their kept paths: cards in the composer,
+                    // pictures again when it is sent.
+                    model.pendingComposerText = ComposerLinks.recallText(record.text,
+                                                                         attachments: record.attachmentFiles ?? [])
                     dismiss()
                 }
                 if let files = record.attachmentFiles, files.contains(where: { $0.url != nil }) {

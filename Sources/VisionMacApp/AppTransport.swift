@@ -1425,7 +1425,7 @@ public final class AppTransport {
         let attachments = leftovers.flatMap(\.attachments)
         if sendNow, send(text, sessionID: vm.id, attachments: attachments) { return }
         // Not sent (stopped, or the model's server is switching): back to the box, nothing lost.
-        if !text.isEmpty { vm.returnedDraft = text }
+        returnToBox(text, attachments: attachments, in: vm)
         let notice = "Not sent — the agent stopped before reading it. It is back in the box."
         vm.note(notice)
         log.recordItem(vm.id, kind: "notice", text: notice, toolName: nil, argSummary: nil, output: nil, isError: false)

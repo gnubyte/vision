@@ -10,6 +10,24 @@ final class PromptRecallTests: XCTestCase {
         XCTAssertEqual(PromptRecall.candidates(chat: ["a", "b", "c"], others: ["d"], limit: 2), ["a", "b"])
     }
 
+    func testARecalledPromptBringsItsPicturesAsLines() {
+        let shot = AttachmentReference(name: "shot.png", kind: .image, bytes: 9, path: "/kept/0123456789abcdef-shot.png")
+        let notes = AttachmentReference(name: "notes.md", kind: .file, bytes: 4, path: "/kept/fedcba9876543210-notes.md")
+        let items = PromptRecall.candidates(
+            chat: [.init(text: "Fix the header", attachments: [shot]),
+                   .init(text: "Fix the header\n\nAttached image: /kept/0123456789abcdef-shot.png"),
+                   .init(text: "plain")],
+            others: [.init(text: "Summarise", attachments: [notes, shot])])
+        XCTAssertEqual(items, [
+            "Fix the header\n\nAttached image: /kept/0123456789abcdef-shot.png",
+            "plain",
+            "Summarise\n\nAttached file: /kept/fedcba9876543210-notes.md\nAttached image: /kept/0123456789abcdef-shot.png",
+        ], "the same prompt shown and on record is one candidate, its picture once")
+        // Every line names a path the composer can show and send.
+        XCTAssertEqual(ComposerLinks.referenced(in: items[2]), [.file("/kept/fedcba9876543210-notes.md"),
+                                                                .image("/kept/0123456789abcdef-shot.png")])
+    }
+
     func testUpWalksBackAndDownBringsTheDraftBack() {
         var recall = PromptRecall(items: ["newest", "middle", "oldest"])
         XCTAssertFalse(recall.isBrowsing)

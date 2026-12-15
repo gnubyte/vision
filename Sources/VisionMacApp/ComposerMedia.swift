@@ -1,16 +1,23 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import ImageIO
+import Quartz
 import VisionHarnessCore
 
 // MARK: - Pictures, files and folders in the composer and in the messages you sent
 //
-// What waits in the box shows above the prompt: pictures as small thumbnails (click to enlarge, × to take one off),
-// linked folders and files as chips with their icon and name. ⌘V, the right-click Paste and a drop into the prompt take
-// a picture (a screenshot, Preview's Copy, a browser's Copy Image) or files from Finder: a picture is attached, a folder
-// becomes a folder chip, any other file a file chip (`ComposerLinks`). The message you send shows the same thumbnails
-// and chips under its bubble; the message itself carries the links as lines with their absolute paths, which is what
-// the model reads and what ⌃↑ brings back.
+// What waits in the box shows inside it, above the prompt, as cards: a picture as a square thumbnail (click to
+// enlarge), a folder or file as a document tile with its type ("PDF", "DMG"), its name and its size (click to Quick
+// Look); × on hover takes one off. ⌘V, the right-click Paste and a drop into the prompt take a picture (a screenshot,
+// Preview's Copy, a browser's Copy Image) or files from Finder: a picture is attached, a folder becomes a folder card,
+// any other file a file card linked by path (`ComposerLinks`). The message you send shows the same cards under its
+// bubble; the message itself carries the links as lines with their absolute paths, which is what the model reads.
+//
+// A prompt brought back into the box (⌃↑, Prompt History ▸ Reuse, a draft after a relaunch, a message the agent never
+// read) turns its pictures and files into lines too — "Attached image: /…/attachments/ab12…-shot.png" — so it is all
+// text you can read and edit. While those lines are in the prompt the tray shows them as cards with a dashed outline,
+// and sending makes each picture still on disk a picture of the message again.
 
 /// What a paste or a drop brought into the composer, besides text.
 enum ComposerMedia {
@@ -124,61 +131,107 @@ final class ComposerTextView: NSTextView {
 
 // MARK: - The tray above the prompt
 
-/// What waits to go out with the next message, above the prompt: picture thumbnails, then folder and file chips.
+/// Sizes and corners shared by every attachment card, in the composer and under a sent message.
+enum AttachmentCard {
+    /// A card's height in the composer: a picture is a square of it, a file or folder card is a row this tall.
+    static let height: CGFloat = 64
+    /// Under a sent message, a file card is a little smaller; pictures stay this square.
+    static let compactHeight: CGFloat = 50
+    static let corner: CGFloat = 12
+    /// The widest a card's name runs before it is cut in the middle.
+    static let nameWidth: CGFloat = 220
+}
+
+/// What waits to go out with the next message, inside the composer above the prompt: pictures as square thumbnails,
+/// folders and files as cards with a document tile, the name and the size. Pictures and files the prompt's own text
+/// names by path ("Attached image: /…", a recalled prompt) show too, with a dashed outline: × takes the line out of the
+/// text. One row, as tall as a card, scrolling sideways when there are more than fit — so the box grows by one fixed
+/// step when the tray appears, and never again while thumbnails load.
 struct ComposerTray: View {
     @Binding var folders: [String]
     @Binding var fileLinks: [String]
     @Binding var attachments: [MessageAttachment]
+    /// Pictures and files the prompt's text names (`ComposerLinks.referenced`).
+    var referenced: [ComposerLink] = []
+    /// Takes a referenced picture's or file's line out of the prompt.
+    var onRemoveReference: (ComposerLink) -> Void = { _ in }
     @State private var enlarged: EnlargedImage?
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(alignment: .center, spacing: 8) {
                 ForEach(attachments.filter { $0.kind == .image }, id: \.trayID) { attachment in
-                    MediaThumbnail(source: .data(attachment.data), name: attachment.name,
-                                   onEnlarge: { enlarged = EnlargedImage(data: $0, name: attachment.name) },
-                                   onRemove: { attachments.removeAll { $0 == attachment } })
+                    ImageCard(source: .data(attachment.data), name: attachment.name,
+                              onEnlarge: { enlarged = EnlargedImage(data: $0, name: attachment.name) },
+                              onRemove: { attachments.removeAll { $0 == attachment } })
+                }
+                ForEach(referencedPictures, id: \.self) { link in
+                    ImageCard(source: .file(URL(fileURLWithPath: link.path)),
+                              name: AttachmentStore.attachedName(ofKeptFile: link.path), referencedPath: link.path,
+                              onEnlarge: { enlarged = EnlargedImage(data: $0, name: link.name) },
+                              onRemove: { onRemoveReference(link) })
                 }
                 ForEach(folders, id: \.self) { folder in
-                    LinkChip(link: .folder(folder), note: "joins this chat with your message") {
+                    FileCard(name: ComposerLink.folder(folder).name, path: folder, isFolder: true,
+                             note: "joins this chat with your message") {
                         folders.removeAll { $0 == folder }
                     }
                 }
                 ForEach(fileLinks, id: \.self) { file in
-                    LinkChip(link: .file(file), note: "the message names it by its full path") {
+                    FileCard(name: ComposerLink.file(file).name, path: file,
+                             note: "the message names it by its full path") {
                         fileLinks.removeAll { $0 == file }
                     }
                 }
                 ForEach(attachments.filter { $0.kind != .image }, id: \.trayID) { attachment in
-                    LinkChip(name: attachment.name, icon: LinkChip.icon(forFileNamed: attachment.name),
-                             help: "\(attachment.name) — sent with your message") {
+                    FileCard(name: attachment.name, bytes: attachment.data.count, data: attachment.data,
+                             note: "sent with your message") {
                         attachments.removeAll { $0 == attachment }
                     }
                 }
+                ForEach(referencedFiles, id: \.self) { link in
+                    FileCard(name: AttachmentStore.attachedName(ofKeptFile: link.path), path: link.path,
+                             referenced: true, note: "named in the prompt by its full path") {
+                        onRemoveReference(link)
+                    }
+                }
             }
-            // Room for the thumbnails' remove buttons, which sit over their corners.
-            .padding(.top, 5)
-            .padding(.trailing, 5)
-            .padding(.bottom, 2)
+            // Room for the remove buttons, which sit over the cards' corners.
+            .padding(.top, 7)
+            .padding(.trailing, 7)
+            .padding(.leading, 1)
+            .padding(.bottom, 1)
         }
+        .frame(height: AttachmentCard.height + 8)
         .sheet(item: $enlarged) { item in
             EnlargedImageSheet(item: item) { enlarged = nil }
         }
     }
+
+    private var referencedPictures: [ComposerLink] { referenced.filter { $0.kind == .image } }
+
+    /// File lines the text names, less the ones a chip already shows.
+    private var referencedFiles: [ComposerLink] {
+        referenced.filter { $0.kind == .file && !fileLinks.contains($0.path) }
+    }
 }
 
-private extension MessageAttachment {
+extension MessageAttachment {
     /// Identity in a list without hashing the bytes on every redraw.
     var trayID: String { "\(name)|\(data.count)|\(data.suffix(256).hashValue)" }
 }
 
-/// A picture as a small rounded thumbnail: click to enlarge, right-click to copy or save, × (when given) to take it off.
-/// Decoded off the main thread at the size it is shown.
-struct MediaThumbnail: View {
-    static let side: CGFloat = 56
+// MARK: - The cards
 
+/// A picture as a square thumbnail card: click to enlarge, right-click to copy, save or find it, × on hover (when
+/// given) to take it off. Decoded off the main thread at the size it is shown, and remembered for the next redraw.
+/// A picture the prompt names by path (`referencedPath`) has a dashed outline; one that isn't there any more shows a
+/// broken picture with the path in its tooltip.
+struct ImageCard: View {
     let source: ImageSource
     let name: String
+    var side: CGFloat = AttachmentCard.height
+    var referencedPath: String? = nil
     var onEnlarge: (Data) -> Void
     var onRemove: (() -> Void)? = nil
     @State private var thumbnail: NSImage?
@@ -186,169 +239,594 @@ struct MediaThumbnail: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.surface)
+            Theme.surface
             if let thumbnail {
                 Image(nsImage: thumbnail)
                     .resizable()
                     .scaledToFill()
+            } else if failed {
+                VStack(spacing: 3) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.system(size: 17))
+                    Text(path == nil ? "Can't show" : "Missing")
+                        .font(.system(size: 9.5, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
             } else {
-                Image(systemName: failed ? "photo.badge.exclamationmark" : "photo")
+                Image(systemName: "photo")
                     .foregroundStyle(.tertiary)
             }
         }
-        .frame(width: Self.side, height: Self.side)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.hairline))
-        .contentShape(Rectangle())
-        .onTapGesture { enlarge() }
-        .imageMenu(source, name: name, enlarge: onEnlarge)
-        .overlay(alignment: .topTrailing) {
-            if let onRemove {
-                Button(action: onRemove) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
-                        .symbolRenderingMode(.palette)
-                        .foregroundStyle(.white, Color.black.opacity(0.6))
-                }
-                .buttonStyle(.plain)
-                .offset(x: 5, y: -5)
-                .help("Remove \(name)")
-                .accessibilityLabel("Remove \(name)")
+        .frame(width: side, height: side)
+        .clipShape(RoundedRectangle(cornerRadius: AttachmentCard.corner, style: .continuous))
+        .overlay(CardOutline(referenced: referencedPath != nil))
+        .overlay(alignment: .bottomLeading) {
+            if referencedPath != nil, thumbnail != nil {
+                Image(systemName: "link")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(3.5)
+                    .background(Color.black.opacity(0.55), in: Circle())
+                    .padding(4)
+                    .accessibilityHidden(true)
             }
         }
-        .help("\(name) — click to enlarge, right-click to copy or save")
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Picture \(name)")
+        .contentShape(RoundedRectangle(cornerRadius: AttachmentCard.corner, style: .continuous))
+        .onTapGesture { enlarge() }
+        .contextMenu { menu }
+        .help(help)
+        .cardChrome(label: (referencedPath != nil ? "Picture named in the prompt, " : "Picture ") + name,
+                    activate: enlarge, onRemove: onRemove)
         .task(id: sourceKey) { await load() }
+    }
+
+    private var path: String? {
+        if case .file(let url) = source { return url.path }
+        return nil
+    }
+
+    private var help: String {
+        if failed, let path { return "Not found: \(path)" }
+        if let referencedPath {
+            return "\(referencedPath)\nNamed in the prompt — sent as a picture with it. Click to enlarge."
+        }
+        return "\(name) — click to enlarge, right-click to copy or save"
+    }
+
+    @ViewBuilder
+    private var menu: some View {
+        if !failed {
+            Button("Enlarge") { enlarge() }
+            Button("Copy Image") {
+                Task { @MainActor in if let data = await source.load() { ImageClipboard.copy(data) } }
+            }
+            Button("Save Image…") {
+                Task { @MainActor in if let data = await source.load() { ImageClipboard.save(data, suggestedName: name) } }
+            }
+        }
+        if let path {
+            Divider()
+            if !failed {
+                Button("Quick Look") { QuickLookPreview.shared.show(URL(fileURLWithPath: path)) }
+                Button("Reveal in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                }
+            }
+            Button("Copy Path") { CardActions.copy(path) }
+        }
+        if let onRemove {
+            Divider()
+            Button("Remove", action: onRemove)
+        }
     }
 
     /// What the thumbnail is of, cheap to compare on every redraw (comparing the bytes themselves is not).
     private var sourceKey: String {
         switch source {
-        case .data(let data): return "\(data.count)|\(data.suffix(256).hashValue)"
-        case .file(let url): return url.path
+        case .data(let data): return "\(data.count)|\(data.suffix(256).hashValue)|\(side)"
+        case .file(let url): return "\(url.path)|\(side)"
         }
     }
 
     private func enlarge() {
+        guard !failed else { return }
         Task { @MainActor in
             if let data = await source.load() { onEnlarge(data) }
         }
     }
 
     private func load() async {
+        let key = sourceKey
+        if let cached = CardThumbnails.cache.object(forKey: key as NSString) {
+            thumbnail = cached
+            failed = false
+            return
+        }
         let source = source
-        let pixels = Int(Self.side * 2)
+        let pixels = Int(side * 2)
         let small = await Task.detached(priority: .utility) { () -> Data? in
-            guard let data = await source.load() else { return nil }
-            return ImageThumbnails.make(from: data, maxEdge: pixels)
+            switch source {
+            case .data(let data): return ImageThumbnails.make(from: data, maxEdge: pixels)
+            // Straight from the file: ImageIO reads what the thumbnail needs, not the whole picture into memory.
+            case .file(let url): return CardThumbnails.make(fromFile: url, maxEdge: pixels)
+            }
         }.value
         guard !Task.isCancelled else { return }
         if let small, let image = NSImage(data: small) {
+            CardThumbnails.cache.setObject(image, forKey: key as NSString)
             thumbnail = image
+            failed = false
         } else {
+            thumbnail = nil
             failed = true
         }
     }
 }
 
-/// A folder or a file as a chip: its icon and name, the full path on hover and in the right-click menu, and × (when
-/// given) to take it off.
-struct LinkChip: View {
+/// Thumbnails already decoded, so a card scrolled back into view (or redrawn) doesn't decode its picture again.
+@MainActor
+enum CardThumbnails {
+    static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 300
+        return cache
+    }()
+
+    /// A small JPEG of the picture file at `url`, at most `maxEdge` pixels on its long side; nil when it isn't there
+    /// or isn't a picture.
+    nonisolated static func make(fromFile url: URL, maxEdge: Int) -> Data? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxEdge,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? out as Data : nil
+    }
+}
+
+/// A folder or a file as a card: a tile (a document outline with the file's type on it — "PDF", "DMG", "SWIFT" — or a
+/// folder), then the name and, under it, the size or "Folder". Click to Quick Look it; right-click to open, reveal or
+/// copy its path; × on hover (when given) to take it off. Sizes of files on disk are read off the main thread.
+struct FileCard: View {
     let name: String
-    let icon: NSImage
-    let help: String
+    /// Where it is on disk (a linked file or folder, a kept attachment); nil for bytes only in memory.
     var path: String? = nil
+    var isFolder = false
+    /// The size when it is already known (an attachment's bytes).
+    var bytes: Int? = nil
+    /// The bytes of a file waiting in the composer, for Quick Look.
+    var data: Data? = nil
+    /// Named by a line in the prompt's text rather than a chip: a dashed outline.
+    var referenced = false
+    var compact = false
+    var note: String? = nil
     var onRemove: (() -> Void)? = nil
-
-    init(name: String, icon: NSImage, help: String, path: String? = nil, onRemove: (() -> Void)? = nil) {
-        self.name = name
-        self.icon = icon
-        self.help = help
-        self.path = path
-        self.onRemove = onRemove
-    }
-
-    init(link: ComposerLink, note: String? = nil, onRemove: (() -> Void)? = nil) {
-        self.init(name: link.name,
-                  icon: link.kind == .folder ? Self.folderIcon : Self.icon(forFileNamed: link.name),
-                  help: link.path + (note.map { " — \($0)" } ?? ""),
-                  path: link.path, onRemove: onRemove)
-    }
+    @State private var info: LinkedFileInfo?
 
     var body: some View {
-        HStack(spacing: 6) {
-            Image(nsImage: icon)
-                .resizable()
-                .frame(width: 18, height: 18)
-            Text(name)
-                .font(Theme.mono(11))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 220, alignment: .leading)
-                .fixedSize(horizontal: true, vertical: false)
-            if let onRemove {
-                Button(action: onRemove) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        HStack(spacing: compact ? 8 : 10) {
+            DocumentTile(name: name, isFolder: isFolder || info?.isFolder == true, missing: info?.exists == false,
+                         height: height - (compact ? 12 : 16))
+            VStack(alignment: .leading, spacing: compact ? 1 : 2) {
+                Text(name)
+                    .font(.system(size: compact ? 12 : 13))
+                    .foregroundStyle(info?.exists == false ? .secondary : .primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                HStack(spacing: 3) {
+                    if referenced {
+                        Image(systemName: "link").font(.system(size: 8.5, weight: .semibold))
+                    }
+                    Text(secondary)
+                        .lineLimit(1)
                 }
-                .buttonStyle(.plain)
-                .help("Remove \(name)")
-                .accessibilityLabel("Remove \(name)")
+                .font(.system(size: compact ? 10.5 : 11))
+                .foregroundStyle(info?.exists == false ? AnyShapeStyle(Theme.errorTint) : AnyShapeStyle(.secondary))
             }
+            .frame(maxWidth: AttachmentCard.nameWidth, alignment: .leading)
+            .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.leading, 6)
-        .padding(.trailing, onRemove == nil ? 9 : 6)
-        .padding(.vertical, 5)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 1))
+        .padding(.leading, compact ? 6 : 8)
+        .padding(.trailing, compact ? 12 : 14)
+        .frame(height: height)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: AttachmentCard.corner, style: .continuous))
+        .overlay(CardOutline(referenced: referenced))
+        .contentShape(RoundedRectangle(cornerRadius: AttachmentCard.corner, style: .continuous))
+        .onTapGesture { preview() }
+        .contextMenu { menu }
         .help(help)
-        .contextMenu {
-            if let path {
-                Button("Copy Path") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(path, forType: .string)
-                }
-                Button("Reveal in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-                }
-            }
+        .cardChrome(label: "\(isFolder ? "Folder" : "File") \(name), \(secondary)", activate: preview,
+                    onRemove: onRemove)
+        .task(id: path) {
+            guard let path else { return }
+            info = await LinkedFileInfo.read(path)
         }
     }
 
-    /// Icons by type, not by file: Finder's icon for the kind, without reading the disk.
-    static let folderIcon = NSWorkspace.shared.icon(for: .folder)
+    private var height: CGFloat { compact ? AttachmentCard.compactHeight : AttachmentCard.height }
 
-    static func icon(forFileNamed name: String) -> NSImage {
+    private var secondary: String {
+        if info?.exists == false { return "Not found" }
+        if isFolder || info?.isFolder == true { return info?.packageKind ?? "Folder" }
+        if let size = bytes ?? info?.bytes { return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file) }
+        if let kind = info?.packageKind { return kind }
+        return path == nil ? "File" : " "
+    }
+
+    private var help: String {
+        let where_ = path ?? name
+        if info?.exists == false { return "Not found: \(where_)" }
+        return where_ + (note.map { " — \($0)" } ?? "") + "\nClick to Quick Look"
+    }
+
+    private var canPreview: Bool { info?.exists != false && (path != nil || data != nil) }
+
+    private func preview() {
+        guard canPreview else { return }
+        if let path {
+            QuickLookPreview.shared.show(URL(fileURLWithPath: path))
+        } else if let data {
+            QuickLookPreview.shared.show(data: data, name: name)
+        }
+    }
+
+    @ViewBuilder
+    private var menu: some View {
+        if canPreview {
+            Button("Quick Look") { preview() }
+        }
+        if let path, info?.exists != false {
+            Button("Open") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+            Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+        }
+        if let path {
+            Button("Copy Path") { CardActions.copy(path) }
+        }
+        if let onRemove {
+            Divider()
+            Button("Remove", action: onRemove)
+        }
+    }
+}
+
+/// What a card says about a linked file or folder, read off the disk (never on the main thread).
+struct LinkedFileInfo: Sendable, Equatable {
+    var exists: Bool
+    var isFolder: Bool
+    var bytes: Int?
+    /// For a bundle (an app, a package): what Finder calls it, shown in place of a size.
+    var packageKind: String?
+
+    static func read(_ path: String) async -> LinkedFileInfo {
+        await Task.detached(priority: .utility) {
+            let url = URL(fileURLWithPath: path)
+            guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .fileSizeKey,
+                                                                 .localizedTypeDescriptionKey]) else {
+                return LinkedFileInfo(exists: false, isFolder: false, bytes: nil, packageKind: nil)
+            }
+            let directory = values.isDirectory == true
+            let package = directory && values.isPackage == true
+            return LinkedFileInfo(exists: true, isFolder: directory && !package, bytes: values.fileSize,
+                                  packageKind: package ? values.localizedTypeDescription : nil)
+        }.value
+    }
+}
+
+/// A file's tile: a document outline with its type in capitals at the bottom left ("DMG", "PDF", "SWIFT"), or a
+/// folder.
+struct DocumentTile: View {
+    let name: String
+    let isFolder: Bool
+    var missing = false
+    let height: CGFloat
+
+    var body: some View {
+        let width = (height * 0.8).rounded()
+        Group {
+            if isFolder {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: height * 0.6))
+                    .foregroundStyle(Theme.accent.opacity(0.85))
+                    .frame(width: width, height: height)
+            } else {
+                ZStack(alignment: .bottomLeading) {
+                    DocumentOutline(fold: width * 0.3)
+                        .fill(Theme.raised)
+                    DocumentOutline(fold: width * 0.3)
+                        .stroke(Color.primary.opacity(0.35), style: StrokeStyle(lineWidth: 1, lineJoin: .round))
+                    if missing {
+                        Image(systemName: "questionmark")
+                            .font(.system(size: height * 0.3, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if !label.isEmpty {
+                        Text(label)
+                            .font(.system(size: max(7, height * 0.17), weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                            .padding(.leading, 4)
+                            .padding(.trailing, 2)
+                            .padding(.bottom, 4)
+                    }
+                }
+                .frame(width: width, height: height)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    /// The type in capitals: the extension, at most five letters.
+    private var label: String {
         let ext = (name as NSString).pathExtension
-        return NSWorkspace.shared.icon(for: ext.isEmpty ? .data : (UTType(filenameExtension: ext) ?? .data))
+        return ext.count <= 5 ? ext.uppercased() : String(ext.prefix(4)).uppercased()
+    }
+}
+
+/// A sheet of paper with its top right corner folded down.
+struct DocumentOutline: Shape {
+    var fold: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let r: CGFloat = 3
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - fold, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + fold))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+        path.addQuadCurve(to: CGPoint(x: rect.maxX - r, y: rect.maxY), control: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+        path.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.maxY - r), control: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+        path.addQuadCurve(to: CGPoint(x: rect.minX + r, y: rect.minY), control: CGPoint(x: rect.minX, y: rect.minY))
+        path.closeSubpath()
+        // The fold.
+        path.move(to: CGPoint(x: rect.maxX - fold, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - fold, y: rect.minY + fold))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + fold))
+        return path
+    }
+}
+
+/// A card's edge: a hairline, or dashed for a picture or file the prompt names by path.
+struct CardOutline: View {
+    var referenced = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: AttachmentCard.corner, style: .continuous)
+        if referenced {
+            shape.strokeBorder(Color.primary.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+        } else {
+            shape.strokeBorder(Theme.hairline, lineWidth: 1)
+        }
+    }
+}
+
+@MainActor
+enum CardActions {
+    static func copy(_ path: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+    }
+}
+
+private struct CardChrome: ViewModifier {
+    let label: String
+    let activate: () -> Void
+    let onRemove: (() -> Void)?
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .topTrailing) {
+                if let onRemove, hovering {
+                    Button(action: onRemove) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.white, Color.black.opacity(0.7))
+                            .background(Circle().fill(Theme.raised).padding(2))
+                    }
+                    .buttonStyle(.plain)
+                    .offset(x: 6, y: -6)
+                    .help("Remove")
+                    .transition(.opacity)
+                }
+            }
+            .onHover { inside in
+                withAnimation(.easeOut(duration: 0.12)) { hovering = inside }
+            }
+            // One element for VoiceOver and Full Keyboard Access, with Remove as an action of its own, so taking a
+            // card off never depends on hovering it.
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { activate() }
+            .accessibilityActions {
+                if let onRemove { Button("Remove", action: onRemove) }
+            }
+    }
+}
+
+private extension View {
+    func cardChrome(label: String, activate: @escaping () -> Void, onRemove: (() -> Void)?) -> some View {
+        modifier(CardChrome(label: label, activate: activate, onRemove: onRemove))
+    }
+}
+
+// MARK: - Quick Look
+
+/// The Quick Look panel for a card's file. Quick Look asks the responder chain who controls its panel, so this
+/// responder hangs at the end of the window's chain and answers for the files it was asked to show.
+@MainActor
+final class QuickLookPreview: NSResponder {
+    static let shared = QuickLookPreview()
+    private var items: [URL] = []
+
+    func show(_ url: URL) {
+        items = [url]
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow, let panel = QLPreviewPanel.shared() else {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        install(in: window)
+        if panel.isVisible {
+            panel.updateController()
+            panel.reloadData()
+        } else {
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    /// Bytes only in memory (a file waiting in the composer): written to a temporary file first, off the main thread.
+    func show(data: Data, name: String) {
+        Task { @MainActor in
+            let url = await Task.detached(priority: .userInitiated) { () -> URL? in
+                let folder = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("VisionQuickLook", isDirectory: true)
+                    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                let url = folder.appendingPathComponent(name.isEmpty ? "Attachment" : name)
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try data.write(to: url, options: .atomic)
+                    return url
+                } catch {
+                    return nil
+                }
+            }.value
+            if let url { show(url) }
+        }
+    }
+
+    private func install(in window: NSWindow) {
+        var responder: NSResponder = window
+        while let next = responder.nextResponder {
+            if next === self { return }
+            responder = next
+        }
+        responder.nextResponder = self
+    }
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { true }
+
+    // (Quick Look calls these on the main thread.)
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated { panel.dataSource = self }
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated { panel.dataSource = nil }
+    }
+}
+
+extension QuickLookPreview: @preconcurrency QLPreviewPanelDataSource {
+    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { items.count }
+
+    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
+        items[index] as NSURL
+    }
+}
+
+// MARK: - Lines in the prompt that name pictures and files
+
+/// Reads which pictures and files the prompt names ("Attached image: /…"), a moment after typing stops, off the main
+/// thread — so a long pasted text isn't read line by line on every keystroke. A text that can't name any (no
+/// "Attached " in it) is answered at once.
+@MainActor
+final class ComposerReferences {
+    private var task: Task<Void, Never>?
+    private var lastText: String?
+
+    func update(_ text: String, apply: @escaping @MainActor ([ComposerLink]) -> Void) {
+        guard text != lastText else { return }
+        lastText = text
+        task?.cancel()
+        guard ComposerLinks.mayName(text) else {
+            apply([])
+            return
+        }
+        task = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            let links = await Task.detached(priority: .userInitiated) { ComposerLinks.referenced(in: text) }.value
+            guard !Task.isCancelled else { return }
+            apply(links)
+        }
+    }
+}
+
+/// The pictures a prompt names by path, read for sending: each one still on disk becomes a picture of the message
+/// again (PNG, JPEG, GIF and WebP as they are; anything else re-encoded to PNG); the paths that aren't there, or
+/// aren't pictures, are listed so the chat can say they went as text only.
+enum ReferencedPictures {
+    struct Loaded: Sendable {
+        var attachments: [MessageAttachment] = []
+        var missing: [String] = []
+    }
+
+    static func load(_ paths: [String]) async -> Loaded {
+        await Task.detached(priority: .userInitiated) {
+            var loaded = Loaded()
+            for path in paths {
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                      let type = ImageClipboard.type(of: data) else {
+                    loaded.missing.append(path)
+                    continue
+                }
+                var name = AttachmentStore.attachedName(ofKeptFile: path)
+                let asIs: Set<String> = ["public.png", "public.jpeg", "com.compuserve.gif", "org.webmproject.webp"]
+                if asIs.contains(type) {
+                    loaded.attachments.append(MessageAttachment(kind: .image, name: name, data: data))
+                } else if let png = NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) {
+                    name = (name as NSString).deletingPathExtension + ".png"
+                    loaded.attachments.append(MessageAttachment(kind: .image, name: name, data: png))
+                } else {
+                    loaded.missing.append(path)
+                }
+            }
+            return loaded
+        }.value
     }
 }
 
 // MARK: - Under a sent message
 
-/// The pictures, files and links a message you sent carried, under its bubble: the same thumbnails and chips the
-/// composer showed.
+/// The pictures, files and links a message you sent carried, under its bubble: the same cards the composer showed,
+/// a little more compact and without ×. A picture its text names by path ("Attached image: /…") shows once, whether
+/// it also travelled as a picture or not.
 struct SentMedia: View {
     let links: [ComposerLink]
     let attachments: [AttachmentReference]
     @State private var enlarged: EnlargedImage?
 
     var body: some View {
+        let keptPaths = Set(attachments.compactMap(\.path))
         TrailingFlow(spacing: 6) {
             ForEach(attachments.filter(\.isImage)) { file in
                 if let path = file.path {
-                    MediaThumbnail(source: .file(URL(fileURLWithPath: path)), name: file.name,
-                                   onEnlarge: { enlarged = EnlargedImage(data: $0, name: file.name) })
+                    ImageCard(source: .file(URL(fileURLWithPath: path)), name: file.name,
+                              onEnlarge: { enlarged = EnlargedImage(data: $0, name: file.name) })
+                } else {
+                    FileCard(name: file.name, bytes: file.bytes, compact: true, note: "sent with this message")
                 }
             }
-            ForEach(attachments.filter { !$0.isImage }) { file in
-                LinkChip(name: file.name, icon: LinkChip.icon(forFileNamed: file.name),
-                         help: "\(file.name) — sent with this message")
+            ForEach(links.filter { $0.kind == .image && !keptPaths.contains($0.path) }, id: \.self) { link in
+                ImageCard(source: .file(URL(fileURLWithPath: link.path)),
+                          name: AttachmentStore.attachedName(ofKeptFile: link.path),
+                          onEnlarge: { enlarged = EnlargedImage(data: $0, name: link.name) })
             }
-            ForEach(links, id: \.self) { link in
-                LinkChip(link: link)
+            ForEach(attachments.filter { !$0.isImage }) { file in
+                FileCard(name: file.name, path: file.path, bytes: file.bytes, compact: true,
+                         note: "sent with this message")
+            }
+            ForEach(links.filter { $0.kind != .image && !keptPaths.contains($0.path) }, id: \.self) { link in
+                FileCard(name: link.kind == .folder ? link.name : AttachmentStore.attachedName(ofKeptFile: link.path),
+                         path: link.path, isFolder: link.kind == .folder, compact: true)
             }
         }
         .sheet(item: $enlarged) { item in

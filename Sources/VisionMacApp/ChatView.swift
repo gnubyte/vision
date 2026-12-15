@@ -37,6 +37,15 @@ struct ChatView: View {
     @State private var atBottom = true
     /// ⌃↑/⌃↓ (or ⌥⌘↑/⌥⌘↓) in the composer: the walk through the prompts sent before.
     @State private var recall = PromptRecall()
+    /// Pictures and files the prompt's text names by path ("Attached image: /…", a recalled prompt): cards in the
+    /// tray, read a moment after typing stops (`ComposerReferences`).
+    @State private var referenced: [ComposerLink] = []
+    @State private var references = ComposerReferences()
+    /// Where each picture and file waiting in the box is kept on disk (by `trayID`), so the saved draft can name
+    /// them by path and a relaunch brings them back as lines.
+    @State private var keptTray: [String: String] = [:]
+    /// Pictures the prompt names by path are being read to go with it (see `send`).
+    @State private var sendingPictures = false
 
     private var transport: AppTransport { model.transport }
 
@@ -97,6 +106,7 @@ struct ChatView: View {
         }
         .onChange(of: draft) { _, text in
             scheduleDraftSave(text)
+            references.update(text) { referenced = $0 }
             // Typing over a recalled prompt keeps it: the walk is over.
             if recall.isBrowsing, text != recall.shown { recall.end() }
         }
@@ -108,6 +118,7 @@ struct ChatView: View {
         // A chip added or taken off changes what the kept draft spells out, even with nothing typed.
         .onChange(of: folders) { _, _ in scheduleDraftSave(draft) }
         .onChange(of: fileLinks) { _, _ in scheduleDraftSave(draft) }
+        .onChange(of: attachments.map(\.trayID)) { _, _ in keepTrayForDraft() }
         .onChange(of: model.pendingHistorySteps) { _, steps in
             // The screenshot mode walks the history the way the keys do.
             guard let steps else { return }
@@ -165,9 +176,27 @@ struct ChatView: View {
         }
     }
 
-    /// The folder and file chips in the box, as links.
+    /// The folder and file chips in the box, as links — and the pictures and files waiting there that are kept on
+    /// disk, as the "Attached image:" / "Attached file:" lines a draft saved for a relaunch names them by.
     private var chipLinks: [ComposerLink] {
         folders.map(ComposerLink.folder) + fileLinks.map(ComposerLink.file)
+            + attachments.compactMap { item in
+                keptTray[item.trayID].map { item.kind == .image ? ComposerLink.image($0) : ComposerLink.file($0) }
+            }
+    }
+
+    /// Keep what waits in the box on disk (off the main thread), for the saved draft (`chipLinks`).
+    private func keepTrayForDraft() {
+        let waiting = attachments.filter { keptTray[$0.trayID] == nil }
+        guard !waiting.isEmpty else { return }
+        let store = transport.attachments
+        Task { @MainActor in
+            let kept = await Task.detached(priority: .utility) {
+                waiting.map { (id: $0.trayID, path: store.reference($0).path) }
+            }.value
+            for item in kept { if let path = item.path { keptTray[item.id] = path } }
+            scheduleDraftSave(draft)
+        }
     }
 
     /// The draft as it is kept on disk: its chips written out as their lines, so a chat opened after a relaunch
@@ -337,8 +366,10 @@ struct ChatView: View {
 
             // The card: the prompt on top, and inside it a row with how it runs and the send button.
             VStack(alignment: .leading, spacing: 4) {
-                if !attachments.isEmpty || !folders.isEmpty || !fileLinks.isEmpty {
-                    ComposerTray(folders: $folders, fileLinks: $fileLinks, attachments: $attachments)
+                if !attachments.isEmpty || !folders.isEmpty || !fileLinks.isEmpty || !referenced.isEmpty {
+                    ComposerTray(folders: $folders, fileLinks: $fileLinks, attachments: $attachments,
+                                 referenced: referenced,
+                                 onRemoveReference: { draft = ComposerLinks.removing($0, from: draft) })
                 }
 
                 ComposerField(text: $draft, height: $composerHeight,
@@ -535,18 +566,23 @@ struct ChatView: View {
     }
 
     /// The prompts the history keys walk: this chat's (what it shows, then what it has on record), then the other
-    /// chats', each newest first.
+    /// chats', each newest first. The pictures and files a prompt carried come back as lines with their kept paths
+    /// ("Attached image: /…"), which the tray shows as cards and `send` sends as pictures again.
     private func recallCandidates() -> [String] {
         // Rows the harness writes in the user's place (a goal's rounds, a queue task, a continuation) aren't prompts.
         let generated = ["🎯 ", "🚀 ", "↻ ", "🤖 "]
-        let shown: [String] = session.entries.reversed().compactMap { entry in
+        let shown: [PromptRecall.Source] = session.entries.reversed().compactMap { entry in
             guard let body = entry.message, body.role == .user, body.steer != .waiting,
                   !generated.contains(where: { body.text.hasPrefix($0) }) else { return nil }
-            return body.text
+            return PromptRecall.Source(text: body.text, attachments: body.attachments)
         }
         let store = transport.promptHistory
-        let recorded = store.records(inChat: session.id).reversed().map(\.text)
-        let others = store.search(query: "", limit: 300).filter { $0.chatID != session.id }.map(\.text)
+        let recorded = store.records(inChat: session.id).reversed().map {
+            PromptRecall.Source(text: $0.text, attachments: $0.attachmentFiles ?? [])
+        }
+        let others = store.search(query: "", limit: 300).filter { $0.chatID != session.id }.map {
+            PromptRecall.Source(text: $0.text, attachments: $0.attachmentFiles ?? [])
+        }
         return PromptRecall.candidates(chat: shown + recorded, others: others)
     }
 
@@ -575,18 +611,41 @@ struct ChatView: View {
     }
 
     private func send() {
+        let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Pictures the prompt names by path ("Attached image: /…", a recalled prompt) go as pictures again, read off
+        // the main thread first; their lines stay in the text, so the model has the paths too.
+        let pictures = ComposerLinks.referenced(in: typed).filter { $0.kind == .image }.map(\.path)
+        guard !pictures.isEmpty else { return deliver(typed) }
+        guard !sendingPictures else { return }
+        sendingPictures = true
+        Task { @MainActor in
+            let loaded = await ReferencedPictures.load(pictures)
+            sendingPictures = false
+            deliver(typed, pictures: loaded)
+        }
+    }
+
+    private func deliver(_ typed: String, pictures: ReferencedPictures.Loaded = .init()) {
         // Linked files go as their lines (the transport writes the folders' under them, see `ChatFolders`).
-        let text = ComposerLinks.compose(draft.trimmingCharacters(in: .whitespacesAndNewlines),
-                                         links: fileLinks.map(ComposerLink.file))
-        guard !text.isEmpty || !attachments.isEmpty || !folders.isEmpty else { return }
+        let text = ComposerLinks.compose(typed, links: fileLinks.map(ComposerLink.file))
+        let outgoing = attachments + pictures.attachments.filter { picture in
+            !attachments.contains { $0.data == picture.data }
+        }
+        guard !text.isEmpty || !outgoing.isEmpty || !folders.isEmpty else { return }
         SpeechReader.shared.stop()
         // Only a prompt that was taken leaves the box: when the model's server is switching (or the agent is
         // busy after all), the chat says so and what was typed — and attached — stays put.
         if session.running {
             // While the agent works, Return sends into its turn: it reads the message at its next step.
-            guard model.steer(text, in: session, attachments: attachments, folders: folders) else { return }
+            guard model.steer(text, in: session, attachments: outgoing, folders: folders) else { return }
         } else {
-            guard model.send(text, in: session, attachments: attachments, folders: folders) else { return }
+            guard model.send(text, in: session, attachments: outgoing, folders: folders) else { return }
+        }
+        if !pictures.missing.isEmpty {
+            let names = pictures.missing.map { "`\($0)`" }.joined(separator: ", ")
+            session.note(pictures.missing.count == 1
+                         ? "Picture not found, so its line went as plain text: \(names)"
+                         : "Pictures not found, so their lines went as plain text: \(names)")
         }
         recall.end()
         draftSaveTask?.cancel()

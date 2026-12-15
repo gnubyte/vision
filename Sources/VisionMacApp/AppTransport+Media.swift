@@ -18,6 +18,23 @@ extension AppTransport {
         }
     }
 
+    /// Messages that never reached the model, back to the composer: the words at once, and the pictures and files
+    /// they carried as lines with their kept paths ("Attached image: /…", `ComposerLinks.recallText`) once they are
+    /// kept (off the main thread) — the box shows them as cards and sends them as pictures again.
+    func returnToBox(_ text: String, attachments items: [MessageAttachment], in vm: SessionVM) {
+        guard !items.isEmpty else {
+            if !text.isEmpty { vm.returnedDraft = text }
+            return
+        }
+        let store = attachments
+        Task { [weak vm] in
+            let kept = await Task.detached(priority: .userInitiated) { items.map { store.reference($0) } }.value
+            guard let vm else { return }
+            let back = ComposerLinks.recallText(text, attachments: kept)
+            if !back.isEmpty { vm.returnedDraft = back }
+        }
+    }
+
     /// What a queue task's first bubble starts with, before its goal (see `goalLoop`).
     static let queueKickoffMarker = "🚀 queue: "
 
