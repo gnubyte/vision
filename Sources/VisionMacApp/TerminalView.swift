@@ -17,6 +17,15 @@ final class TerminalSession: Identifiable {
     /// The view sets this to learn about new output without SwiftUI diffing
     /// a 24×80 grid on every keystroke.
     @ObservationIgnored var onUpdate: (() -> Void)?
+    /// Set when the user asked for this terminal (opened it, picked its tab, showed the panel): its view takes the
+    /// keyboard when it appears, once. A view that appears for any other reason (a layout change) leaves focus alone,
+    /// so typing to the agent never lands in the shell.
+    @ObservationIgnored var wantsFocus = true
+    /// Output read on the pty's queue waits here, so the main actor takes it in a few large batches rather than one
+    /// task per 16 KB read.
+    @ObservationIgnored private let output = ChunkCoalescer()
+    /// The most output parsed per main-actor turn, so a flood (`cat` of a big file) cannot stall the chats.
+    nonisolated static let maxBytesPerTurn = 256 * 1024
 
     private var started = false
 
@@ -35,17 +44,18 @@ final class TerminalSession: Identifiable {
         started = true
         emulator.resize(rows: rows, cols: cols)
 
+        let output = output
         pty.onOutput = { [weak self] data in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.emulator.feed(data)
-                if !self.emulator.title.isEmpty { self.title = self.emulator.title }
-                self.onUpdate?()
+            guard output.append(data) else { return }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.drainOutput() }
             }
         }
         pty.onExit = { [weak self] status in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // Whatever output is still waiting comes before the exit line.
+                self.feed(self.output.drain().data)
                 self.isRunning = false
                 self.exitStatus = status
                 self.emulator.feed(Data("\r\n[process exited with status \(status)]\r\n".utf8))
@@ -62,6 +72,25 @@ final class TerminalSession: Identifiable {
             emulator.feed(Data("Could not start a shell.\r\n".utf8))
             onUpdate?()
         }
+    }
+
+    private func drainOutput() {
+        let (data, more) = output.drain(limit: Self.maxBytesPerTurn)
+        feed(data)
+        if more {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.drainOutput() }
+            }
+        }
+    }
+
+    private func feed(_ data: Data) {
+        guard !data.isEmpty else { return }
+        emulator.feed(data)
+        // `title` is observed (the tab shows it): write it only when it changes.
+        let newTitle = emulator.title
+        if !newTitle.isEmpty, newTitle != title { title = newTitle }
+        onUpdate?()
     }
 
     func send(_ data: Data) { pty.write(data) }
@@ -106,7 +135,7 @@ struct TerminalScreen: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
-        scrollView.backgroundColor = .textBackgroundColor
+        scrollView.backgroundColor = Theme.editorBackgroundNS
 
         let view = TerminalNSView(session: session, fontSize: fontSize)
         scrollView.documentView = view
@@ -130,9 +159,28 @@ struct TerminalScreen: NSViewRepresentable {
 /// Draws the emulator's grid and turns key presses into pty bytes.
 final class TerminalNSView: NSView {
     private let session: TerminalSession
-    weak var scrollView: NSScrollView?
+    weak var scrollView: NSScrollView? {
+        didSet {
+            // Only this terminal's own clip view: observing every view's bounds in the app meant waking on each
+            // chat's auto-scroll.
+            if let observer = scrollObserver { NotificationCenter.default.removeObserver(observer) }
+            scrollObserver = nil
+            guard let clip = scrollView?.contentView else { return }
+            clip.postsBoundsChangedNotifications = true
+            scrollObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification, object: clip, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.scrolled() }
+            }
+        }
+    }
+    nonisolated(unsafe) private var scrollObserver: NSObjectProtocol?
 
     private var font: NSFont
+    /// The styled faces, made once per font size rather than for every run on every frame.
+    private var boldFont: NSFont
+    private var italicFont: NSFont
+    private var boldItalicFont: NSFont
     private var cellSize: NSSize = .zero
     private var lastRevision = -1
     /// Stops the auto-scroll when the user has deliberately scrolled back.
@@ -144,13 +192,23 @@ final class TerminalNSView: NSView {
 
     init(session: TerminalSession, fontSize: Double) {
         self.session = session
-        self.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        self.font = font
+        (boldFont, italicFont, boldItalicFont) = Self.styledFaces(of: font)
         super.init(frame: .zero)
         measureCell()
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(scrolled),
-            name: NSView.boundsDidChangeNotification, object: nil
-        )
+    }
+
+    deinit {
+        if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
+    }
+
+    private static func styledFaces(of font: NSFont) -> (NSFont, NSFont, NSFont) {
+        let manager = NSFontManager.shared
+        let bold = manager.convert(font, toHaveTrait: .boldFontMask)
+        return (bold,
+                manager.convert(font, toHaveTrait: .italicFontMask),
+                manager.convert(bold, toHaveTrait: .italicFontMask))
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -163,6 +221,7 @@ final class TerminalNSView: NSView {
     func updateFontSize(_ size: Double) {
         guard abs(font.pointSize - size) > 0.1 else { return }
         font = NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        (boldFont, italicFont, boldItalicFont) = Self.styledFaces(of: font)
         measureCell()
         reflow()
         needsDisplay = true
@@ -183,7 +242,11 @@ final class TerminalNSView: NSView {
         super.viewDidMoveToWindow()
         reflow()
         startShellIfNeeded()
-        window?.makeFirstResponder(self)
+        // Take the keyboard only when the user asked for this terminal, or when nothing else has it.
+        if let window, session.wantsFocus || window.firstResponder === window {
+            session.wantsFocus = false
+            window.makeFirstResponder(self)
+        }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -225,7 +288,7 @@ final class TerminalNSView: NSView {
 
     private func resizeDocument() {
         guard let scrollView else { return }
-        let lines = session.emulator.allLines.count
+        let lines = session.emulator.lineCount
         let height = max(scrollView.contentSize.height, CGFloat(lines) * cellSize.height + 6)
         let width = scrollView.contentSize.width
         if abs(frame.height - height) > 0.5 || abs(frame.width - width) > 0.5 {
@@ -254,9 +317,8 @@ final class TerminalNSView: NSView {
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
-    @objc private func scrolled(_ notification: Notification) {
-        guard let scrollView,
-              (notification.object as? NSClipView) === scrollView.contentView else { return }
+    private func scrolled() {
+        guard let scrollView else { return }
         let maxY = max(0, frame.height - scrollView.contentSize.height)
         pinnedToBottom = scrollView.contentView.bounds.origin.y >= maxY - cellSize.height
     }
@@ -264,22 +326,25 @@ final class TerminalNSView: NSView {
     // MARK: Drawing
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.textBackgroundColor.setFill()
+        let defaultBackground = Theme.editorBackgroundNS
+        defaultBackground.setFill()
         dirtyRect.fill()
 
-        let lines = session.emulator.allLines
-        guard !lines.isEmpty, cellSize.height > 0 else { return }
+        // Lines are read one at a time: building scrollback + screen as one array on every frame was
+        // thousands of row copies.
+        let emulator = session.emulator
+        let lineCount = emulator.lineCount
+        guard lineCount > 0, cellSize.height > 0 else { return }
 
         let firstLine = max(0, Int(dirtyRect.minY / cellSize.height))
-        let lastLine = min(lines.count - 1, Int(dirtyRect.maxY / cellSize.height) + 1)
+        let lastLine = min(lineCount - 1, Int(dirtyRect.maxY / cellSize.height) + 1)
         guard firstLine <= lastLine else { return }
 
         let defaultForeground = NSColor.textColor
-        let defaultBackground = NSColor.textBackgroundColor
         let selection = normalizedSelection()
 
         for lineIndex in firstLine...lastLine {
-            let row = lines[lineIndex]
+            let row = emulator.line(at: lineIndex)
             let y = CGFloat(lineIndex) * cellSize.height
 
             // Runs of identical style draw as one string — far fewer draw
@@ -295,7 +360,9 @@ final class TerminalNSView: NSView {
                       isSelected(line: lineIndex, column: end, selection) == isSelected(line: lineIndex, column: column, selection) {
                     end += 1
                 }
-                let text = String(row[column..<end].filter { !$0.isContinuation }.map(\.character))
+                let cells = row[column..<end]
+                let blank = cells.allSatisfy { $0.isContinuation || $0.character == " " }
+                let text = blank ? "" : String(cells.filter { !$0.isContinuation }.map(\.character))
                 let selected = isSelected(line: lineIndex, column: column, selection)
                 draw(text: text, at: NSPoint(x: 6 + CGFloat(column) * cellSize.width, y: y),
                      style: cell.style, selected: selected,
@@ -305,7 +372,7 @@ final class TerminalNSView: NSView {
             }
         }
 
-        drawCursor(lineOffset: session.emulator.scrollback.count)
+        drawCursor(lineOffset: emulator.scrollbackCount)
     }
 
     private func draw(text: String, at origin: NSPoint, style: CellStyle, selected: Bool,
@@ -323,16 +390,13 @@ final class TerminalNSView: NSView {
             background.setFill()
             NSRect(x: origin.x, y: origin.y, width: width, height: cellSize.height).fill()
         }
-        guard !text.trimmingCharacters(in: .whitespaces).isEmpty || style.underline || style.strikethrough else {
-            return
-        }
-
-        var drawFont = font
-        if style.bold {
-            drawFont = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
-        }
-        if style.italic {
-            drawFont = NSFontManager.shared.convert(drawFont, toHaveTrait: .italicFontMask)
+        // (A blank run arrives as "": nothing to draw unless it is underlined or struck through.)
+        guard !text.isEmpty || style.underline || style.strikethrough else { return }
+        let drawFont: NSFont = switch (style.bold, style.italic) {
+        case (true, true): boldItalicFont
+        case (true, false): boldFont
+        case (false, true): italicFont
+        case (false, false): font
         }
         var attributes: [NSAttributedString.Key: Any] = [
             .font: drawFont,
@@ -340,7 +404,9 @@ final class TerminalNSView: NSView {
         ]
         if style.underline { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
         if style.strikethrough { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-        (text as NSString).draw(at: NSPoint(x: origin.x, y: origin.y), withAttributes: attributes)
+        // An underlined blank run still draws its line.
+        let drawn = text.isEmpty ? String(repeating: " ", count: max(1, Int((width / cellSize.width).rounded()))) : text
+        (drawn as NSString).draw(at: NSPoint(x: origin.x, y: origin.y), withAttributes: attributes)
     }
 
     private func drawCursor(lineOffset: Int) {
@@ -397,9 +463,9 @@ final class TerminalNSView: NSView {
     }
 
     private func selectWord(at position: (line: Int, column: Int)) {
-        let lines = session.emulator.allLines
-        guard position.line < lines.count else { return }
-        let row = lines[position.line]
+        let emulator = session.emulator
+        guard position.line < emulator.lineCount else { return }
+        let row = emulator.line(at: position.line)
         guard position.column < row.count else { return }
         let isWord: (Character) -> Bool = { $0.isLetter || $0.isNumber || "._-/~".contains($0) }
         guard isWord(row[position.column].character) else { return }
@@ -412,18 +478,18 @@ final class TerminalNSView: NSView {
     }
 
     private func selectLine(at position: (line: Int, column: Int)) {
-        let lines = session.emulator.allLines
-        guard position.line < lines.count else { return }
+        let emulator = session.emulator
+        guard position.line < emulator.lineCount else { return }
         selectionAnchor = (position.line, 0)
-        selectionHead = (position.line, lines[position.line].count)
+        selectionHead = (position.line, emulator.line(at: position.line).count)
     }
 
     var selectedText: String? {
         guard let selection = normalizedSelection() else { return nil }
-        let lines = session.emulator.allLines
+        let emulator = session.emulator
         var parts: [String] = []
-        for lineIndex in selection.start.line...selection.end.line where lineIndex < lines.count {
-            let row = lines[lineIndex]
+        for lineIndex in selection.start.line...selection.end.line where lineIndex < emulator.lineCount {
+            let row = emulator.line(at: lineIndex)
             let from = lineIndex == selection.start.line ? selection.start.column : 0
             let to = lineIndex == selection.end.line ? selection.end.column : row.count
             guard from < to, from < row.count else { parts.append(""); continue }
@@ -448,10 +514,11 @@ final class TerminalNSView: NSView {
     }
 
     override func selectAll(_ sender: Any?) {
-        let lines = session.emulator.allLines
-        guard let last = lines.last else { return }
+        let emulator = session.emulator
+        guard emulator.lineCount > 0 else { return }
+        let lastIndex = emulator.lineCount - 1
         selectionAnchor = (0, 0)
-        selectionHead = (lines.count - 1, last.count)
+        selectionHead = (lastIndex, emulator.line(at: lastIndex).count)
         needsDisplay = true
     }
 

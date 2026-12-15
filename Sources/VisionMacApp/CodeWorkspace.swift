@@ -43,6 +43,14 @@ final class CodeWorkspace {
 
     @ObservationIgnored private var watcher: FSWatcher?
     @ObservationIgnored private var pendingTreeRefresh: DispatchWorkItem?
+    /// Open files reported changed, reloaded together once the burst settles (the agent's write arrives twice: from
+    /// its tool result and from the watcher).
+    @ObservationIgnored private var pendingReloads: Set<String> = []
+    @ObservationIgnored private var pendingReloadWork: DispatchWorkItem?
+    @ObservationIgnored private var treeRefreshInFlight = false
+    @ObservationIgnored private var treeRefreshAgain = false
+    /// Bumped by every synchronous re-read, so listings an asynchronous refresh took before it never land over it.
+    @ObservationIgnored private var treeGeneration = 0
     /// Set while restoring, so reopening tabs does not write the state back
     /// half-built.
     @ObservationIgnored private var restoring = false
@@ -74,7 +82,7 @@ final class CodeWorkspace {
         node.isExpanded = true
         tree = node
         watcher = FSWatcher(root: url) { [weak self] changed in
-            Task { @MainActor in self?.filesChangedOnDisk(changed) }
+            Task { @MainActor in self?.filesChangedOnDisk(changed, fromWatcher: true) }
         }
         restoreState(for: url)
     }
@@ -115,6 +123,9 @@ final class CodeWorkspace {
         activeTerminalID = nil
         watcher?.stop()
         watcher = nil
+        pendingReloadWork?.cancel()
+        pendingReloads = []
+        pendingTreeRefresh?.cancel()
         buffers = []
         activeBufferID = nil
         tree = nil
@@ -230,20 +241,45 @@ final class CodeWorkspace {
 
     /// The agent's tool results tell us precisely which files changed; the
     /// watcher covers everything else (a build, a git checkout, another app).
+    /// Every chat reports here, including ones in other projects and worktrees.
     func applyExternalChanges(_ changes: [FileChange]) {
-        filesChangedOnDisk(changes.map(\.url))
+        filesChangedOnDisk(changes.map(\.url), fromWatcher: false)
     }
 
-    private func filesChangedOnDisk(_ urls: [URL]) {
-        let interesting = urls.filter { !FileFilter.isNoise($0) }
-        guard !interesting.isEmpty else { return }
+    /// Open files that changed are re-read (off the main actor, once per burst); the tree refreshes when something
+    /// under the project changed — the watcher only reports those, a chat's tool results may not.
+    private func filesChangedOnDisk(_ urls: [URL], fromWatcher: Bool) {
+        let rootPath = root?.path
+        let open = Set(buffers.map(\.id))
+        var touchesTree = false
+        for url in urls {
+            let path = url.path
+            let underRoot = rootPath.map { path.hasPrefix($0 + "/") } ?? false
+            // Noise is judged on the part inside the project, so a project that itself sits in a "build" folder
+            // still refreshes.
+            let relative = underRoot ? String(path.dropFirst(rootPath!.count)) : path
+            guard !FileFilter.isNoise(path: relative) else { continue }
+            if open.contains(path) { pendingReloads.insert(path) }
+            if fromWatcher || underRoot { touchesTree = true }
+        }
+        if !pendingReloads.isEmpty { scheduleBufferReloads() }
+        if touchesTree { scheduleTreeRefresh() }
+    }
 
-        for url in interesting {
-            if let buffer = buffers.first(where: { $0.url == url }) {
-                buffer.externalChangeDetected()
+    private func scheduleBufferReloads() {
+        pendingReloadWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let paths = self.pendingReloads
+                self.pendingReloads = []
+                for buffer in self.buffers where paths.contains(buffer.id) {
+                    Task { await buffer.externalChangeDetectedAsync() }
+                }
             }
         }
-        scheduleTreeRefresh()
+        pendingReloadWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     /// A build touches thousands of paths; refresh the tree once things settle.
@@ -256,9 +292,42 @@ final class CodeWorkspace {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
+    /// Re-read every open directory, off the main actor, then merge the listings in (a node whose entries did not
+    /// change is left alone). One refresh at a time; a request during one runs once it is done.
     func refreshTree() {
+        guard let tree else { return }
+        if treeRefreshInFlight {
+            treeRefreshAgain = true
+            return
+        }
+        treeRefreshInFlight = true
+        let directories = tree.openDirectories()
+        let urls = directories.map(\.url)
+        let generation = treeGeneration
+        Task { [weak self] in
+            let listings = await Task.detached(priority: .utility) {
+                urls.map { FileNode.listing(of: $0) }
+            }.value
+            guard let self else { return }
+            if self.tree === tree, generation == self.treeGeneration {
+                // Parents first: a kept child is the same node, so its own listing still lands on the tree.
+                for (directory, listing) in zip(directories, listings) { directory.apply(listing) }
+            }
+            self.treeRefreshInFlight = false
+            if self.treeRefreshAgain {
+                self.treeRefreshAgain = false
+                self.refreshTree()
+            }
+        }
+    }
+
+    /// Re-read the tree now, for a file operation whose result is about to be revealed.
+    func refreshTreeNow() {
+        // A refresh in flight read the disk before this file operation: drop its listings (a just-created file
+        // would vanish until the next event) and run it again once it is done.
+        treeGeneration &+= 1
+        if treeRefreshInFlight { treeRefreshAgain = true }
         tree?.load(force: true)
-        tree?.children?.forEach { $0.refreshExpanded() }
     }
 
     // MARK: - Terminals
@@ -289,6 +358,8 @@ final class CodeWorkspace {
             newTerminal()
         } else {
             terminalVisible.toggle()
+            // Showing the panel is asking for the shell: it takes the keyboard.
+            if terminalVisible { activeTerminal?.wantsFocus = true }
         }
         persistState()
     }
@@ -324,16 +395,45 @@ final class CodeWorkspace {
         defer { restoring = false }
 
         showTree = state.tree
-        for path in state.files where FileManager.default.fileExists(atPath: path) {
-            openFile(URL(fileURLWithPath: path))
-        }
-        if let active = state.active, buffers.contains(where: { $0.url.path == active }) {
-            activeBufferID = active
-        }
+        let paths = state.files.filter { FileManager.default.fileExists(atPath: $0) }
+        // Only the file on screen is read now; the other tabs' files are read off the main actor and join after,
+        // so opening a project with many tabs does not hitch.
+        let active = state.active.flatMap { paths.contains($0) ? $0 : nil }
+        if let active { openFile(URL(fileURLWithPath: active)) }
         if state.terminal { newTerminal() }
-        if let first = buffers.first(where: { $0.url.path == state.active })?.url {
+        if let first = buffers.first(where: { $0.url.path == active })?.url {
             tree?.expand(toward: first)
         }
+        let others = paths.filter { $0 != active }
+        guard !others.isEmpty else { return }
+        Task { [weak self] in
+            let read: [(path: String, contents: String)] = await Task.detached(priority: .utility) {
+                others.compactMap { path in
+                    let url = URL(fileURLWithPath: path)
+                    guard FileFilter.isTextFile(url), let contents = EditorBuffer.readContents(of: url) else { return nil }
+                    return (path, contents)
+                }
+            }.value
+            self?.finishRestoring(read, order: paths, root: root, hadActive: active != nil)
+        }
+    }
+
+    /// The other saved tabs have been read: put them in their saved order (with anything opened meanwhile after).
+    private func finishRestoring(_ read: [(path: String, contents: String)], order: [String], root: URL,
+                                 hadActive: Bool) {
+        guard self.root == root, !read.isEmpty else { return }
+        var byPath = Dictionary(buffers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for (path, contents) in read where byPath[path] == nil {
+            let buffer = EditorBuffer(url: URL(fileURLWithPath: path), contents: contents)
+            byPath[buffer.id] = buffer
+        }
+        let saved = Set(order)
+        var ordered = order.compactMap { byPath[$0] }
+        ordered += buffers.filter { !saved.contains($0.id) }
+        buffers = ordered
+        // With no saved active tab, the last one is active (as when each was opened in turn).
+        if !hadActive, activeBufferID == nil { activeBufferID = buffers.last?.id }
+        persistState()
     }
 
     // MARK: - File operations
@@ -350,7 +450,7 @@ final class CodeWorkspace {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
             try Data().write(to: url)
-            refreshTree()
+            refreshTreeNow()
             tree?.expand(toward: url)
             openFile(url)
         } catch {
@@ -364,7 +464,7 @@ final class CodeWorkspace {
         do {
             try FileManager.default.createDirectory(at: directory.appendingPathComponent(name),
                                                     withIntermediateDirectories: false)
-            refreshTree()
+            refreshTreeNow()
         } catch {
             errorMessage = "Could not create \(name): \(error.localizedDescription)"
         }
@@ -381,6 +481,7 @@ final class CodeWorkspace {
                 let wasActive = activeBufferID == buffers[buffer].id
                 let previouslyActive = activeBufferID
                 // Unsaved edits ride along to the renamed file's editor (reopening from disk dropped them).
+                buffers[buffer].flushPendingEdits()
                 let unsaved = buffers[buffer].isDirty ? buffers[buffer].text : nil
                 buffers.remove(at: buffer)
                 openFile(destination)
@@ -389,7 +490,7 @@ final class CodeWorkspace {
                 }
                 if !wasActive { activeBufferID = previouslyActive }
             }
-            refreshTree()
+            refreshTreeNow()
         } catch {
             errorMessage = "Could not rename: \(error.localizedDescription)"
         }
@@ -405,7 +506,7 @@ final class CodeWorkspace {
             try FileManager.default.trashItem(at: url, resultingItemURL: nil)
             buffers.removeAll { $0.url == url }
             if activeBuffer == nil { activeBufferID = buffers.last?.id }
-            refreshTree()
+            refreshTreeNow()
         } catch {
             errorMessage = "Could not delete: \(error.localizedDescription)"
         }

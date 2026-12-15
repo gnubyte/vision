@@ -293,3 +293,30 @@ final class TerminalEmulatorTests: XCTestCase {
         XCTAssertEqual(line(emulator, 0), "漢字")
     }
 }
+
+// MARK: - Scrollback without building allLines
+
+final class TerminalScrollbackIndexTests: XCTestCase {
+    func testLineAtMatchesAllLinesAcrossTrimming() {
+        let emulator = TerminalEmulator(rows: 3, cols: 10)
+        emulator.scrollbackLimit = 50
+        for i in 0..<400 { emulator.feed(Data("line \(i)\r\n".utf8)) }
+        XCTAssertEqual(emulator.scrollbackCount, 50)
+        XCTAssertEqual(emulator.scrollback.count, 50)
+        let all = emulator.allLines
+        XCTAssertEqual(emulator.lineCount, all.count)
+        for i in 0..<all.count {
+            XCTAssertEqual(emulator.line(at: i), all[i], "line \(i)")
+        }
+        XCTAssertEqual(emulator.plainText(emulator.line(at: 0)), "line 348", "the oldest kept line")
+    }
+
+    func testClearingHistoryResetsTheCount() {
+        let emulator = TerminalEmulator(rows: 2, cols: 10)
+        for i in 0..<20 { emulator.feed(Data("\(i)\r\n".utf8)) }
+        XCTAssertGreaterThan(emulator.scrollbackCount, 0)
+        emulator.reset()
+        XCTAssertEqual(emulator.scrollbackCount, 0)
+        XCTAssertEqual(emulator.lineCount, 2)
+    }
+}

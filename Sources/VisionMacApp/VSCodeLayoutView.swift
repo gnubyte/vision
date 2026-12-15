@@ -25,7 +25,8 @@ struct VSCodeLayoutView: View {
                             .frame(minWidth: CodePaneWidths.tree, idealWidth: 240, maxWidth: 460, maxHeight: .infinity)
                     }
                     VSplitView {
-                        EditorArea()
+                        // The window's status bar below has the caret and language: no second bar here.
+                        EditorArea(showsStatusBar: false)
                             .frame(minHeight: 140, maxHeight: .infinity)
                         if code.terminalVisible {
                             TerminalPanel()
@@ -138,24 +139,24 @@ struct VSCodeStatusBar: View {
             if let branch {
                 Label(branch, systemImage: "arrow.triangle.branch")
                     .help(session?.worktree != nil ? "This chat's worktree branch" : "The project's Git branch")
+                    .layoutPriority(1)
             }
             if session?.running == true {
                 HStack(spacing: 4) {
                     ProgressView().controlSize(.mini)
                     Text((session?.waitingSteers ?? 0) > 0 ? "Agent working · message waiting" : "Agent working")
                 }
+                .layoutPriority(1)
             }
             Spacer(minLength: 8)
-            if let buffer = model.code.activeBuffer {
-                Text("Ln \(buffer.caret.line), Col \(buffer.caret.column)")
-                    .monospacedDigit()
-                    .help("Line and column of the caret")
-                Text(buffer.language.name)
-            }
+            ActiveFileStatus(code: model.code)
             if let modelID = model.transport.activeModelID {
+                // Capped, so a long route id cannot crowd out the branch and the working indicator.
                 Label(modelID, systemImage: "cpu")
                     .truncationMode(.middle)
-                    .help("The model in use")
+                    .frame(maxWidth: 220)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help("The model in use: \(modelID)")
             }
             if let session {
                 ContextGaugeView(session: session, draft: "")
@@ -184,5 +185,25 @@ struct VSCodeStatusBar: View {
     /// Read the branch again when the folder or the chat changes, and after each turn (the agent may switch it).
     private var branchKey: String {
         "\(model.project?.path ?? "")|\(session?.worktree?.branch ?? "")|\(session?.running == true)"
+    }
+}
+
+/// The open file's part of the status bar: Save while it has unsaved edits, the caret and the language. Its own view,
+/// so typing and caret moves re-render these few labels rather than the whole bar (branch, model, gauge).
+private struct ActiveFileStatus: View {
+    let code: CodeWorkspace
+
+    var body: some View {
+        if let buffer = code.activeBuffer {
+            if buffer.isDirty {
+                Button("Save") { code.save(buffer) }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.accent)
+                    .help("Save \(code.relativePath(buffer.url)) (⌘S)")
+            }
+            EditorCaretLabel(buffer: buffer)
+            Text(buffer.language.name)
+                .help(code.relativePath(buffer.url))
+        }
     }
 }
