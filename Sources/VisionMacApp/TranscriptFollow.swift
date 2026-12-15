@@ -61,7 +61,13 @@ struct TranscriptFollow: Equatable {
     mutating func handle(_ event: Event) -> Bool {
         switch event {
         case .userScrollBegan(let position):
-            if gesture == nil { gesture = Gesture(start: position, wasFollowing: following) }
+            guard gesture == nil else { return false }
+            var start = position
+            // While following, the transcript belongs at the end: any gap there now is ours (a pin still to come, an
+            // animated jump on its way, a big row that just landed), not the person's, so their scroll is measured
+            // from the end. Rubber-banding past it (negative) stays as it is.
+            if following { start.distanceFromBottom = min(start.distanceFromBottom, 0) }
+            gesture = Gesture(start: start, wasFollowing: following)
             return false
         case .userScrolled(let position):
             userMoved(to: position)
@@ -94,6 +100,16 @@ struct TranscriptFollow: Equatable {
         let movedUp = gesture.start.offsetFromTop - position.offsetFromTop
         return min(position.distanceFromBottom, max(0, gesture.start.distanceFromBottom + movedUp))
     }
+
+    /// Whether a user-role message is one the app sent on the person's behalf (a `/goal` round, background agents
+    /// finishing, a queued task starting or resuming). Those show as the user's but nobody sent them, so they don't
+    /// pull someone reading further up back to the end. (The texts are `AppTransport`'s display texts.)
+    static func isAutomaticPrompt(_ text: String) -> Bool {
+        automaticPromptPrefixes.contains { text.hasPrefix($0) }
+    }
+
+    static let automaticPromptPrefixes = ["↻ round ", "🤖 Background agents finished", "🚀 queue (resuming): ",
+                                          "🚀 queue: "]
 
     private mutating func userMoved(to position: Position) {
         let now = Self.effectiveDistance(position, gesture: gesture) <= Self.threshold

@@ -37,14 +37,25 @@ final class TranscriptScrollDriver {
     private var animating = false
     private var searching = false
     private var searchAttempts = 0
-    /// Ends a wheel or key scroll once its events stop (they have no "ended" of their own).
+    /// Ends a wheel, key or mouse scroll once its events stop (they have no "ended" of their own).
     private var quietGeneration = 0
+    /// Until when a mouse wheel or a scrolling key keeps the person's scroll open (a live-scroll end before then
+    /// leaves the ending to the quiet check).
+    private var quietDeadline: CFTimeInterval = 0
     private var liveScrolling = false
+    /// The mouse went down inside the transcript (a text selection dragged past its edge, the scroller's track):
+    /// the person's scroll lasts while the button is held.
+    private var mouseGesture = false
+    /// A pin turned away by `maxPinsPerSecond`, to try once the second has passed (so the end is never left behind).
+    private var throttledRetryScheduled = false
     /// Recent pin times: a guard against a layout that never settles (each pin changing the height again).
     private var recentPins: [CFTimeInterval] = []
 
-    /// How long after the last wheel event or scrolling key the person counts as done scrolling.
+    /// How long after the last trackpad event or scrolling key the person counts as done scrolling.
     static let quietInterval: TimeInterval = 0.25
+    /// The same for a plain mouse wheel, whose notches come one by one: a slow scroll up, a notch at a time, is one
+    /// scroll (so it can add up past the threshold) instead of a run of nudges that each spring back.
+    static let wheelQuietInterval: TimeInterval = 0.6
     /// The animated scroll's length (a message you sent, the jump button).
     static let animationDuration: TimeInterval = 0.2
     /// More pins than this in one second means the layout is feeding itself: stop until the next change.
@@ -127,7 +138,7 @@ final class TranscriptScrollDriver {
             })
         }
         observe(NSScrollView.willStartLiveScrollNotification, scroll) { $0.liveScrollBegan() }
-        observe(NSScrollView.didLiveScrollNotification, scroll) { $0.userMoved() }
+        observe(NSScrollView.didLiveScrollNotification, scroll) { $0.liveMoved() }
         observe(NSScrollView.didEndLiveScrollNotification, scroll) { $0.liveScrollEnded() }
         observe(NSView.boundsDidChangeNotification, clip) { $0.clipBoundsChanged() }
         observe(NSView.frameDidChangeNotification, clip) { $0.sizeChanged() }
@@ -136,7 +147,8 @@ final class TranscriptScrollDriver {
             doc.postsFrameChangedNotifications = true
             observe(NSView.frameDidChangeNotification, doc) { $0.sizeChanged() }
         }
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown, .leftMouseDown]) {
+            [weak self] event in
             MainActor.assumeIsolated { self?.monitored(event) }
             return event
         }
@@ -152,6 +164,8 @@ final class TranscriptScrollDriver {
         scrollView = nil
         documentView = nil
         liveScrolling = false
+        mouseGesture = false
+        quietDeadline = 0
         quietGeneration += 1
     }
 
@@ -164,38 +178,72 @@ final class TranscriptScrollDriver {
 
     private func liveScrollEnded() {
         liveScrolling = false
+        // A wheel still turning or the mouse still held: the quiet check ends the scroll when they stop.
+        let now = CACurrentMediaTime()
+        if now < quietDeadline { return }
+        if mouseHeld {
+            scheduleQuietEnd(after: Self.quietInterval)
+            return
+        }
         endUserScroll()
     }
+
+    private var mouseHeld: Bool { mouseGesture && NSEvent.pressedMouseButtons & 1 != 0 }
 
     private func beginUserScroll() {
         guard let position = position() else { return }
         send(.userScrollBegan(position))
     }
 
+    /// A live scroll moving the transcript. If sending or the jump button ended the gesture under way, what is left
+    /// of it (momentum, the fingers still moving) counts afresh from here.
+    private func liveMoved() {
+        if !state.isUserScrolling { beginUserScroll() }
+        userMoved()
+    }
+
+    /// Where the person's scroll under way took the transcript. Nothing once it has ended (or a send, the jump button
+    /// or a chat switch ended it): a late measurement then would read the app's own scroll as theirs.
     private func userMoved() {
-        guard let position = position() else { return }
+        guard state.isUserScrolling, let position = position() else { return }
         send(.userScrolled(position))
     }
 
     private func endUserScroll() {
         quietGeneration += 1
+        quietDeadline = 0
+        mouseGesture = false
         guard let position = position() else { return }
         send(.userScrollEnded(position))
     }
 
-    /// Wheel events over the transcript and scrolling keys inside it: the person scrolling, by means that post no
-    /// live-scroll notifications. Seen before the event is handled, so the gesture starts where the transcript was.
+    /// Wheel events over the transcript, scrolling keys inside it and the mouse going down in it: the person
+    /// scrolling, by means that post no live-scroll notifications (a text selection dragged past the top edge
+    /// scrolls the transcript too). Seen before the event is handled, so the gesture starts where the transcript was.
     private func monitored(_ event: NSEvent) {
         guard let scroll = scrollView, let window = scroll.window, event.window === window else { return }
+        let quiet: TimeInterval
         switch event.type {
         case .scrollWheel:
             let point = scroll.convert(event.locationInWindow, from: nil)
             guard scroll.visibleRect.contains(point) else { return }
+            // A plain wheel's notches have no phase; a trackpad's events do (and post live-scroll notifications).
+            let discrete = event.phase.isEmpty && event.momentumPhase.isEmpty
+            quiet = discrete ? Self.wheelQuietInterval : Self.quietInterval
+            if discrete { quietDeadline = CACurrentMediaTime() + quiet }
         case .keyDown:
             guard Self.scrollingKeys.contains(event.keyCode),
                   let responder = window.firstResponder as? NSView, responder.isDescendant(of: scroll) else { return }
             // Arrow keys in something you're typing into move the caret, not the transcript.
             if let text = responder as? NSTextView, text.isEditable { return }
+            quiet = Self.quietInterval
+            quietDeadline = CACurrentMediaTime() + quiet
+        case .leftMouseDown:
+            let point = scroll.convert(event.locationInWindow, from: nil)
+            guard scroll.visibleRect.contains(point) else { return }
+            // Ends once the button is up (a drag's own tracking loop never shows us the mouse-up).
+            mouseGesture = true
+            quiet = Self.quietInterval
         default:
             return
         }
@@ -204,18 +252,23 @@ final class TranscriptScrollDriver {
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated { self?.userMoved() }
         }
-        scheduleQuietEnd()
+        scheduleQuietEnd(after: quiet)
     }
 
     /// Page Up, Page Down, Home, End, and the up and down arrows.
     static let scrollingKeys: Set<UInt16> = [0x74, 0x79, 0x73, 0x77, 0x7E, 0x7D]
 
-    private func scheduleQuietEnd() {
+    private func scheduleQuietEnd(after interval: TimeInterval) {
         quietGeneration += 1
         let generation = quietGeneration
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(Self.quietInterval * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+            // A live scroll still under way ends with its own notification.
             guard let self, self.quietGeneration == generation, !self.liveScrolling else { return }
+            if self.mouseHeld {
+                self.scheduleQuietEnd(after: Self.quietInterval)
+                return
+            }
             self.endUserScroll()
         }
     }
@@ -295,7 +348,19 @@ final class TranscriptScrollDriver {
         guard abs(target.y - clip.bounds.origin.y) > 0.5 else { return }
         let now = CACurrentMediaTime()
         recentPins.removeAll { now - $0 > 1 }
-        guard recentPins.count < Self.maxPinsPerSecond else { return }
+        guard recentPins.count < Self.maxPinsPerSecond else {
+            // Once the second has passed, one more try: a pin turned away here may have been the last change's.
+            guard !throttledRetryScheduled else { return }
+            throttledRetryScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.throttledRetryScheduled = false
+                    self.schedulePin(animated: false)
+                }
+            }
+            return
+        }
         recentPins.append(now)
         if animated {
             animating = true

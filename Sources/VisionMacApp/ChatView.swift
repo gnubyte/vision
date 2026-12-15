@@ -188,9 +188,11 @@ private struct TranscriptView: View {
             .onChange(of: lastID) { previous, _ in
                 // Your own message (sent, or steered into the running turn) always comes into view and resumes
                 // following. Only one just added under the previous end: rows the agent adds go above messages still
-                // waiting for it, and a chat loading or switching isn't you sending.
+                // waiting for it, and a chat loading or switching isn't you sending. Nor is a prompt the app sends by
+                // itself (a /goal round, background agents finishing): that leaves someone reading where they are.
                 let rows = session.entries
-                guard let previous, rows.last?.message?.role == .user,
+                guard let previous, let message = rows.last?.message, message.role == .user,
+                      !TranscriptFollow.isAutomaticPrompt(message.text),
                       rows.dropLast().last?.id == previous else { return }
                 scroll.userSent()
             }

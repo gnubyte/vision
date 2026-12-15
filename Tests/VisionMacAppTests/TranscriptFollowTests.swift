@@ -141,6 +141,39 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertTrue(follow.handle(.contentChanged))
     }
 
+    func testAGestureStartingWhileFollowingIsMeasuredFromTheEnd() {
+        // A big row just landed (or an animated jump is still on its way) and the pin hasn't run yet: the transcript
+        // is 300 points short of the end when the person touches the trackpad. That gap is ours, not theirs.
+        var follow = TranscriptFollow()
+        let stale = at(300)
+        follow.handle(.userScrollBegan(stale))
+        follow.handle(.userScrolled(stale))
+        XCTAssertTrue(follow.following, "touching the trackpad mid-pin is not scrolling away")
+        XCTAssertTrue(follow.handle(.userScrollEnded(stale)), "it settles onto the end")
+        // From there, it is their own movement that counts.
+        follow.handle(.userScrollBegan(at(300)))
+        follow.handle(.userScrolled(at(300 + TranscriptFollow.threshold + 1)))
+        XCTAssertFalse(follow.following)
+    }
+
+    func testNotchByNotchScrollingInOneGestureAddsUp() {
+        var follow = TranscriptFollow()
+        follow.handle(.userScrollBegan(at(0)))
+        for notch in 1...6 { follow.handle(.userScrolled(at(CGFloat(notch) * 10))) }
+        XCTAssertFalse(follow.following, "six 10pt notches in one scroll are past the threshold")
+    }
+
+    func testPromptsTheAppSendsByItselfAreNotThePersonSending() {
+        XCTAssertTrue(TranscriptFollow.isAutomaticPrompt("↻ round 3: keep going"))
+        XCTAssertTrue(TranscriptFollow.isAutomaticPrompt("↻ round 4: recover and keep going"))
+        XCTAssertTrue(TranscriptFollow.isAutomaticPrompt("🤖 Background agents finished — continuing"))
+        XCTAssertTrue(TranscriptFollow.isAutomaticPrompt("🚀 queue (resuming): ship it"))
+        XCTAssertTrue(TranscriptFollow.isAutomaticPrompt(AppTransport.queueKickoffMarker + "ship it"))
+        XCTAssertFalse(TranscriptFollow.isAutomaticPrompt("Fix the build"))
+        XCTAssertFalse(TranscriptFollow.isAutomaticPrompt("🎯 /goal make the tests pass"))
+        XCTAssertFalse(TranscriptFollow.isAutomaticPrompt("round 2 please"))
+    }
+
     func testAStrayEndChangesNothing() {
         var follow = TranscriptFollow()
         XCTAssertFalse(follow.handle(.userScrollEnded(at(900))))
