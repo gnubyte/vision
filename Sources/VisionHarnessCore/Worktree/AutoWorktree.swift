@@ -36,7 +36,9 @@ public enum AutoWorktree {
         // Words of ASCII letters and digits. An apostrophe joins its word ("let's" → "lets").
         var words: [String] = []
         var current = ""
-        for scalar in firstLine.lowercased().unicodeScalars {
+        // Accents fold first, so "Réparer le menu" names `reparer-le-menu` rather than `r-parer-le-menu`.
+        let folded = firstLine.folding(options: [.diacriticInsensitive, .widthInsensitive], locale: nil).lowercased()
+        for scalar in folded.unicodeScalars {
             if scalar.isASCII, CharacterSet.alphanumerics.contains(scalar) {
                 current.unicodeScalars.append(scalar)
             } else if scalar == "'" || scalar == "\u{2019}" {

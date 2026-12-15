@@ -170,7 +170,12 @@ extension AppModel {
                 finishingWorktree = session
                 return
             }
-            var reason = "Archived; its worktree held nothing to merge, so \(ref.branch) was removed"
+            // A message sent while git looked: the chat is working in that folder now, so it stays.
+            guard !session.running,
+                  transport.sessions.contains(where: { $0.id == session.id }) else { return }
+            var reason = status.exists
+                ? "Archived; its worktree held nothing to merge, so \(ref.branch) was removed"
+                : "Archived; its worktree folder was already gone"
             if status.exists {
                 do {
                     try await transport.worktrees.cleanUp(ref)

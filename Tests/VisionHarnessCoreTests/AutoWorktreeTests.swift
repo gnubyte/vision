@@ -28,7 +28,8 @@ final class AutoWorktreeTests: XCTestCase {
         XCTAssertEqual(AutoWorktree.slug(fromPrompt: "please"), "chat")
         XCTAssertEqual(AutoWorktree.slug(fromPrompt: "../../etc/passwd; rm -rf ~"), "etc-passwd-rm-rf")
         XCTAssertEqual(AutoWorktree.slug(fromPrompt: "/deploy staging"), "deploy-staging")
-        XCTAssertEqual(AutoWorktree.slug(fromPrompt: "Fix café menü"), "fix-caf-men")
+        XCTAssertEqual(AutoWorktree.slug(fromPrompt: "Fix café menü"), "fix-cafe-menu")
+        XCTAssertEqual(AutoWorktree.slug(fromPrompt: "Réparer le menu"), "reparer-le-menu")
     }
 
     func testTakenNamesGetASuffix() {

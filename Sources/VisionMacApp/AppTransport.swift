@@ -2626,7 +2626,9 @@ public final class AppTransport {
             case .success(let ref):
                 vm.worktreeSetup = nil
                 guard sessions.contains(where: { $0.id == sessionID }) else {
-                    // Deleted while git worked: the fresh worktree holds nothing, so it goes too.
+                    // Deleted or archived while git worked: the fresh worktree holds nothing, so it goes too.
+                    // (Archiving leaves the task's entry behind; nothing else would clear it.)
+                    runTasks[sessionID] = nil
                     try? await git.cleanUp(ref)
                     return
                 }
