@@ -130,7 +130,7 @@ final class ActiveAgentsRegistry {
                                                   retryAttempt: vm.retry?.attempt, activity: vm.activity,
                                                   goalRound: vm.goal?.round,
                                                   turnPhase: vm.turnPlanned ? phase?.phase : nil,
-                                                  runningTool: vm.runningTool?.name,
+                                                  runningTool: vm.runningToolName,
                                                   thinking: vm.reasoningStarted != nil)
                 source.model = model(vm.id)
                 source.waitingForPermission = waiting

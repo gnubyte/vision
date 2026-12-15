@@ -122,6 +122,11 @@ final class AppModel {
     /// Scheduled automations: the pure engine, its persisted store, and the
     /// app-side tick that turns due schedules into runs.
     let automations = AutomationScheduler()
+    /// Bumped whenever the automations change (added, edited, toggled, deleted, imported, a run recorded or
+    /// started): the scheduler is a locked class views can't observe, so the Automations screen reads this to know
+    /// when to look again.
+    private(set) var automationsRevision = 0
+    private func automationsChanged() { automationsRevision &+= 1 }
     private var automationFile: URL {
         AppPaths.support.appendingPathComponent("automations.json")
     }
@@ -196,6 +201,8 @@ final class AppModel {
         transport.modelServerDescribe = { request in spark.describe(request) }
         transport.modelServerPerform = { request in await spark.perform(request) }
         spark.startMonitoring()
+        // The menu-bar icon and the menus follow whether anything works, not every change behind it.
+        transport.watchAnyWorkRunning()
 
         // The agent's scheduling tools work on the same store as the calendar.
         transport.scheduleFromAgent = { [weak self] automation in self?.saveAutomation(automation) }
@@ -221,6 +228,7 @@ final class AppModel {
                 self.automations.recordRun(id: id, status: status, duration: duration,
                                            sessionID: sessionID, detail: detail)
                 self.persistAutomations()
+                self.automationsChanged()
             }
         }
         loadAutomations()
@@ -419,7 +427,10 @@ final class AppModel {
             config.touchProject(url.path)
         }
         transport.adoptProject(url, additional: additionalProjects)
-        code.open(root: url)
+        // The file tree, editors and terminals follow only while code mode is on screen: re-rooting them closes
+        // every editor and ends every terminal (a dev server included), which a click on a chat from another
+        // project in the sidebar must not do. Code mode catches up with the project when it is shown.
+        if mode == .code { code.open(root: url) }
 
         guard activateSession else { return }
         // Return to this project's most recent chat rather than piling up
@@ -481,6 +492,7 @@ final class AppModel {
             guard !transport.runningAutomations.contains(automation.id) else { continue }
             transport.runAutomation(automation)
         }
+        automationsChanged()
     }
 
     /// Add or update an automation (UI), persisting the store.
@@ -489,6 +501,7 @@ final class AppModel {
         if store.automation(id: automation.id) != nil { store.update(automation) } else { store.add(automation) }
         automations.replaceStore(store)
         persistAutomations()
+        automationsChanged()
     }
 
     func deleteAutomation(id: String) {
@@ -496,6 +509,7 @@ final class AppModel {
         store.remove(id: id)
         automations.replaceStore(store)
         persistAutomations()
+        automationsChanged()
     }
 
     func toggleAutomation(id: String) {
@@ -503,11 +517,13 @@ final class AppModel {
         store.toggle(id: id)
         automations.replaceStore(store)
         persistAutomations()
+        automationsChanged()
     }
 
     func runAutomationNow(_ id: String) {
         guard let automation = automations.currentStore().automation(id: id) else { return }
         transport.runAutomation(automation)
+        automationsChanged()
     }
 
     /// Import OpenClaw's scheduled tasks (jobs.json) into the harness library.
@@ -521,6 +537,7 @@ final class AppModel {
         }
         automations.replaceStore(store)
         persistAutomations()
+        automationsChanged()
         return jobs.count
     }
 
@@ -557,7 +574,10 @@ final class AppModel {
     func select(_ id: String?) {
         transport.selectedID = id
         if let session = transport.selected {
-            transport.hydrate(session)
+            // A long chat's timeline loads off the main thread and arrives when ready; chats opened long ago let
+            // theirs go.
+            transport.hydrateAsync(session)
+            transport.noteOpened(session)
             // Make sure the context gauge has a number before the user asks.
             transport.ensureContextProbe()
             // Following a chat into its project keeps both modes in step.
@@ -648,6 +668,8 @@ final class AppModel {
 
     private func modeChanged(from old: WorkspaceMode) {
         guard old != mode else { return }
+        // Code mode shows the project's files: catch up with a project opened while it wasn't on screen.
+        if mode == .code, let project, code.root != project { code.open(root: project) }
         if mode == .agent {
             lastChatID = transport.selected.flatMap { $0.isAgent ? nil : $0.id } ?? lastChatID
             enterAgentMode()

@@ -106,7 +106,7 @@ private struct TranscriptView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    if entries.isEmpty {
+                    if entries.isEmpty, session.loaded {
                         ChatStarterView(session: session) { text in
                             model.send(text, in: session)
                         }

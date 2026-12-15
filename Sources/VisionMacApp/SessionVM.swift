@@ -189,7 +189,10 @@ public final class SessionVM: Identifiable {
     /// What the tool that is finishing reported changing (the engine sends it just before the tool's result).
     @ObservationIgnored private var pendingFileChanges: [FileChange] = []
 
-    public var running: Bool = false
+    public var running: Bool = false {
+        // A turn that ended (or was stopped mid-tool) leaves nothing in flight for the next one to report.
+        didSet { if !running, oldValue { clearToolsInFlight() } }
+    }
     public var stopping: Bool = false
     /// The running turn takes messages while it works (an ordinary turn or a `/goal`; not a queue task or a
     /// compaction): Return in the composer sends into it.
@@ -393,6 +396,34 @@ public final class SessionVM: Identifiable {
         return nil
     }
 
+    /// The newest tool call still in flight, by name: what `runningTool` names, kept as it changes (a tool starting
+    /// or finishing) rather than found by walking the transcript. The Active Agents list reads this once a second
+    /// for every running chat, and reading `entries` there also made it watch every streamed token.
+    public private(set) var runningToolName: String?
+    /// Tool calls started and not finished yet, oldest first (several can run at once).
+    @ObservationIgnored private var toolsInFlight: [(id: String, name: String)] = []
+
+    private func clearToolsInFlight() {
+        toolsInFlight = []
+        if runningToolName != nil { runningToolName = nil }
+    }
+
+    private func updateRunningToolName() {
+        let name = toolsInFlight.last?.name
+        if runningToolName != name { runningToolName = name }
+    }
+
+    /// The folder this chat files under in the sidebar, standardized (a path through a symlink makes no second
+    /// group); "" for a chat without a project. Worked out once per folder rather than on every sidebar pass.
+    public var projectKey: String {
+        let path = projectPath
+        if let cached = projectKeyCache, cached.path == path { return cached.key }
+        let key = path.map { URL(fileURLWithPath: $0).standardizedFileURL.path } ?? ""
+        projectKeyCache = (path, key)
+        return key
+    }
+    @ObservationIgnored private var projectKeyCache: (path: String?, key: String)?
+
     // MARK: - Mutation
 
     @discardableResult
@@ -486,8 +517,9 @@ public final class SessionVM: Identifiable {
         }
     }
 
-    /// Keep `updatedAt` current while a reply streams, a few times a minute rather than once per chunk: the sidebar
-    /// sorts and labels every chat by it ("just now", "2m ago"), so each write re-renders the whole list.
+    /// Keep `updatedAt` current while a reply streams or tools run, a few times a minute rather than once per chunk or
+    /// call: the chat's sidebar row labels itself by it ("just now", "2m ago") and redraws on every write, and an
+    /// agent working in the background calls tools several times a second.
     private func touchWhileStreaming(now: Date = .now) {
         if now.timeIntervalSince(updatedAt) >= Self.streamingTouchInterval { updatedAt = now }
     }
@@ -510,17 +542,24 @@ public final class SessionVM: Identifiable {
     public func startTool(id: String, name: String, preview: String, at: Date = .now) {
         endStreaming()
         entries.insert(ChatEntry(id: id, at: at, kind: .tool(.init(name: name, preview: preview))), at: insertionIndex)
-        updatedAt = .now
+        toolsInFlight.removeAll { $0.id == id }
+        toolsInFlight.append((id, name))
+        updateRunningToolName()
+        touchWhileStreaming()
     }
 
     public func finishTool(id: String, ok: Bool, summary: String, output: String?) {
+        if toolsInFlight.contains(where: { $0.id == id }) {
+            toolsInFlight.removeAll { $0.id == id }
+            updateRunningToolName()
+        }
         guard let index = entries.lastIndex(where: { $0.id == id }),
               case .tool(var activity) = entries[index].kind else { return }
         activity.isOk = ok
         activity.summary = summary
         activity.output = output
         entries[index].kind = .tool(activity)
-        updatedAt = .now
+        touchWhileStreaming()
     }
 
     /// Show what a tool captured on its card.
@@ -536,7 +575,7 @@ public final class SessionVM: Identifiable {
             kept += 1
             if kept > 30 { a.images = []; entries[i].kind = .tool(a) }
         }
-        updatedAt = .now
+        touchWhileStreaming()
     }
 
     /// Record a completed tool in one step (used when replaying a stored log).
@@ -617,7 +656,7 @@ public final class SessionVM: Identifiable {
         guard !items.isEmpty else { return }
         endStreaming()
         entries.insert(ChatEntry(kind: .todos(items)), at: insertionIndex)
-        updatedAt = .now
+        touchWhileStreaming()
     }
 
     public func recordFileChanges(_ changes: [FileChange]) {

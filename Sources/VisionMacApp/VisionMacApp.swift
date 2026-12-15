@@ -55,7 +55,9 @@ struct VisionMacApp: App {
                 .environment(model)
                 .tint(Theme.accent)
         } label: {
-            TrayIcon(running: model.anythingRunning)
+            // Its own view, reading a value that changes only when it flips: the scene (and its menus) isn't
+            // rebuilt every time a background agent's job list changes.
+            MenuBarIcon(model: model)
         }
         .menuBarExtraStyle(.window)
     }
@@ -116,8 +118,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Drafts, the prompt ledger and goal checkpoints are written on queues of their own; let the last writes land.
         AppTransport.waitForDraftWrites()
+        AppTransport.waitForQueueWrites()
         PromptHistoryStore.waitForWrites()
         GoalCheckpointStore.waitForWrites()
+    }
+}
+
+/// The menu-bar brain: filled while anything works.
+private struct MenuBarIcon: View {
+    let model: AppModel
+
+    var body: some View {
+        TrayIcon(running: model.transport.anyWorkRunning)
     }
 }
 
@@ -156,9 +168,11 @@ struct AppCommands: Commands {
             Button("Save") { model.code.saveActive() }
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(model.code.activeBuffer == nil)
+            // (Not "has unsaved changes": that compares every open editor's text, and the menus would watch it on
+            // every keystroke. Save All with nothing to save does nothing.)
             Button("Save All") { model.code.saveAll() }
                 .keyboardShortcut("s", modifiers: [.command, .option])
-                .disabled(!model.code.hasUnsavedChanges)
+                .disabled(model.code.buffers.isEmpty)
             Button("Close Editor") { model.code.closeActiveBuffer() }
                 .keyboardShortcut("w", modifiers: .command)
                 .disabled(model.code.activeBuffer == nil)
@@ -182,7 +196,7 @@ struct AppCommands: Commands {
                 .disabled(!(model.selectedSession?.running ?? false) && !SpeechReader.shared.isSpeaking)
             Button("Stop All Agents") { model.stopAll() }
                 .keyboardShortcut(".", modifiers: [.command, .shift])
-                .disabled(!model.anythingRunning)
+                .disabled(!model.transport.anyWorkRunning)
             Divider()
             Button("Memory & Skills…") { model.showMemoryAndSkills = true }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
@@ -217,6 +231,9 @@ struct AppCommands: Commands {
             Button(model.showChangedFiles ? "Hide Changed Files" : "Show Changed Files") { model.toggleChangedFiles() }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(model.mode == .automations)
+            // (Not ⇧⌘Q: that is the system's Log Out.)
+            Button(model.showQueuePanel ? "Hide Task Queue" : "Show Task Queue") { model.showQueuePanel.toggle() }
+                .keyboardShortcut("u", modifiers: [.command, .shift])
             Button("Toggle File Tree") { model.code.showTree.toggle() }
                 .keyboardShortcut("b", modifiers: .command)
             Button("Toggle Editor") {
@@ -503,77 +520,56 @@ struct RootView: View {
             PresetMenu()
         }
 
+        // The vault and the layout switch, folded into one menu: both are also in the menus with keys of their own.
         ToolbarItem {
-            Button {
-                model.showVault = true
-            } label: {
-                Label("Credentials Vault", systemImage: "key.horizontal")
-            }
-            .help("Credentials vault (⌘⇧K) — API keys and passwords the agent can use without seeing them")
-        }
-
-        ToolbarItem {
-            Button {
-                model.toggleVSCodeLayout()
-            } label: {
-                Label(model.config.windowLayout == .vscode ? "Chat-First Layout" : "VS Code Layout",
-                      systemImage: model.config.windowLayout == .vscode ? "text.bubble" : "rectangle.split.3x1")
-            }
-            .help(model.config.windowLayout == .vscode
-                  ? "Back to the chat-first layout: the conversation, with the tree, editor and terminal a key away (⌥⌘L)"
-                  : "VS Code layout: explorer, tabbed editor, terminal panel, the agent on the right, a status bar (⌥⌘L)")
-        }
-
-        ToolbarItemGroup {
-            Button {
-                model.toggleDevicePane()
-            } label: {
-                Label("Device", systemImage: "iphone")
-            }
-            .help(model.showDevicePane ? "Hide the Device pane (⇧⌘D)"
-                  : "Show the Device pane (⇧⌘D): an iOS simulator's or Android device's screen, live — click it to tap")
-            Button {
-                model.toggleChangedFiles()
-            } label: {
-                Label("Changed Files", systemImage: "doc.badge.gearshape")
-            }
-            .disabled(model.mode == .automations)
-            .help(model.showChangedFiles ? "Hide the changed files (⇧⌘E)"
-                  : "Show the changed files (⇧⌘E): every file the agent created, edited or deleted in this chat")
-        }
-
-        ToolbarItem {
-            Button {
-                model.togglePlan()
-            } label: {
-                Label("Plan", systemImage: "checklist")
-            }
-            .help(model.config.planPanelOpen && !model.showQueuePanel ? "Hide the plan (⇧⌘P)" : "Show the plan (⇧⌘P)")
-        }
-
-        ToolbarItem {
-            Button {
-                model.showQueuePanel.toggle()
-            } label: {
-                Label("Task Queue", systemImage: model.transport.queueRunningNow
-                      ? "play.circle.fill" : "list.bullet.rectangle")
-            }
-            .help("Task queue (⌘⇧Q) — queue up work and let the harness run it unattended")
-            .keyboardShortcut("q", modifiers: [.command, .shift])
-        }
-
-        ToolbarItem {
-            if let session = model.selectedSession, session.running {
+            Menu {
                 Button {
-                    model.transport.stopSession(session.id)
+                    model.showVault = true
                 } label: {
-                    Label(session.stopping ? "Stopping…" : "Stop", systemImage: "stop.fill")
+                    Label("Credentials Vault…", systemImage: "key.horizontal")
                 }
-                .tint(.red)
-                .disabled(session.stopping)
-                .help("Stop the agent (⌘.)")
+                .help("API keys and passwords the agent can use without seeing them (⇧⌘K)")
+                Button {
+                    model.toggleVSCodeLayout()
+                } label: {
+                    Label(model.config.windowLayout == .vscode ? "Chat-First Layout" : "VS Code Layout",
+                          systemImage: model.config.windowLayout == .vscode ? "text.bubble" : "rectangle.split.3x1")
+                }
+            } label: {
+                Label("More", systemImage: "ellipsis.circle")
             }
+            .menuIndicator(.hidden)
+            .help("The credentials vault (⇧⌘K) and the window layout (⌥⌘L)")
         }
+
+        // The side panels, as toggles: each shows whether its panel is open.
+        ToolbarItem {
+            ControlGroup {
+                Toggle(isOn: Binding(get: { model.showDevicePane }, set: { if $0 != model.showDevicePane { model.toggleDevicePane() } })) {
+                    Label("Device", systemImage: "iphone")
+                }
+                .help(model.showDevicePane ? "Hide the Device pane (⇧⌘D)"
+                      : "Show the Device pane (⇧⌘D): an iOS simulator's or Android device's screen, live — click it to tap")
+                Toggle(isOn: Binding(get: { model.showChangedFiles }, set: { if $0 != model.showChangedFiles { model.toggleChangedFiles() } })) {
+                    Label("Changed Files", systemImage: "doc.badge.gearshape")
+                }
+                .disabled(model.mode == .automations)
+                .help(model.showChangedFiles ? "Hide the changed files (⇧⌘E)"
+                      : "Show the changed files (⇧⌘E): every file the agent created, edited or deleted in this chat")
+                Toggle(isOn: Binding(get: { model.config.planPanelOpen && !model.showQueuePanel }, set: { _ in model.togglePlan() })) {
+                    Label("Plan", systemImage: "checklist")
+                }
+                .help(model.config.planPanelOpen && !model.showQueuePanel ? "Hide the plan (⇧⌘P)" : "Show the plan (⇧⌘P)")
+                Toggle(isOn: Binding(get: { model.showQueuePanel }, set: { model.showQueuePanel = $0 })) {
+                    Label("Task Queue", systemImage: model.transport.queueRunningNow
+                          ? "play.circle.fill" : "list.bullet.rectangle")
+                }
+                .help("Task queue (⇧⌘U) — queue up work and let the harness run it unattended")
+            }
+            .toggleStyle(.button)
+        }
+        // (No Stop here: it came and went with every turn, shifting the toolbar, and the composer's stop button,
+        // the sidebar row, Active Agents and ⌘. all stop the turn.)
     }
 
     /// The banner's "Sign in to AWS…": the AWS sign-in behind a Bedrock route ran out. Sign the same

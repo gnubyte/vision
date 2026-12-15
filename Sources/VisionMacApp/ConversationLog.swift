@@ -160,6 +160,11 @@ public final class ConversationLog {
     public var writeDelay: TimeInterval = 0.75
     /// File writes happen here, in order, off the main thread.
     private let io = DispatchQueue(label: "vision.ConversationLog.io", qos: .utility)
+    /// Timelines handed to the I/O queue and not on disk yet, by chat: reading a chat back takes these instead of
+    /// waiting for the queue, so opening one chat never waits on other chats' writes (several agents streaming keep
+    /// it busy with megabytes of JSON).
+    private var unwritten: [String: (items: [LogItemRow], generation: UInt64)] = [:]
+    private var writeGeneration: UInt64 = 0
     /// Chat files found at launch that couldn't be read (damaged, or from a build this one doesn't understand).
     public private(set) var unreadableFiles: [URL] = []
     /// Called when a chat couldn't be written to disk (a full disk, a folder that lost its permissions), with
@@ -233,6 +238,37 @@ public final class ConversationLog {
         return loaded
     }
 
+    /// The chat's timeline if it can be had without reading its file (loaded, or still on its way to the disk).
+    public func itemsInMemory(_ id: String) -> [LogItemRow]? {
+        items[id] ?? unwritten[id]?.items
+    }
+
+    /// Where the chat's file is, and roughly how big it is (0 when there is none).
+    public func storedFile(_ id: String) -> (url: URL, size: Int) {
+        let url = fileURL(id)
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int
+        return (url, size ?? 0)
+    }
+
+    /// A chat's rows, read and decoded from its file — off the main thread (see `AppTransport.hydrateAsync`).
+    public nonisolated static func readRows(at url: URL, sessionID id: String) -> [LogItemRow]? {
+        guard let data = try? Data(contentsOf: url),
+              let file = try? JSONDecoder().decode(SessionFile.self, from: data) else { return nil }
+        return file.items.map { $0.row(sessionID: id) }
+    }
+
+    /// Take a timeline read off the main thread as the chat's loaded one — unless the chat got one of its own in the
+    /// meantime (a row recorded while the file was being read), which wins. Returns the timeline now held.
+    @discardableResult
+    public func adoptRead(_ id: String, _ read: [LogItemRow]) -> [LogItemRow] {
+        if let current = itemsInMemory(id) {
+            if rows[id] != nil, items[id] == nil { items[id] = current }
+            return current
+        }
+        if rows[id] != nil { items[id] = read }
+        return read
+    }
+
     /// Write this session's pending changes now and drop its timeline from
     /// memory; `loadItems` reads it back from disk on demand.
     public func release(_ id: String) {
@@ -251,10 +287,10 @@ public final class ConversationLog {
     }
 
     private func readItems(_ id: String) -> [LogItemRow]? {
-        io.sync {}   // a write for this file may still be in flight
-        guard let data = try? Data(contentsOf: fileURL(id)),
-              let file = try? JSONDecoder().decode(SessionFile.self, from: data) else { return nil }
-        return file.items.map { $0.row(sessionID: id) }
+        // A write of this chat's rows still in flight: those rows are what the file is about to hold. (A write
+        // without new rows — details only — leaves the rows in the file as they are, so the file can be read now.)
+        if let pending = unwritten[id] { return pending.items }
+        return Self.readRows(at: fileURL(id), sessionID: id)
     }
 
     public func recordItem(_ id: String, kind: String, text: String?,
@@ -285,6 +321,7 @@ public final class ConversationLog {
     public func delete(_ id: String) {
         rows[id] = nil
         items[id] = nil
+        unwritten[id] = nil
         dirty.remove(id)
         let url = fileURL(id)
         io.async { try? FileManager.default.removeItem(at: url) }
@@ -338,18 +375,51 @@ public final class ConversationLog {
     /// the main thread every time a streaming turn's changes were flushed stalled the window.
     private func write(_ id: String) {
         guard let row = rows[id] else { return }
-        let stored = items[id] ?? readItems(id) ?? []
         let url = fileURL(id)
+        guard let stored = items[id] ?? unwritten[id]?.items else {
+            // Only the details changed, and the timeline isn't loaded: the rows already in the file stay. They are
+            // read on the I/O queue, after any write before this one, rather than on the main thread.
+            io.async { [weak self] in
+                do {
+                    let kept = try Self.storedItems(at: url)
+                    try JSONEncoder().encode(SessionFile(session: row, items: kept)).write(to: url, options: .atomic)
+                } catch {
+                    let reason = error.localizedDescription
+                    Task { @MainActor [weak self] in self?.noteWriteFailure(reason) }
+                }
+            }
+            return
+        }
+        writeGeneration &+= 1
+        let generation = writeGeneration
+        unwritten[id] = (stored, generation)
         io.async { [weak self] in
             do {
                 let file = SessionFile(session: row, items: stored.map(StoredItem.init))
                 try JSONEncoder().encode(file).write(to: url, options: .atomic)
+                Task { @MainActor [weak self] in self?.written(id, generation: generation) }
             } catch {
                 // Not saved: say so now, rather than at the next launch when the chat is simply shorter.
                 let reason = error.localizedDescription
-                Task { @MainActor [weak self] in self?.noteWriteFailure(reason) }
+                Task { @MainActor [weak self] in
+                    self?.written(id, generation: generation)
+                    self?.noteWriteFailure(reason)
+                }
             }
         }
+    }
+
+    /// A write finished: its rows are on disk (or it failed, and the file holds what it held), unless a newer one
+    /// is still on its way.
+    private func written(_ id: String, generation: UInt64) {
+        if unwritten[id]?.generation == generation { unwritten[id] = nil }
+    }
+
+    /// The rows in a chat's file as stored; none when there is no file yet. A file that is there but can't be read
+    /// is an error: writing over it would lose the chat.
+    private nonisolated static func storedItems(at url: URL) throws -> [StoredItem] {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        return try JSONDecoder().decode(SessionFile.self, from: Data(contentsOf: url)).items
     }
 
     /// Hand a chat's file over to the archive: written out now, then forgotten

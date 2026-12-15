@@ -207,6 +207,7 @@ final class QueueRunnerTests: XCTestCase {
         XCTAssertEqual(transport.queue.task(a.id)?.totalTokens, 120)
         XCTAssertFalse(transport.config.queuePaused)
         // The queue file on disk matches.
+        transport.flushQueue(wait: true)
         let onDisk = try JSONDecoder().decode(TaskQueue.self, from: Data(contentsOf: dir.appendingPathComponent("task-queue.json")))
         XCTAssertEqual(onDisk.tasks.map(\.status), [.complete, .complete])
     }
@@ -491,6 +492,7 @@ final class QueueRunnerTests: XCTestCase {
         try await waitUntil("in flight") { FakeModelServer.seen.count == 1 }
         // Simulate a quit: a second transport reads the same files.
         transport.log.flush(wait: true)
+        transport.flushQueue(wait: true)
         let relaunched = AppTransport(config: transport.config,
                                       log: ConversationLog(dir: dir.appendingPathComponent("log", isDirectory: true)),
                                       queueFile: dir.appendingPathComponent("task-queue.json"),

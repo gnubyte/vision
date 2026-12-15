@@ -43,14 +43,12 @@ struct ActiveAgentsPanel: View {
             withAnimation(.easeInOut(duration: 0.15)) { collapsed.toggle() }
         } label: {
             HStack(spacing: 8) {
-                Group {
-                    if count > 0 {
-                        ProgressView().controlSize(.small).scaleEffect(0.6)
-                    } else {
-                        Image(systemName: "cpu").font(.system(size: 12)).foregroundStyle(.secondary)
-                    }
-                }
-                .frame(width: 18, height: 14)
+                // Still, not a spinner: the count beside it says that work is going on, and the unfolded rows
+                // keep their own spinners.
+                Image(systemName: "cpu")
+                    .font(.system(size: 12))
+                    .foregroundStyle(count > 0 ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.secondary))
+                    .frame(width: 18, height: 14)
                 Text("Active Agents").font(.system(size: 12))
                 Spacer()
                 if count > 0 {
@@ -59,7 +57,7 @@ struct ActiveAgentsPanel: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
-                        .background(Color.accentColor, in: Capsule())
+                        .background(Theme.accent, in: Capsule())
                 }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .bold))
@@ -90,15 +88,16 @@ struct ActiveAgentsPanel: View {
             let sections = ActiveAgents.grouped(agents)
             // A short list sits in the sidebar as it is; a long one scrolls, so the chats below stay in reach.
             if agents.count + sections.count > Self.rowsBeforeScrolling {
-                ScrollView { rows(sections) }.frame(height: 280)
+                ScrollView { rows(sections) }.frame(height: Self.scrollingHeight)
             } else {
                 rows(sections)
             }
         }
     }
 
-    /// Rows and headings that fit before the list scrolls.
-    private static let rowsBeforeScrolling = 10
+    /// Rows and headings that fit before the list scrolls: about five agents, so the chats below stay in view.
+    private static let rowsBeforeScrolling = 7
+    private static let scrollingHeight: CGFloat = 176
 
     private func rows(_ sections: [ActiveAgents.Section]) -> some View {
         VStack(alignment: .leading, spacing: 2) {

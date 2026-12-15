@@ -8,7 +8,6 @@ import VisionHarnessCore
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
     @State private var renaming: String?
-    @State private var renameText = ""
     /// The chat whose deletion is waiting for "Delete".
     @State private var deleting: SessionVM?
     @State private var search = ""
@@ -27,15 +26,12 @@ struct SidebarView: View {
             searchField
                 .padding(.horizontal, 10)
                 .padding(.top, 8)
-            navigation
-                .padding(.horizontal, 6)
-                .padding(.top, 6)
             // Everything working right now, in every mode, with a stop for each.
             ActiveAgentsPanel()
                 .padding(.horizontal, 6)
-            if !isAgentMode { sortPicker.padding(.horizontal, 10).padding(.top, 8) }
+                .padding(.top, 4)
             // A line under the buttons, so a list scrolled part-way reads as scrolled, not as tucked under them.
-            Divider().padding(.top, 8)
+            Divider().padding(.top, 4)
 
             List(selection: Binding(
                 get: { transport.selectedID },
@@ -92,49 +88,32 @@ struct SidebarView: View {
                 .buttonStyle(.plain)
                 .help("Clear the search")
             }
+            if !isAgentMode { sortMenu }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
     }
 
-    private var navigation: some View {
-        VStack(spacing: 0) {
-            navRow("Open Folder…", icon: "folder.badge.plus") { model.chooseProject() }
-            navRow("Prompt History", icon: "clock.arrow.circlepath", count: model.transport.promptHistory.count) {
-                model.openPromptHistory(chatID: nil)
+    /// Projects or Recent: a small menu at the end of the search field rather than a row of its own.
+    private var sortMenu: some View {
+        Menu {
+            Picker("Show Chats", selection: Binding(get: { config.sidebarByRecent }, set: { config.sidebarByRecent = $0 })) {
+                Label("By Project", systemImage: "folder").tag(false)
+                Label("Most Recent", systemImage: "clock").tag(true)
             }
-            navRow("Chat Archive", icon: "archivebox", count: transport.archive.chats.count) { model.showArchive = true }
-            navRow("Memory & Skills", icon: "brain") { model.showMemoryAndSkills = true }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: config.sidebarByRecent ? "clock" : "folder")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
         }
-    }
-
-    private func navRow(_ title: String, icon: String, count: Int = 0, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: icon).font(.system(size: 12)).frame(width: 18).foregroundStyle(.secondary)
-                Text(title).font(.system(size: 12))
-                Spacer()
-                if count > 0 {
-                    Text("\(count)").font(.system(size: 10).monospacedDigit()).foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var sortPicker: some View {
-        Picker("Show chats", selection: Binding(get: { config.sidebarByRecent }, set: { config.sidebarByRecent = $0 })) {
-            Text("Projects").tag(false)
-            Text("Recent").tag(true)
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .controlSize(.small)
-        .help("Group chats under their projects, or list them newest first")
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(config.sidebarByRecent ? "Chats newest first — or group them under their projects"
+                                     : "Chats grouped under their projects — or list them newest first")
+        .accessibilityLabel("Show chats by project or most recent")
     }
 
     // MARK: Which chats
@@ -142,8 +121,14 @@ struct SidebarView: View {
     /// Chat mode and code mode keep separate histories: chat is the
     /// conversation list (ChatGPT-style, including no-project chats), code is
     /// project work. Agent mode has its own list above.
+    ///
+    /// Working chats first, then the rest in the transport's order (newest first as of each one's last finished
+    /// turn). Nothing here reads `updatedAt`: it changes with every tool call in every chat, and reading it made
+    /// the whole sidebar re-sort (and running rows trade places under the pointer) several times a second while
+    /// agents worked in the background. Only a row's own label reads it.
     private var chats: [SessionVM] {
-        transport.sessions.filter { !$0.isAgent && matches($0) && bucketMatches($0) }
+        SidebarLayout.runningFirst(transport.sessions.filter { !$0.isAgent && bucketMatches($0) && matches($0) },
+                                   isRunning: { $0.running })
     }
 
     private func bucketMatches(_ session: SessionVM) -> Bool {
@@ -155,12 +140,9 @@ struct SidebarView: View {
     }
 
     private func matches(_ session: SessionVM) -> Bool {
-        ModelSearch.matches(query: query, fields: [session.title, session.projectName ?? "", session.worktree?.branch ?? ""])
-    }
-
-    private static func newestFirst(_ a: SessionVM, _ b: SessionVM) -> Bool {
-        if a.running != b.running { return a.running }
-        return a.updatedAt > b.updatedAt
+        // (No search: nothing to read — a title changing then doesn't redraw the list, only its row.)
+        guard !query.isEmpty else { return true }
+        return ModelSearch.matches(query: query, fields: [session.title, session.projectName ?? "", session.worktree?.branch ?? ""])
     }
 
     // MARK: By project
@@ -172,23 +154,18 @@ struct SidebarView: View {
         var chats: [SessionVM]
     }
 
-    /// Projects with the latest activity first; opened projects with no chats after them.
+    /// Projects in the order of their first chat (so a project with a working chat comes first); opened projects
+    /// with no chats after them.
     private var groups: [ProjectGroup] {
-        var byPath: [String: [SessionVM]] = [:]
-        // Standardized, so a path through a symlink can't make a second group.
-        let key: (String) -> String = { URL(fileURLWithPath: $0).standardizedFileURL.path }
-        for chat in chats { byPath[chat.projectPath.map(key) ?? "", default: []].append(chat) }
-        var groups = byPath.map { path, chats in
-            ProjectGroup(id: path, url: path.isEmpty ? nil : URL(fileURLWithPath: path),
-                         chats: chats.sorted(by: Self.newestFirst))
-        }
-        groups.sort { a, b in
-            guard let first = a.chats.first, let second = b.chats.first else { return false }
-            return Self.newestFirst(first, second)
+        let grouped = SidebarLayout.grouped(chats, key: { $0.projectKey })
+        var groups = grouped.map { group in
+            ProjectGroup(id: group.key, url: group.key.isEmpty ? nil : URL(fileURLWithPath: group.key), chats: group.items)
         }
         if query.isEmpty {
-            for url in config.liveRecentProjects where byPath[key(url.path)] == nil {
-                groups.append(ProjectGroup(id: key(url.path), url: url, chats: []))
+            let present = Set(grouped.map(\.key))
+            for url in LiveRecentProjects.urls(config.recentProjects) {
+                let key = url.standardizedFileURL.path
+                if !present.contains(key) { groups.append(ProjectGroup(id: key, url: url, chats: [])) }
             }
         }
         return groups
@@ -202,9 +179,10 @@ struct SidebarView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
         }
+        let current = model.project?.standardizedFileURL.path
         ForEach(groups) { group in
             ProjectHeader(url: group.url, name: group.name, count: group.chats.count,
-                          isCurrent: group.url != nil && group.url?.standardizedFileURL == model.project?.standardizedFileURL,
+                          isCurrent: group.url != nil && group.id == current,
                           isExpanded: isExpanded(group), toggle: { toggle(group) })
             if isExpanded(group) {
                 ForEach(group.chats) { session in
@@ -230,7 +208,7 @@ struct SidebarView: View {
 
     @ViewBuilder
     private var recentList: some View {
-        let sorted = chats.sorted(by: Self.newestFirst)
+        let sorted = chats
         if sorted.isEmpty {
             Text(query.isEmpty ? "No chats yet" : "No chats match")
                 .font(.system(size: 11))
@@ -247,7 +225,8 @@ struct SidebarView: View {
     private var agentList: some View {
         let threads = transport.sessions.filter { $0.isAgent && matches($0) }
         Section("Threads") {
-            ForEach(threads.sorted(by: Self.threadOrder)) { session in
+            // The main thread on top, then people (in the transport's newest-first order).
+            ForEach(SidebarLayout.runningFirst(threads, isRunning: { $0.person == nil })) { session in
                 row(session)
             }
         }
@@ -278,29 +257,23 @@ struct SidebarView: View {
         }
     }
 
-    /// The main thread on top, then people, newest first.
-    private static func threadOrder(_ a: SessionVM, _ b: SessionVM) -> Bool {
-        if (a.person == nil) != (b.person == nil) { return a.person == nil }
-        return a.updatedAt > b.updatedAt
-    }
-
     // MARK: Rows
 
     private func row(_ session: SessionVM, showProject: Bool = false) -> some View {
+        // Equatable: when the list itself changes, rows whose inputs didn't are left alone (the rename closure is
+        // new every pass and would otherwise redraw them all). What a row shows of its chat it watches itself.
         SessionRow(session: session, showProject: showProject,
+                   isSelected: transport.selectedID == session.id,
                    isRenaming: renaming == session.id,
-                   renameText: $renameText,
-                   commitRename: { commitRename(session) })
+                   commitRename: commitRename)
+            .equatable()
             .tag(session.id)
             .contextMenu { menu(for: session) }
     }
 
     @ViewBuilder
     private func menu(for session: SessionVM) -> some View {
-        Button("Rename…") {
-            renameText = session.title
-            renaming = session.id
-        }
+        Button("Rename…") { renaming = session.id }
         if session.running {
             Button("Stop Agent") { transport.stopSession(session.id) }
         }
@@ -346,8 +319,8 @@ struct SidebarView: View {
         return parts.joined(separator: " ")
     }
 
-    private func commitRename(_ session: SessionVM) {
-        let title = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func commitRename(_ session: SessionVM, _ text: String) {
+        let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !title.isEmpty { transport.renameSession(session.id, to: title) }
         renaming = nil
     }
@@ -357,33 +330,45 @@ struct SidebarView: View {
     private var footer: some View {
         VStack(spacing: 0) {
             Divider()
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 if let email = model.guardian.accountEmail {
                     Image(systemName: "shield.lefthalf.filled").font(.system(size: 11)).foregroundStyle(.secondary)
+                        .help("Signed in to Guardian as \(email)")
                     Text(email).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .layoutPriority(-1)
                 }
-                Spacer()
-                Button {
-                    model.showSettings = true
-                } label: {
-                    Image(systemName: "gearshape")
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help("Settings (⌘,)")
+                Spacer(minLength: 0)
+                // What used to be four rows above the chats; each is also in the menus (and most have a key).
+                footerButton("folder.badge.plus", help: "Open a project folder (⌘O)") { model.chooseProject() }
+                footerButton("clock.arrow.circlepath", help: "Prompt history (⌃⌘P)") { model.openPromptHistory(chatID: nil) }
+                footerButton("archivebox", help: "Chat archive") { model.showArchive = true }
+                footerButton("brain", help: "Memory & skills (⇧⌘M)") { model.showMemoryAndSkills = true }
+                footerButton("gearshape", help: "Settings (⌘,)") { model.showSettings = true }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
         .background(.bar)
     }
+
+    private func footerButton(_ icon: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.system(size: 12))
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .help(help)
+        .accessibilityLabel(help)
+    }
 }
 
-/// The big green button, top left. The arrow beside it offers a worktree.
+/// The New Chat button, top left, in the app's accent. The arrow beside it offers a worktree.
 private struct NewChatButton: View {
     @Environment(AppModel.self) private var model
 
-    private static let green = Color(red: 0.11, green: 0.66, blue: 0.33)
+    private static let height: CGFloat = 32
 
     var body: some View {
         HStack(spacing: 1) {
@@ -393,16 +378,16 @@ private struct NewChatButton: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: model.mode == .agent ? "brain.head.profile" : "plus.bubble.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                    Text(model.mode == .agent ? "New Thread" : "New Chat")
                         .font(.system(size: 14, weight: .semibold))
+                    Text(model.mode == .agent ? "New Thread" : "New Chat")
+                        .font(.system(size: 13, weight: .semibold))
                     Spacer(minLength: 0)
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12)
-                .frame(height: 38)
+                .frame(height: Self.height)
                 .frame(maxWidth: .infinity)
-                .background(Self.green)
+                .background(Theme.accent)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -417,21 +402,20 @@ private struct NewChatButton: View {
                     UseWorktreesMenuToggle()
                 } label: {
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .bold))
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.white)
-                        .frame(width: 32, height: 38)
-                        .background(Self.green)
+                        .frame(width: 30, height: Self.height)
+                        .background(Theme.accent)
                         .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
-                .frame(width: 32, height: 38)
-                .background(Self.green)
+                .frame(width: 30, height: Self.height)
+                .background(Theme.accent)
                 .help("More ways to start a chat")
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .shadow(color: Self.green.opacity(0.35), radius: 4, y: 1)
+        .clipShape(RoundedRectangle(cornerRadius: Theme.corner))
         // Whether the project is a git repository, for the menu's "Use Worktrees" checkbox (git, in the background).
         .task(id: model.worktreeChoiceFolder) {
             if let folder = model.worktreeChoiceFolder { await model.transport.worktreePreferences.resolve(folder) }
@@ -451,14 +435,14 @@ private struct ProjectHeader: View {
     @State private var hovering = false
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: SidebarLayout.chevronSpacing) {
             Button(action: toggle) {
-                HStack(spacing: 5) {
+                HStack(spacing: SidebarLayout.chevronSpacing) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.secondary)
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                        .frame(width: 12)
+                        .frame(width: SidebarLayout.chevronWidth)
                     Image(systemName: isCurrent ? "folder.fill" : "folder")
                         .font(.system(size: 11))
                         .foregroundStyle(isCurrent ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
@@ -510,54 +494,46 @@ private struct ProjectHeader: View {
     }
 }
 
-private struct SessionRow: View {
+/// One chat in the list. It watches only what it shows of its chat — so a chat working in the background redraws
+/// its own row, not the list — and is `Equatable` on what the list hands it.
+private struct SessionRow: View, Equatable {
     @Environment(AppModel.self) private var model
     let session: SessionVM
     var showProject = false
+    let isSelected: Bool
     let isRenaming: Bool
-    @Binding var renameText: String
-    let commitRename: () -> Void
+    let commitRename: (SessionVM, String) -> Void
+    @State private var draft = ""
+    @State private var hovering = false
+
+    nonisolated static func == (a: SessionRow, b: SessionRow) -> Bool {
+        a.session === b.session && a.showProject == b.showProject && a.isSelected == b.isSelected
+            && a.isRenaming == b.isRenaming
+    }
 
     var body: some View {
         HStack(spacing: 7) {
             icon
             VStack(alignment: .leading, spacing: 1) {
                 if isRenaming {
-                    TextField("Title", text: $renameText, onCommit: commitRename)
+                    TextField("Title", text: $draft, onCommit: { commitRename(session, draft) })
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12))
+                        .onAppear { draft = session.title }
                 } else {
                     Text(session.title)
                         .font(.system(size: 12))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                HStack(spacing: 4) {
-                    if showProject, let project = session.projectName {
-                        Text(project)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                        Text("·").font(.system(size: 10)).foregroundStyle(.tertiary)
-                    }
-                    if let started = TranscriptStamp.known(session.startedAt) {
-                        let stamp = SessionRowStamp.of(started)
-                        Text(stamp.short)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .help("Started \(stamp.full)")
-                        Text("·").font(.system(size: 10)).foregroundStyle(.tertiary)
-                    }
-                    Text(session.updatedAt.relativeLabel)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                }
+                meta
             }
 
             Spacer(minLength: 0)
 
-            if session.running {
+            // Stopping is a hover (or the open chat) away: a column of red buttons beside every working chat was
+            // noise, and one sat right next to the click that opens the chat.
+            if session.running, hovering || isSelected {
                 Button {
                     model.transport.stopSession(session.id)
                 } label: {
@@ -566,10 +542,48 @@ private struct SessionRow: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(Theme.errorTint)
                 .help("Stop this agent")
+                .accessibilityLabel("Stop this agent")
             }
         }
         .padding(.vertical, 2)
-        .padding(.leading, session.isAgent || showProject ? 0 : 12)
+        .padding(.leading, session.isAgent || showProject ? 0 : SidebarLayout.treeIndent)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        // VoiceOver can't hover: the stop is an action of the row while the chat works.
+        .accessibilityActions {
+            if session.running {
+                Button("Stop this agent") { model.transport.stopSession(session.id) }
+            }
+        }
+        .help(startedHelp)
+    }
+
+    /// "project · 5m ago" on one line: the project gives way first, the time never wraps.
+    private var meta: some View {
+        HStack(spacing: 4) {
+            if showProject, let project = session.projectName {
+                Text(project)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                Text("·").foregroundStyle(.tertiary)
+            }
+            // Ticks once a minute by itself, so "just now" doesn't wait for something else to redraw the list.
+            TimelineView(.everyMinute) { context in
+                Text(SidebarLayout.relativeLabel(session.updatedAt, now: context.date))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .layoutPriority(1)
+        }
+        .font(.system(size: 10))
+        .lineLimit(1)
+    }
+
+    /// When the chat began (the row used to say it beside the update time; now it's here).
+    private var startedHelp: String {
+        guard let started = TranscriptStamp.known(session.startedAt) else { return "" }
+        return "Started \(SessionRowStamp.of(started).full)"
     }
 
     @ViewBuilder
@@ -583,7 +597,14 @@ private struct SessionRow: View {
                 .help("Waiting for your permission")
                 .accessibilityLabel("Waiting for your permission")
         } else if session.running {
-            ProgressView().controlSize(.small).scaleEffect(0.6).frame(width: 12)
+            // A still dot rather than a spinner: with several agents working the list was a column of them. The
+            // Active Agents list above keeps the live detail.
+            Circle()
+                .fill(Theme.accent)
+                .frame(width: 6, height: 6)
+                .frame(width: 12)
+                .help("Working")
+                .accessibilityLabel("Working")
         } else if let person = session.person {
             PersonAvatar(person: person, size: 16)
         } else {
@@ -624,14 +645,13 @@ struct PersonAvatar: View {
 
     private var placeholder: some View {
         ZStack {
-            Circle().fill(Color.accentColor.opacity(0.25))
+            Circle().fill(Theme.accent.opacity(0.25))
             Text(initials).font(.system(size: size * 0.42, weight: .semibold))
         }
     }
 }
 
-/// A chat's start time as its sidebar row shows it, formatted once: the sidebar redraws every row whenever any chat
-/// changes, and a chat's start never moves.
+/// A chat's start time as its sidebar row's tooltip shows it, formatted once: a chat's start never moves.
 private enum SessionRowStamp {
     struct Stamp: Sendable { let short: String; let full: String }
     private static let cache = BoundedCache<String, Stamp>(capacity: 2_048)
@@ -641,5 +661,69 @@ private enum SessionRowStamp {
         cache.value(for: "\(date.timeIntervalSinceReferenceDate)|\(TimeZone.current.identifier)") {
             Stamp(short: TranscriptStamp.short(date), full: TranscriptStamp.full(date))
         }
+    }
+}
+
+/// The sidebar's ordering and labels, apart from the views so they can be checked on their own.
+enum SidebarLayout {
+    /// The project header's chevron column and the gap after it; a chat row under a project is indented by both,
+    /// so its icon lines up under the folder icon.
+    static let chevronWidth: CGFloat = 12
+    static let chevronSpacing: CGFloat = 5
+    static let treeIndent: CGFloat = chevronWidth + chevronSpacing
+
+    /// The items for which `isRunning` holds first, each part keeping its order (a stable partition): a working
+    /// chat comes to the top without the working ones trading places among themselves.
+    static func runningFirst<T>(_ items: [T], isRunning: (T) -> Bool) -> [T] {
+        var running: [T] = []
+        var rest: [T] = []
+        for item in items {
+            if isRunning(item) { running.append(item) } else { rest.append(item) }
+        }
+        return running + rest
+    }
+
+    /// The items grouped by `key`, groups in the order their first item comes, items in their order.
+    static func grouped<T>(_ items: [T], key: (T) -> String) -> [(key: String, items: [T])] {
+        var order: [String] = []
+        var byKey: [String: [T]] = [:]
+        for item in items {
+            let k = key(item)
+            if byKey[k] == nil { order.append(k) }
+            byKey[k, default: []].append(item)
+        }
+        return order.map { ($0, byKey[$0] ?? []) }
+    }
+
+    /// "just now", "2m ago", "yesterday", "3 Dec".
+    @MainActor
+    static func relativeLabel(_ date: Date, now: Date = .now) -> String {
+        let seconds = now.timeIntervalSince(date)
+        if seconds < 60 { return "just now" }
+        if seconds < 3600 { return "\(Int(seconds / 60))m ago" }
+        if seconds < 86_400 { return "\(Int(seconds / 3600))h ago" }
+        if seconds < 172_800 { return "yesterday" }
+        return dayFormatter.string(from: date)
+    }
+
+    @MainActor private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "d MMM"
+        return f
+    }()
+}
+
+/// The recent projects still on disk, checked at most every few seconds rather than on every sidebar pass (a
+/// folder on a slow or disconnected volume can block a `fileExists`).
+@MainActor
+enum LiveRecentProjects {
+    private static var cached: (paths: [String], urls: [URL], at: Date)?
+    static let maxAge: TimeInterval = 15
+
+    static func urls(_ paths: [String], now: Date = .now) -> [URL] {
+        if let cached, cached.paths == paths, now.timeIntervalSince(cached.at) < maxAge { return cached.urls }
+        let urls = paths.filter { FileManager.default.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
+        cached = (paths, urls, now)
+        return urls
     }
 }

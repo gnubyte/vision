@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Observation
 import VisionHarnessCore
 
@@ -88,8 +89,9 @@ public final class AppTransport {
     @ObservationIgnored private var autoNamed: Set<String> = []
     /// Per-chat unsent prompt drafts, persisted as the user types.
     @ObservationIgnored private let draftsDirectory: URL
-    /// Automations currently running (by id), so two ticks never double-run.
-    @ObservationIgnored public private(set) var runningAutomations: Set<String> = []
+    /// Automations currently running (by id), so two ticks never double-run. Observed: the Automations screen
+    /// shows how many are running (it changes only when a run starts or ends).
+    public private(set) var runningAutomations: Set<String> = []
     /// How engines retry model calls that fail transiently (tests shorten it).
     @ObservationIgnored var retryPolicy: RetryPolicy = .standard
     /// Pause before re-running a goal round that failed on an error, by how
@@ -166,7 +168,7 @@ public final class AppTransport {
     /// The unattended work list. One queue per app; persisted so a week-long
     /// run survives restarts.
     public var queue: TaskQueue = TaskQueue() {
-        didSet { persistQueue() }
+        didSet { scheduleQueueWrite() }
     }
     /// While `true`, the runner keeps working queued tasks one after another.
     public private(set) var queueRunning = false
@@ -339,6 +341,7 @@ public final class AppTransport {
         loadGoalCheckpoints()
         refreshDrafts()
         loadQueue()
+        flushQueueOnTermination()
         // Chats that can't be written, or couldn't be read back, are said out loud.
         log.onWriteError = { [weak self] reason in self?.reportSaveFailure("this conversation", reason) }
         if banner == nil, !log.unreadableFiles.isEmpty {
@@ -356,6 +359,14 @@ public final class AppTransport {
     }
 
     public var runningSessions: [SessionVM] { sessions.filter(\.running) }
+
+    /// Newest activity first. Assigns only when the order really changes: every view that reads `sessions` (the
+    /// sidebar, the toolbar, the menus) redraws on an assignment, and a turn ending in a chat already on top
+    /// changes nothing.
+    func resortSessions() {
+        let sorted = sessions.sorted { $0.updatedAt > $1.updatedAt }
+        if !sorted.elementsEqual(sessions, by: ===) { sessions = sorted }
+    }
 
     /// Steps one turn of a chat may take before it pauses for the user ("continue"). Work on the screen costs two
     /// steps an action — act, then look — so the engine's own default of 30 paused a GUI task after about a dozen
@@ -400,11 +411,42 @@ public final class AppTransport {
     /// Empty in single-folder sessions.
     @ObservationIgnored private var additionalRoots: [URL] = []
 
+    /// What a project folder contributes, as read from disk.
+    struct LoadedProject: Sendable, Equatable {
+        let context: ProjectContext
+        let plugins: [PluginManifest]
+        let errors: [String]
+
+        static func == (a: LoadedProject, b: LoadedProject) -> Bool {
+            a.context.root == b.context.root && a.context.additionalRoots == b.context.additionalRoots
+                && a.context.instructions == b.context.instructions && a.context.skills == b.context.skills
+                && a.plugins == b.plugins && a.errors == b.errors
+        }
+
+        nonisolated static func load(_ url: URL, extras: [URL]) -> LoadedProject {
+            let plugins = PluginLoader.load(project: url)
+            return LoadedProject(context: ProjectContext.load(root: url, additionalRoots: extras),
+                                 plugins: plugins.plugins, errors: plugins.errors)
+        }
+    }
+
+    /// Each project folder (with its extra folders) as last read, so moving between chats of two projects doesn't
+    /// read their instructions, skills and plugins again on every click. A cached one is used at once and checked
+    /// again in the background.
+    @ObservationIgnored private var loadedProjects: [String: LoadedProject] = [:]
+    /// Bumped on every adoption, so a background check finishing late can't overwrite a newer project.
+    @ObservationIgnored private var adoptionGeneration = 0
+
+    private static func projectKey(_ url: URL, _ extras: [URL]) -> String {
+        ([url] + extras).map(\.standardizedFileURL.path).joined(separator: "\n")
+    }
+
     /// Adopt a project folder: reload its plugins, instructions, and skills.
     /// `additional` are extra folders the agent also works in (multi-folder
     /// sessions): their instruction files load too, and their paths become
-    /// part of the permission boundary.
-    public func adoptProject(_ url: URL?, additional: [URL] = []) {
+    /// part of the permission boundary. `fresh` reads everything from disk again (Reload Project Context).
+    public func adoptProject(_ url: URL?, additional: [URL] = [], fresh: Bool = false) {
+        adoptionGeneration += 1
         guard let url else {
             projectContext = nil
             additionalRoots = []
@@ -413,19 +455,52 @@ public final class AppTransport {
             return
         }
         let extras = additional.filter { $0.standardizedFileURL != url.standardizedFileURL }
+        let key = Self.projectKey(url, extras)
+        if !fresh, let cached = loadedProjects[key] {
+            apply(cached, extras: extras)
+            // Check it again off the main thread; a change (an instruction file edited) applies when it's read.
+            let generation = adoptionGeneration
+            Task { [weak self] in
+                let loaded = await Task.detached(priority: .utility) { LoadedProject.load(url, extras: extras) }.value
+                guard let self else { return }
+                if loaded != self.loadedProjects[key] { self.loadedProjects[key] = loaded }
+                guard loaded != cached else { return }
+                if generation == self.adoptionGeneration {
+                    self.apply(loaded, extras: extras, changed: true)
+                } else {
+                    // Another project was opened meanwhile, so this one isn't applied, but engines built while the
+                    // stale copy was current still carry its instructions; the next adoption of this project finds
+                    // the fresh copy cached (equal, so no rebuild then). Let them be made again now.
+                    self.engines.removeAll()
+                    self.systemPrompts.removeAll()
+                }
+            }
+        } else {
+            let loaded = LoadedProject.load(url, extras: extras)
+            loadedProjects[key] = loaded
+            apply(loaded, extras: extras, changed: fresh)
+        }
+    }
+
+    /// Make `loaded` the current project's. Engines are made again only when what they were built from changed:
+    /// the project's extra folders and plugin tools go into every chat's engine, but a chat's own project
+    /// instructions are its own whichever project is open, so moving between projects alone rebuilds nothing.
+    private func apply(_ loaded: LoadedProject, extras: [URL], changed: Bool = false) {
+        let rebuild = changed || extras != additionalRoots || loaded.plugins != plugins
         additionalRoots = extras
-        projectContext = ProjectContext.load(root: url, additionalRoots: extras)
-        let loaded = PluginLoader.load(project: url)
-        plugins = loaded.plugins
-        pluginErrors = loaded.errors
-        // Sessions pick the new context up on their next turn.
-        engines.removeAll()
-        systemPrompts.removeAll()
+        projectContext = loaded.context
+        if plugins != loaded.plugins { plugins = loaded.plugins }
+        if pluginErrors != loaded.errors { pluginErrors = loaded.errors }
+        if rebuild {
+            // Sessions pick the new context up on their next turn.
+            engines.removeAll()
+            systemPrompts.removeAll()
+        }
     }
 
     /// Re-read instructions, skills, and plugins from disk.
     public func refreshProjectContext() {
-        adoptProject(projectContext?.root, additional: additionalRoots)
+        adoptProject(projectContext?.root, additional: additionalRoots, fresh: true)
     }
 
     // MARK: - Sessions
@@ -518,16 +593,59 @@ public final class AppTransport {
         }
     }
 
-    private func persistQueue() {
-        do {
-            let data = try JSONEncoder().encode(queue)
-            try FileManager.default.createDirectory(at: queueFile.deletingLastPathComponent(),
-                                                    withIntermediateDirectories: true)
-            try data.write(to: queueFile, options: .atomic)
-        } catch {
-            // Non-fatal — the in-memory queue keeps working for this session — but not silent: a queue that
-            // isn't on disk is gone after a restart.
-            reportSaveFailure("the task queue", error.localizedDescription)
+    /// How long changes to the queue are gathered before it is written. The queue changes every round of a task
+    /// (and on every note), and each write is the whole queue — attachments included — as JSON.
+    @ObservationIgnored var queueWriteDelay: TimeInterval = 0.5
+    @ObservationIgnored private var queueWriteScheduled = false
+    /// Queue writes happen here, in order, off the main thread.
+    private nonisolated static let queueIO = DispatchQueue(label: "vision.queue.io", qos: .utility)
+    @ObservationIgnored private var terminationObserver: NSObjectProtocol?
+
+    private func scheduleQueueWrite() {
+        guard !queueWriteScheduled else { return }
+        queueWriteScheduled = true
+        let delay = queueWriteDelay
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+            self?.flushQueue()
+        }
+    }
+
+    /// Write the queue now if a change is waiting; `wait` blocks until it is on disk (quitting, tests).
+    public func flushQueue(wait: Bool = false) {
+        if queueWriteScheduled {
+            queueWriteScheduled = false
+            // A value: taking it is cheap. Turning it into JSON happens on the writer's queue.
+            let snapshot = queue
+            let file = queueFile
+            Self.queueIO.async { [weak self] in
+                do {
+                    let data = try JSONEncoder().encode(snapshot)
+                    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                            withIntermediateDirectories: true)
+                    try data.write(to: file, options: .atomic)
+                } catch {
+                    // Non-fatal — the in-memory queue keeps working for this session — but not silent: a queue that
+                    // isn't on disk is gone after a restart.
+                    let reason = error.localizedDescription
+                    Task { @MainActor [weak self] in self?.reportSaveFailure("the task queue", reason) }
+                }
+            }
+        }
+        if wait { Self.queueIO.sync {} }
+    }
+
+    /// Wait until every queue write handed to the writer is on disk.
+    public nonisolated static func waitForQueueWrites() {
+        queueIO.sync {}
+    }
+
+    /// The last change to the queue gets to the disk when the app quits.
+    private func flushQueueOnTermination() {
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushQueue(wait: true) }
         }
     }
 
@@ -914,7 +1032,7 @@ public final class AppTransport {
         if let taskID, queueActiveTaskID == taskID { queueActiveTaskID = nil }
         log.touch(vm.id)
         vm.updatedAt = .now
-        sessions.sort { $0.updatedAt > $1.updatedAt }
+        resortSessions()
         if let taskID, queue.task(taskID)?.status == .running {
             queue.markStopped(taskID)
         }
@@ -1042,7 +1160,7 @@ public final class AppTransport {
             return vm
         }
         sessions = stored + sessions
-        sessions.sort { $0.updatedAt > $1.updatedAt }
+        resortSessions()
         if selectedID == nil { selectedID = sessions.first(where: { !$0.isAgent })?.id }
         if let selected { hydrate(selected) }
     }
@@ -1051,12 +1169,7 @@ public final class AppTransport {
     /// a long session list stays cheap to open.
     public func hydrate(_ vm: SessionVM) {
         if !vm.loaded {
-            // Anything added while the timeline was unloaded (a notice) goes after it.
-            let added = vm.entries
-            vm.entries = []
-            replayLog(into: vm)
-            vm.entries.append(contentsOf: added)
-            vm.loaded = true
+            finishLoading(vm, replayed: Self.replayEntries(log.loadItems(vm.id)))
         }
         // A hydrated (or evicted) session has no live transcript; rebuild it
         // so a follow-up turn keeps the conversation rather than starting over.
@@ -1065,19 +1178,111 @@ public final class AppTransport {
         }
     }
 
-    private func replayLog(into vm: SessionVM) {
-        // Built aside and added in one change: appending row by row rewrote the observed list (and told every view
-        // watching it) once per row of a long chat.
-        let replayed = Self.replayEntries(log.loadItems(vm.id))
-        guard !replayed.isEmpty else { return }
-        vm.entries.append(contentsOf: replayed)
-        if replayed.contains(where: { $0.message != nil }) { vm.updatedAt = .now }
-        vm.rebuildFileEdits()
-        showKeptAttachments(in: vm)
+    /// Chats being read in the background right now (see `hydrateAsync`).
+    @ObservationIgnored private var hydrating: Set<String> = []
+    /// A chat file at least this big is read off the main thread; a smaller one is read at once (a few
+    /// milliseconds), so the transcript is there in the same frame as the click.
+    static let backgroundReadThreshold = 192 * 1024
+
+    /// `hydrate`, for a chat the user just opened: a long chat's file is read, decoded and replayed off the main
+    /// thread, and its timeline arrives in one change when ready, so the click (and the other chats streaming)
+    /// never waits on it. Anything that needs the timeline at once — sending, a queue task — still calls
+    /// `hydrate`, and a background read that finds the chat already loaded just steps aside.
+    public func hydrateAsync(_ vm: SessionVM) {
+        guard !vm.loaded, !hydrating.contains(vm.id) else {
+            if vm.loaded { hydrate(vm) }
+            return
+        }
+        let id = vm.id
+        let file = log.storedFile(id)
+        guard log.itemsInMemory(id) == nil, file.size >= Self.backgroundReadThreshold else {
+            hydrate(vm)
+            return
+        }
+        hydrating.insert(id)
+        Task { [weak self] in
+            let read = await Task.detached(priority: .userInitiated) { () -> (rows: [LogItemRow], entries: [ChatEntry], transcript: [LLMMessage])? in
+                guard let rows = ConversationLog.readRows(at: file.url, sessionID: id) else { return nil }
+                let entries = AppTransport.replayEntries(rows)
+                return (rows, entries, AppTransport.replayMessages(entries))
+            }.value
+            guard let self else { return }
+            self.hydrating.remove(id)
+            // Loaded meanwhile (a message sent, a queue task), or deleted: nothing to do.
+            guard !vm.loaded, self.sessions.contains(where: { $0 === vm }) else { return }
+            guard let read, self.log.itemsInMemory(id) == nil else {
+                // Unreadable here, or rows were recorded while it was read: the ordinary way sorts it out.
+                self.hydrate(vm)
+                return
+            }
+            self.log.adoptRead(id, read.rows)
+            let hadAdded = !vm.entries.isEmpty
+            self.finishLoading(vm, replayed: read.entries)
+            if self.transcripts[id] == nil, !vm.entries.isEmpty {
+                self.transcripts[id] = hadAdded ? Self.replayMessages(vm.entries) : read.transcript
+            }
+        }
+    }
+
+    // MARK: Keeping memory in check
+
+    /// Chats the user opened, most recent first, whose timelines are in memory because of it.
+    @ObservationIgnored private var recentlyOpened: [String] = []
+    /// How many opened chats keep their timelines in memory. Clicking through fifty long chats used to keep all
+    /// fifty — every tool output twice (the transcript and the log) — for the life of the app.
+    static let openedChatsKept = 8
+
+    /// The user opened `vm`: it stays in memory, and the timeline of a chat opened long ago that nothing needs any
+    /// more is let go (it is read back from disk if opened again).
+    public func noteOpened(_ vm: SessionVM) {
+        recentlyOpened.removeAll { $0 == vm.id }
+        recentlyOpened.insert(vm.id, at: 0)
+        guard recentlyOpened.count > Self.openedChatsKept else { return }
+        var kept = Array(recentlyOpened.prefix(Self.openedChatsKept))
+        for id in recentlyOpened.dropFirst(Self.openedChatsKept) {
+            guard let old = sessions.first(where: { $0.id == id }) else { continue }
+            // Nothing in memory (and none on its way): nothing to let go, and nothing to keep track of.
+            if !old.loaded, !hydrating.contains(id) { continue }
+            // One that can't go yet (working, waiting on the user) is tried again next time.
+            if !releaseTimeline(old) { kept.append(id) }
+        }
+        recentlyOpened = kept
+    }
+
+    /// Let a chat's displayed timeline go, if nothing needs it: not open, not working, not waiting on anyone, and
+    /// holding nothing the file doesn't (pictures a tool captured, the shield's chips are kept in memory only). The
+    /// model's transcript stays, so carrying on in the chat later is exactly as before. Returns whether it went.
+    @discardableResult
+    func releaseTimeline(_ vm: SessionVM) -> Bool {
+        guard vm.loaded, vm.id != selectedID, !vm.running, vm.pendingGates.isEmpty,
+              vm.runningBackgroundJobs.isEmpty, runTasks[vm.id] == nil, queueSessions[vm.id] == nil,
+              vm.streamingID == nil, vm.masked.isEmpty, vm.pendingMask == nil,
+              !vm.entries.contains(where: { !($0.tool?.images.isEmpty ?? true) || $0.message?.steer == .waiting })
+        else { return false }
+        log.release(vm.id)
+        vm.entries = []
+        vm.loaded = false
+        return true
+    }
+
+    /// Put a replayed timeline in place: as one change, then anything added while the chat was unloaded (a notice)
+    /// after it.
+    private func finishLoading(_ vm: SessionVM, replayed: [ChatEntry]) {
+        let added = vm.entries
+        if !replayed.isEmpty {
+            // Built aside and set in one change: appending row by row rewrote the observed list (and told every view
+            // watching it) once per row of a long chat.
+            vm.entries = replayed
+            // (Opening a chat is not activity: it keeps its date, and its place in the list.)
+            vm.rebuildFileEdits()
+            showKeptAttachments(in: vm)
+            if !added.isEmpty { vm.entries.append(contentsOf: added) }
+        }
+        vm.loaded = true
     }
 
     /// A stored timeline's rows as transcript entries.
-    static func replayEntries(_ rows: [LogItemRow]) -> [ChatEntry] {
+    nonisolated static func replayEntries(_ rows: [LogItemRow]) -> [ChatEntry] {
         var entries: [ChatEntry] = []
         entries.reserveCapacity(rows.count)
         func message(_ role: MessageBody.Role, _ text: String, _ at: Date) {
@@ -1113,7 +1318,7 @@ public final class AppTransport {
     /// Reconstruct a model-facing transcript from a rendered one. Tool calls
     /// are folded into the assistant text: replaying their exact call ids is
     /// not worth persisting, and the model only needs to know what happened.
-    static func replayMessages(_ entries: [ChatEntry]) -> [LLMMessage] {
+    nonisolated static func replayMessages(_ entries: [ChatEntry]) -> [LLMMessage] {
         var out: [LLMMessage] = []
         var pendingTools: [String] = []
 
@@ -1815,14 +2020,14 @@ public final class AppTransport {
         case .queue:
             if queueRunningNow {
                 let s = queue.stats()
-                vm.note("Queue is running — \(s.queued) waiting, \(s.completed) done so far. ⌘⇧Q shows the panel; Stop there (or ⌘.) halts it.")
+                vm.note("Queue is running — \(s.queued) waiting, \(s.completed) done so far. ⇧⌘U shows the panel; Stop there (or ⌘.) halts it.")
             } else {
                 let s = queue.stats()
                 if s.queued > 0 {
                     vm.note("Starting the queue: \(s.queued) task\(s.queued == 1 ? "" : "s") to go, one at a time, unattended.")
                     startQueue()
                 } else {
-                    vm.note("The queue is empty. Add tasks from the Task Queue panel (⌘⇧Q), then press Start — or /queue again.")
+                    vm.note("The queue is empty. Add tasks from the Task Queue panel (⇧⌘U), then press Start — or /queue again.")
                 }
             }
 
@@ -2275,7 +2480,7 @@ public final class AppTransport {
             runTasks[sessionID] = nil
             log.touch(sessionID)
             vm.updatedAt = .now
-            sessions.sort { $0.updatedAt > $1.updatedAt }
+            resortSessions()
             if vm.worktree != nil {
                 Task { [weak self] in await self?.refreshWorktreeStatus(vm) }
             }
@@ -3673,6 +3878,27 @@ public final class AppTransport {
     /// Anything working — a turn, a queue task, or a background agent.
     public var anythingRunning: Bool {
         !runningSessions.isEmpty || sessions.contains { !$0.runningBackgroundJobs.isEmpty }
+    }
+
+    /// `anythingRunning`, kept: it changes only when the answer flips. The menu-bar icon and the menus read this,
+    /// so a background agent's job list updating doesn't rebuild the menu bar (or the app's scene) each time.
+    /// Follows a moment after the change (one main-actor hop); code that needs the answer right now reads
+    /// `anythingRunning`.
+    public private(set) var anyWorkRunning = false
+    @ObservationIgnored private var watchingWork = false
+
+    /// Start keeping `anyWorkRunning` (once; the app model does this at launch).
+    public func watchAnyWorkRunning() {
+        guard !watchingWork else { return }
+        watchingWork = true
+        trackAnyWorkRunning()
+    }
+
+    private func trackAnyWorkRunning() {
+        let now = withObservationTracking { anythingRunning } onChange: { [weak self] in
+            Task { @MainActor [weak self] in self?.trackAnyWorkRunning() }
+        }
+        if anyWorkRunning != now { anyWorkRunning = now }
     }
 
     /// The model a chat is running on: a retry's backup, else what its engine was built with, else (no engine
