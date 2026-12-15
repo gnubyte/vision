@@ -18,7 +18,13 @@ public final class EditorBuffer: Identifiable {
     /// Setting it from anywhere but the editor bumps `reloadToken`, so an editor showing the buffer takes the new text.
     public var text: String {
         didSet {
-            if !takingEditorText { reloadToken &+= 1 }
+            if !takingEditorText {
+                reloadToken &+= 1
+                // The undo history describes the text as it was. The editor clears it when it shows the reload, but
+                // a buffer in a background tab is not shown: its stale actions would replay at the wrong offsets
+                // after a tab switch.
+                undoManager.removeAllActions()
+            }
             updateDirty()
         }
     }
@@ -107,6 +113,8 @@ public final class EditorBuffer: Identifiable {
 
     public func save() throws {
         flushPendingEdits()
+        // A disk read already in flight may predate this write: it must not land over the text just saved.
+        diskReadGeneration &+= 1
         try text.write(to: url, atomically: true, encoding: .utf8)
         savedText = text
         diskConflict = false
@@ -115,6 +123,7 @@ public final class EditorBuffer: Identifiable {
     /// Take the on-disk contents, discarding unsaved edits.
     public func reloadFromDisk() {
         guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return }
+        diskReadGeneration &+= 1
         pendingText = nil
         text = contents
         savedText = contents

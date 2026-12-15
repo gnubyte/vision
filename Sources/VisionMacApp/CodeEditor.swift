@@ -205,6 +205,9 @@ struct CodeEditorView: NSViewRepresentable {
                 previous.flushPendingEdits()
             }
             flushWork?.cancel()
+            // Another editor may still hold edits to `next` it has not handed over (during a layout switch the new
+            // editor can be made before the old one is dismantled): take them before reading its text.
+            next.flushPendingEdits()
             buffer = next
             loadedToken = next.reloadToken
             textView.language = next.language

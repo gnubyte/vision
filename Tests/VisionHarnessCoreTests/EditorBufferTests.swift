@@ -263,4 +263,23 @@ final class EditorBufferPendingEditTests: XCTestCase {
         await buffer.externalChangeDetectedAsync()
         XCTAssertEqual(buffer.text, "after\n")
     }
+
+    /// A reload in a background tab must not leave undo actions recorded against the old text: the editor replays
+    /// them at their old offsets once the tab is shown again.
+    func testExternalTextClearsTheUndoHistory() throws {
+        let (buffer, _) = try buffer("before\n")
+        buffer.undoManager.registerUndo(withTarget: buffer) { _ in }
+        XCTAssertTrue(buffer.undoManager.canUndo)
+        buffer.applyExternalContents("after\n")
+        XCTAssertFalse(buffer.undoManager.canUndo)
+    }
+
+    /// The editor's own edits keep their history.
+    func testEditorTextKeepsTheUndoHistory() throws {
+        let (buffer, _) = try buffer("before\n")
+        buffer.undoManager.registerUndo(withTarget: buffer) { _ in }
+        buffer.noteEdited { "typed\n" }
+        buffer.flushPendingEdits()
+        XCTAssertTrue(buffer.undoManager.canUndo)
+    }
 }

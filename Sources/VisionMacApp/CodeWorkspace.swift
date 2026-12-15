@@ -49,6 +49,8 @@ final class CodeWorkspace {
     @ObservationIgnored private var pendingReloadWork: DispatchWorkItem?
     @ObservationIgnored private var treeRefreshInFlight = false
     @ObservationIgnored private var treeRefreshAgain = false
+    /// Bumped by every synchronous re-read, so listings an asynchronous refresh took before it never land over it.
+    @ObservationIgnored private var treeGeneration = 0
     /// Set while restoring, so reopening tabs does not write the state back
     /// half-built.
     @ObservationIgnored private var restoring = false
@@ -301,12 +303,13 @@ final class CodeWorkspace {
         treeRefreshInFlight = true
         let directories = tree.openDirectories()
         let urls = directories.map(\.url)
+        let generation = treeGeneration
         Task { [weak self] in
             let listings = await Task.detached(priority: .utility) {
                 urls.map { FileNode.listing(of: $0) }
             }.value
             guard let self else { return }
-            if self.tree === tree {
+            if self.tree === tree, generation == self.treeGeneration {
                 // Parents first: a kept child is the same node, so its own listing still lands on the tree.
                 for (directory, listing) in zip(directories, listings) { directory.apply(listing) }
             }
@@ -320,6 +323,10 @@ final class CodeWorkspace {
 
     /// Re-read the tree now, for a file operation whose result is about to be revealed.
     func refreshTreeNow() {
+        // A refresh in flight read the disk before this file operation: drop its listings (a just-created file
+        // would vanish until the next event) and run it again once it is done.
+        treeGeneration &+= 1
+        if treeRefreshInFlight { treeRefreshAgain = true }
         tree?.load(force: true)
     }
 

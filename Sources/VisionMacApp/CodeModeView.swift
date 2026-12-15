@@ -189,13 +189,14 @@ struct EditorArea: View {
                 Divider()
             }
             if let buffer = code.activeBuffer {
+                // Above the text, not over it: laid over the editor it hid the first lines of the file, which can
+                // not be scrolled out from under it — and they are what the user needs to see to choose.
+                EditorConflictBanner(buffer: buffer)
                 CodeEditorView(buffer: buffer,
                                fontSize: model.config.editorFontSize,
                                wraps: model.config.editorWraps,
                                showsLineNumbers: model.config.editorLineNumbers)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    // Over the text rather than above it, so the editor does not jump when it comes and goes.
-                    .overlay(alignment: .top) { EditorConflictBanner(buffer: buffer) }
                 if showsStatusBar {
                     EditorStatusBar(buffer: buffer, path: code.relativePath(buffer.url)) { code.save(buffer) }
                 }
@@ -258,7 +259,6 @@ private struct EditorConflictBanner: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(.regularMaterial)
                 .background(Theme.noticeTint.opacity(0.14))
                 .overlay(alignment: .bottom) { Divider() }
                 .transition(.opacity)
@@ -454,5 +454,10 @@ private struct TerminalTab: View {
         .onTapGesture(perform: select)
         .onHover { hovering = $0 }
         .help(terminal.cwd.path)
+        // The × shows only under the pointer; keyboard and VoiceOver users close the tab through these.
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { select() }
+        .accessibilityAction(named: "Close Terminal") { close() }
     }
 }
