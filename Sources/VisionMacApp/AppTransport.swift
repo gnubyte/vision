@@ -1026,6 +1026,7 @@ public final class AppTransport {
                                preset: PermissionPreset(rawValue: row.preset ?? "") ?? .workspaceWrite)
             if cwd == nil { vm.workFolder = row.scratch }
             vm.updatedAt = row.updatedAt
+            vm.startedAt = TranscriptStamp.known(row.startedAt)
             vm.loaded = false
             vm.additionalFolders = row.additionalFolders ?? []
             vm.worktree = row.worktree
@@ -1071,6 +1072,7 @@ public final class AppTransport {
         guard !replayed.isEmpty else { return }
         vm.entries.append(contentsOf: replayed)
         if replayed.contains(where: { $0.message != nil }) { vm.updatedAt = .now }
+        vm.rebuildFileEdits()
     }
 
     /// A stored timeline's rows as transcript entries.
@@ -1083,14 +1085,20 @@ public final class AppTransport {
         for row in rows {
             switch row.kind {
             // A message sent into a running turn is the user's own words, never the wrapper the model read it in.
-            case "user": message(.user, SteeringInbox.unwrap(row.text) ?? row.text ?? "", row.at)
-            case "assistant": message(.assistant, row.text ?? "", row.at)
+            case "user":
+                let text = SteeringInbox.unwrap(row.text) ?? row.text ?? ""
+                // A message sent into a running turn stays part of that turn (and says the agent read it).
+                entries.append(ChatEntry(at: row.at, kind: .message(
+                    .init(role: .user, text: text, steer: row.steered ? .read : nil))))
+            case "assistant":
+                entries.append(ChatEntry(at: row.at, kind: .message(
+                    .init(role: .assistant, text: row.text ?? "", stats: row.stats))))
             case "notice": message(.notice, row.text ?? "", row.at)
             case "error": message(.error, row.text ?? "", row.at)
             case "tool":
                 entries.append(ChatEntry(id: "log-\(row.seq)", at: row.at, kind: .tool(
                     .init(name: row.toolName ?? "tool", preview: row.argSummary ?? "", summary: row.text,
-                          output: row.output, isOk: !row.isError))))
+                          output: row.output, isOk: !row.isError, edits: row.edits ?? []))))
             case "compaction":
                 let removed = Int(row.argSummary ?? "") ?? 0
                 entries.append(ChatEntry(at: row.at, kind: .compaction(
@@ -1408,7 +1416,8 @@ public final class AppTransport {
         // The answer that was streaming is over: what the agent says next goes under the message, not into it.
         vm.endStreaming()
         guard let text = vm.markSteersRead(ids: messages.map(\.id)) else { return }
-        log.recordItem(sessionID, kind: "user", text: text, toolName: nil, argSummary: nil, output: nil, isError: false)
+        log.recordItem(sessionID, kind: "user", text: text, toolName: nil, argSummary: nil, output: nil, isError: false,
+                       steered: true)
     }
 
     /// The turn is over and messages sent into it never reached the model (they came after its last step, or it
@@ -2845,6 +2854,11 @@ public final class AppTransport {
             vm.masked[answer] = pending
             vm.pendingMask = nil
         }
+        // The footer under the turn's last answer: tokens, speed, timing — kept with it in the log.
+        if let stats = result.generation, let answer = vm.currentAnswerID {
+            vm.setStats(stats, on: answer)
+            log.updateLast(sessionID, kind: "assistant") { $0.stats = stats }
+        }
         // How full the context is now: server-reported prompt tokens when
         // available, otherwise a character-based estimate of the whole
         // request (system prompt + transcript).
@@ -2954,6 +2968,7 @@ public final class AppTransport {
             if let taskID = queueSessions[sessionID] { queue.note(taskID, text) }
 
         case .assistantMessage(_, let text, let calls):
+            vm.noteToolCalls(calls)
             // A plan-mode run's proposed plan goes to the plan panel.
             if let plan = calls.last(where: { $0.name == ExitPlanModeTool.name }).flatMap({ JSONArgs.string($0.arguments, "plan") }),
                !plan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2995,15 +3010,17 @@ public final class AppTransport {
                 refreshDrafts()
                 vm.note("📝 The agent drafted a skill. It is not active until you approve it — open **Skills** under the composer (or Settings ▸ Skills) to review it.")
             }
+            let edits = vm.finishFileEdits(toolID: id, name: name, ok: ok, output: output)
             log.recordItem(sessionID, kind: "tool", text: summary, toolName: name,
                            argSummary: vm.entries.last(where: { $0.id == id })?.tool?.preview,
-                           output: output, isError: !ok)
+                           output: output, isError: !ok, edits: edits)
 
         case .toolImages(let id, let images):
             vm.attachImages(id: id, images.compactMap { ImageThumbnails.make(from: $0.data) ?? $0.data })
 
         case .filesChanged(let changes):
             vm.recordFileChanges(changes)
+            vm.noteFileChanges(changes)
             phasesFilesChanged(vm, count: vm.changedFiles.count)
             onFilesChanged?(changes)
 
@@ -3871,7 +3888,9 @@ public final class AppTransport {
             let (kind, text, toolName, argSummary, output, isError) = logRowFields(for: entry)
             out.append(LogItemRow(sessionID: sessionID, seq: seq, kind: kind, text: text,
                                   toolName: toolName, argSummary: argSummary, output: output,
-                                  isError: isError, at: entry.at))
+                                  isError: isError, at: entry.at, stats: entry.message?.stats,
+                                  edits: entry.tool.flatMap { $0.edits.isEmpty ? nil : $0.edits },
+                                  steered: entry.message?.steer == .read))
             seq += 1
         }
         return out

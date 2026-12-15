@@ -62,10 +62,13 @@ public struct RunResult: Sendable {
     /// run stalled reports it as a failure. (Nothing in this engine sets it
     /// yet: the repeat detector is a separate piece of the engine.)
     public let stalled: Bool
+    /// Tokens, decode speed and timing over the run's model calls, for the reply's footer. Nil when no call
+    /// finished.
+    public let generation: GenerationStats?
 
     public init(messages: [LLMMessage], usage: LLMUsage?, deniedCount: Int,
                 finalText: String, lastPromptTokens: Int? = nil, hitIterationLimit: Bool = false,
-                lastReplyText: String? = nil, stalled: Bool = false) {
+                lastReplyText: String? = nil, stalled: Bool = false, generation: GenerationStats? = nil) {
         self.messages = messages
         self.usage = usage
         self.deniedCount = deniedCount
@@ -74,6 +77,7 @@ public struct RunResult: Sendable {
         self.hitIterationLimit = hitIterationLimit
         self.lastReplyText = lastReplyText ?? finalText
         self.stalled = stalled
+        self.generation = generation
     }
 }
 
@@ -328,6 +332,8 @@ public struct Engine: Sendable {
         progress?.noteReports(reports)
         progress?.update(messages, progressed: false)
         var usage: LLMUsage? = nil
+        // Tokens, speed and timing for the reply's footer.
+        var meter = GenerationMeter()
         var denied = 0
         var finalText = ""
         var lastReplyText = ""
@@ -454,14 +460,17 @@ public struct Engine: Sendable {
                 turnUsage = nil
                 providerState = nil
                 finishReason = nil
+                meter.callStarted()
                 do {
                     for try await event in client.stream(request) {
                         if Task.isCancelled { throw CancellationError() }
                         switch event {
                         case .text(let d):
                             text += d
+                            meter.streamed(d)
                             sink(.textDelta(d))
                         case .reasoning(let r):
+                            meter.streamed(r)
                             sink(.reasoningDelta(r))
                         case .done(let c, let finish, let u, let state):
                             calls = c
@@ -473,11 +482,14 @@ public struct Engine: Sendable {
                     // A stream cancelled by Stop ends quietly rather than
                     // throwing; its partial text must not pass as a reply.
                     if Task.isCancelled { throw CancellationError() }
+                    meter.callFinished(usage: turnUsage,
+                                       extraCharacters: calls.reduce(0) { $0 + $1.name.count + $1.arguments.raw.count })
                     // Only a reply that arrived whole counts as recovery — a
                     // stream that starts and is cut off again is another failure.
                     if failures > 0 { sink(.recovered(attempts: failures)) }
                     break modelCall
                 } catch {
+                    meter.callFailed()
                     if error is CancellationError || Task.isCancelled { throw CancellationError() }
                     // The server said the request overflowed its real window. If we
                     // can still compact, do it and retry this call.
@@ -590,7 +602,7 @@ public struct Engine: Sendable {
                 sink(.finished(usage: usage))
                 return RunResult(messages: messages, usage: usage, deniedCount: denied,
                                  finalText: finalText, lastPromptTokens: lastPromptTokens,
-                                 lastReplyText: lastReplyText)
+                                 lastReplyText: lastReplyText, generation: meter.stats())
             }
 
             // -- Tool turns --
@@ -752,7 +764,7 @@ public struct Engine: Sendable {
         sink(.finished(usage: usage))
         return RunResult(messages: messages, usage: usage, deniedCount: denied,
                          finalText: finalText, lastPromptTokens: lastPromptTokens,
-                         hitIterationLimit: true, lastReplyText: lastReplyText)
+                         hitIterationLimit: true, lastReplyText: lastReplyText, generation: meter.stats())
     }
 
     /// One user message for the steering messages taken at a step: their words wrapped (see `SteeringInbox.wrap`),

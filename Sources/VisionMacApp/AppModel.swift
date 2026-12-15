@@ -85,6 +85,8 @@ final class AppModel {
     /// The Device pane (⇧⌘D): a simulator's, emulator's or phone's screen beside the work. While it is open, every
     /// chat has the device tools.
     var showDevicePane = false
+    /// The changed-files panel (⇧⌘E): every file the selected chat's agent created, edited or deleted.
+    var showChangedFiles = false
     /// The credential vault window.
     var showVault = false
     /// The durable prompt-history viewer (all modes).
@@ -293,6 +295,11 @@ final class AppModel {
     func toggleDevicePane() {
         withAnimation(.easeInOut(duration: 0.18)) { showDevicePane.toggle() }
         transport.devicePaneOpen = showDevicePane
+    }
+
+    /// Show or hide the changed-files panel.
+    func toggleChangedFiles() {
+        withAnimation(.easeInOut(duration: 0.18)) { showChangedFiles.toggle() }
     }
 
     /// Show or hide code mode's editor pane (the toolbar's editor button, ⌥⌘E).

@@ -14,11 +14,19 @@ public struct LogItemRow: Identifiable, Hashable, Sendable {
     public var argSummary: String?
     public var output: String?
     public var isError: Bool
+    /// When the row happened; `TranscriptStamp.unknown` for a row stored without one (an older log).
     public var at: Date
+    /// On an assistant row: the turn's tokens, speed and timing (its footer).
+    public var stats: GenerationStats?
+    /// On a tool row: the files the call created, changed or deleted.
+    public var edits: [FileEdit]?
+    /// On a user row: the message was sent into a running turn (part of that turn, not a prompt of its own).
+    public var steered: Bool
 
     public init(sessionID: String, seq: Int, kind: String, text: String?,
                 toolName: String?, argSummary: String?, output: String?,
-                isError: Bool, at: Date) {
+                isError: Bool, at: Date, stats: GenerationStats? = nil, edits: [FileEdit]? = nil,
+                steered: Bool = false) {
         self.sessionID = sessionID
         self.seq = seq
         self.kind = kind
@@ -28,6 +36,9 @@ public struct LogItemRow: Identifiable, Hashable, Sendable {
         self.output = output
         self.isError = isError
         self.at = at
+        self.stats = stats
+        self.edits = edits
+        self.steered = steered
     }
 }
 
@@ -56,8 +67,11 @@ public struct LogSession: Identifiable, Hashable, Codable, Sendable {
     public var guardianChatID: String?
     public var archivedAt: Date?
     public var archiveReason: String?
+    /// When the chat began. Nil in files from before it was kept: then it is the first row's time, when that has one.
+    public var startedAt: Date?
 }
 
+/// One row as it is stored. Fields added later are optional, so older files still read.
 private struct StoredItem: Codable {
     var seq: Int
     var kind: String
@@ -66,7 +80,32 @@ private struct StoredItem: Codable {
     var argSummary: String?
     var output: String?
     var isError: Bool
-    var at: Date
+    /// Optional so a row stored without a time reads (and shows none) instead of failing the whole file.
+    var at: Date?
+    var stats: GenerationStats?
+    var edits: [FileEdit]?
+    /// True on a message sent into a running turn; absent otherwise (and in older files).
+    var steered: Bool?
+
+    init(_ row: LogItemRow) {
+        seq = row.seq
+        kind = row.kind
+        text = row.text
+        toolName = row.toolName
+        argSummary = row.argSummary
+        output = row.output
+        isError = row.isError
+        at = TranscriptStamp.known(row.at)
+        stats = row.stats
+        edits = row.edits?.isEmpty == false ? row.edits : nil
+        steered = row.steered ? true : nil
+    }
+
+    func row(sessionID: String) -> LogItemRow {
+        LogItemRow(sessionID: sessionID, seq: seq, kind: kind, text: text, toolName: toolName,
+                   argSummary: argSummary, output: output, isError: isError, at: at ?? TranscriptStamp.unknown,
+                   stats: stats, edits: edits, steered: steered == true)
+    }
 }
 
 /// Per-session conversation store. One JSON file per session under
@@ -114,7 +153,9 @@ public final class ConversationLog {
                    let file = try? JSONDecoder().decode(SessionFile.self, from: data) {
                     // Timelines load on demand (loadItems): holding every
                     // chat's full history in memory doesn't scale to a long queue.
-                    rows[file.session.id] = file.session
+                    var session = file.session
+                    if session.startedAt == nil { session.startedAt = file.items.first?.at }
+                    rows[session.id] = session
                 } else {
                     // Left where it is (nothing here overwrites a chat it never loaded), and reported: a chat
                     // that silently isn't in the sidebar any more looks exactly like a chat that was deleted.
@@ -129,7 +170,7 @@ public final class ConversationLog {
     private func fileURL(_ id: String) -> URL { dir.appendingPathComponent("\(id).json") }
 
     public func upsert(id: String, cwd: String?, title: String, preset: String?, scratch: String? = nil) {
-        var row = rows[id] ?? LogSession(id: id, title: title, cwd: cwd, preset: preset, updatedAt: .now)
+        var row = rows[id] ?? LogSession(id: id, title: title, cwd: cwd, preset: preset, updatedAt: .now, startedAt: .now)
         row.title = title
         row.updatedAt = .now
         if let cwd, !cwd.isEmpty { row.cwd = cwd }
@@ -181,20 +222,30 @@ public final class ConversationLog {
         io.sync {}   // a write for this file may still be in flight
         guard let data = try? Data(contentsOf: fileURL(id)),
               let file = try? JSONDecoder().decode(SessionFile.self, from: data) else { return nil }
-        return file.items.map {
-            LogItemRow(sessionID: id, seq: $0.seq, kind: $0.kind, text: $0.text, toolName: $0.toolName,
-                       argSummary: $0.argSummary, output: $0.output, isError: $0.isError, at: $0.at)
-        }
+        return file.items.map { $0.row(sessionID: id) }
     }
 
     public func recordItem(_ id: String, kind: String, text: String?,
                            toolName: String?, argSummary: String?, output: String?,
-                           isError: Bool) {
+                           isError: Bool, edits: [FileEdit]? = nil, steered: Bool = false) {
         var list = items[id] ?? (rows[id] != nil ? readItems(id) ?? [] : [])
         let row = LogItemRow(sessionID: id, seq: list.count, kind: kind, text: text,
                              toolName: toolName, argSummary: argSummary, output: output,
-                             isError: isError, at: .now)
+                             isError: isError, at: .now, edits: edits?.isEmpty == false ? edits : nil,
+                             steered: steered)
         list.append(row)
+        items[id] = list
+        persist(id)
+    }
+
+    /// Change the newest stored row of `kind` in the current turn (the turn's last answer getting its footer). A
+    /// prompt after the newest such row means the turn has none, and nothing changes — an earlier turn's row is
+    /// never touched.
+    public func updateLast(_ id: String, kind: String, _ change: (inout LogItemRow) -> Void) {
+        var list = items[id] ?? (rows[id] != nil ? readItems(id) ?? [] : [])
+        guard let index = list.lastIndex(where: { $0.kind == kind || ($0.kind == "user" && !$0.steered) }),
+              list[index].kind == kind else { return }
+        change(&list[index])
         items[id] = list
         persist(id)
     }
@@ -259,10 +310,7 @@ public final class ConversationLog {
         let url = fileURL(id)
         io.async { [weak self] in
             do {
-                let file = SessionFile(session: row, items: stored.map {
-                    StoredItem(seq: $0.seq, kind: $0.kind, text: $0.text, toolName: $0.toolName,
-                               argSummary: $0.argSummary, output: $0.output, isError: $0.isError, at: $0.at)
-                })
+                let file = SessionFile(session: row, items: stored.map(StoredItem.init))
                 try JSONEncoder().encode(file).write(to: url, options: .atomic)
             } catch {
                 // Not saved: say so now, rather than at the next launch when the chat is simply shorter.
@@ -288,8 +336,10 @@ public final class ConversationLog {
     public func adopt(fileAt url: URL) -> LogSession? {
         guard let data = try? Data(contentsOf: url),
               let file = try? JSONDecoder().decode(SessionFile.self, from: data) else { return nil }
-        rows[file.session.id] = file.session
-        return file.session
+        var session = file.session
+        if session.startedAt == nil { session.startedAt = file.items.first?.at }
+        rows[session.id] = session
+        return session
     }
 
     public var directory: URL { dir }
