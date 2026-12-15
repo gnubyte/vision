@@ -514,8 +514,9 @@ public final class SessionVM: Identifiable {
         }
     }
 
-    /// Keep `updatedAt` current while a reply streams, a few times a minute rather than once per chunk: the sidebar
-    /// sorts and labels every chat by it ("just now", "2m ago"), so each write re-renders the whole list.
+    /// Keep `updatedAt` current while a reply streams or tools run, a few times a minute rather than once per chunk or
+    /// call: the chat's sidebar row labels itself by it ("just now", "2m ago") and redraws on every write, and an
+    /// agent working in the background calls tools several times a second.
     private func touchWhileStreaming(now: Date = .now) {
         if now.timeIntervalSince(updatedAt) >= Self.streamingTouchInterval { updatedAt = now }
     }
@@ -541,7 +542,7 @@ public final class SessionVM: Identifiable {
         toolsInFlight.removeAll { $0.id == id }
         toolsInFlight.append((id, name))
         updateRunningToolName()
-        updatedAt = .now
+        touchWhileStreaming()
     }
 
     public func finishTool(id: String, ok: Bool, summary: String, output: String?) {
@@ -555,7 +556,7 @@ public final class SessionVM: Identifiable {
         activity.summary = summary
         activity.output = output
         entries[index].kind = .tool(activity)
-        updatedAt = .now
+        touchWhileStreaming()
     }
 
     /// Show what a tool captured on its card.
@@ -571,7 +572,7 @@ public final class SessionVM: Identifiable {
             kept += 1
             if kept > 30 { a.images = []; entries[i].kind = .tool(a) }
         }
-        updatedAt = .now
+        touchWhileStreaming()
     }
 
     /// Record a completed tool in one step (used when replaying a stored log).
@@ -652,7 +653,7 @@ public final class SessionVM: Identifiable {
         guard !items.isEmpty else { return }
         endStreaming()
         entries.insert(ChatEntry(kind: .todos(items)), at: insertionIndex)
-        updatedAt = .now
+        touchWhileStreaming()
     }
 
     public func recordFileChanges(_ changes: [FileChange]) {

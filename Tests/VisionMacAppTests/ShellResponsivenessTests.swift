@@ -91,6 +91,18 @@ final class ShellResponsivenessTests: XCTestCase {
         XCTAssertNil(vm.runningToolName, "a turn that ended leaves nothing in flight")
     }
 
+    func testToolCallsTouchTheChatsDateAFewTimesAMinuteNotEachTime() {
+        let vm = SessionVM(id: "d", title: "T", cwd: nil)
+        let recent = Date().addingTimeInterval(-2)
+        vm.updatedAt = recent
+        vm.startTool(id: "1", name: "bash", preview: "ls")
+        vm.finishTool(id: "1", ok: true, summary: "ok", output: nil)
+        XCTAssertEqual(vm.updatedAt, recent, "a burst of tool calls leaves the sidebar row alone")
+        vm.updatedAt = Date().addingTimeInterval(-60)
+        vm.startTool(id: "2", name: "bash", preview: "ls")
+        XCTAssertGreaterThan(vm.updatedAt, Date().addingTimeInterval(-1), "a stale date is brought up to date")
+    }
+
     // MARK: The session list
 
     func testResortingAnUnchangedOrderTellsNoOne() throws {
