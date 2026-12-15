@@ -1057,7 +1057,10 @@ public final class AppTransport {
         for row in log.loadItems(vm.id) {
             switch row.kind {
             // A message sent into a running turn is the user's own words, never the wrapper the model read it in.
-            case "user": vm.appendMessage(.user, SteeringInbox.unwrap(row.text) ?? row.text ?? "", at: row.at)
+            case "user":
+                let text = SteeringInbox.unwrap(row.text) ?? row.text ?? ""
+                // A message sent into a running turn stays part of that turn (and says the agent read it).
+                if row.steered { vm.appendReadSteer(text, at: row.at) } else { vm.appendMessage(.user, text, at: row.at) }
             case "assistant":
                 let id = vm.appendMessage(.assistant, row.text ?? "", at: row.at)
                 if let stats = row.stats { vm.setStats(stats, on: id) }
@@ -1384,7 +1387,8 @@ public final class AppTransport {
         // The answer that was streaming is over: what the agent says next goes under the message, not into it.
         vm.endStreaming()
         guard let text = vm.markSteersRead(ids: messages.map(\.id)) else { return }
-        log.recordItem(sessionID, kind: "user", text: text, toolName: nil, argSummary: nil, output: nil, isError: false)
+        log.recordItem(sessionID, kind: "user", text: text, toolName: nil, argSummary: nil, output: nil, isError: false,
+                       steered: true)
     }
 
     /// The turn is over and messages sent into it never reached the model (they came after its last step, or it
@@ -3734,7 +3738,8 @@ public final class AppTransport {
             out.append(LogItemRow(sessionID: sessionID, seq: seq, kind: kind, text: text,
                                   toolName: toolName, argSummary: argSummary, output: output,
                                   isError: isError, at: entry.at, stats: entry.message?.stats,
-                                  edits: entry.tool.flatMap { $0.edits.isEmpty ? nil : $0.edits }))
+                                  edits: entry.tool.flatMap { $0.edits.isEmpty ? nil : $0.edits },
+                                  steered: entry.message?.steer == .read))
             seq += 1
         }
         return out

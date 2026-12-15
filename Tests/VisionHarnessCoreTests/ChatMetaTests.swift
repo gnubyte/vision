@@ -148,6 +148,29 @@ final class ChatMetaTests: XCTestCase {
         XCTAssertTrue(FileEdits.shellEdits("echo 'rm a.txt'", base: "/r").isEmpty)
     }
 
+    func testHeredocBodiesAndCommentsAreNotCommands() {
+        let command = """
+        cat > notes.md <<'EOF'
+        rm the old section
+        cd somewhere else
+        EOF
+        cat <<-END | tee log.txt
+        \ttouch nothing
+        \tEND
+        touch real.txt # rm not-this.txt
+        """
+        let edits = FileEdits.shellEdits(command, base: "/r")
+        XCTAssertEqual(edits, [FileEdit(path: "/r/notes.md", operation: .modified),
+                               FileEdit(path: "/r/log.txt", operation: .modified),
+                               FileEdit(path: "/r/real.txt", operation: .created)])
+    }
+
+    func testCopyWithLongOptionsStillNamesTheFile() {
+        XCTAssertEqual(FileEdits.shellEdits("cp --preserve=mode a.txt b.txt", base: "/r"),
+                       [FileEdit(path: "/r/b.txt", operation: .created)])
+        XCTAssertTrue(FileEdits.shellEdits("cp --recursive src dst", base: "/r").isEmpty)
+    }
+
     func testGitRmAndTouch() {
         let edits = FileEdits.shellEdits("git rm -q gone.txt && touch /tmp/new.txt", base: "/r")
         XCTAssertEqual(edits, [FileEdit(path: "/r/gone.txt", operation: .deleted),

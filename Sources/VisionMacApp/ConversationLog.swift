@@ -20,10 +20,13 @@ public struct LogItemRow: Identifiable, Hashable, Sendable {
     public var stats: GenerationStats?
     /// On a tool row: the files the call created, changed or deleted.
     public var edits: [FileEdit]?
+    /// On a user row: the message was sent into a running turn (part of that turn, not a prompt of its own).
+    public var steered: Bool
 
     public init(sessionID: String, seq: Int, kind: String, text: String?,
                 toolName: String?, argSummary: String?, output: String?,
-                isError: Bool, at: Date, stats: GenerationStats? = nil, edits: [FileEdit]? = nil) {
+                isError: Bool, at: Date, stats: GenerationStats? = nil, edits: [FileEdit]? = nil,
+                steered: Bool = false) {
         self.sessionID = sessionID
         self.seq = seq
         self.kind = kind
@@ -35,6 +38,7 @@ public struct LogItemRow: Identifiable, Hashable, Sendable {
         self.at = at
         self.stats = stats
         self.edits = edits
+        self.steered = steered
     }
 }
 
@@ -80,6 +84,8 @@ private struct StoredItem: Codable {
     var at: Date?
     var stats: GenerationStats?
     var edits: [FileEdit]?
+    /// True on a message sent into a running turn; absent otherwise (and in older files).
+    var steered: Bool?
 
     init(_ row: LogItemRow) {
         seq = row.seq
@@ -92,12 +98,13 @@ private struct StoredItem: Codable {
         at = TranscriptStamp.known(row.at)
         stats = row.stats
         edits = row.edits?.isEmpty == false ? row.edits : nil
+        steered = row.steered ? true : nil
     }
 
     func row(sessionID: String) -> LogItemRow {
         LogItemRow(sessionID: sessionID, seq: seq, kind: kind, text: text, toolName: toolName,
                    argSummary: argSummary, output: output, isError: isError, at: at ?? TranscriptStamp.unknown,
-                   stats: stats, edits: edits)
+                   stats: stats, edits: edits, steered: steered == true)
     }
 }
 
@@ -220,20 +227,24 @@ public final class ConversationLog {
 
     public func recordItem(_ id: String, kind: String, text: String?,
                            toolName: String?, argSummary: String?, output: String?,
-                           isError: Bool, edits: [FileEdit]? = nil) {
+                           isError: Bool, edits: [FileEdit]? = nil, steered: Bool = false) {
         var list = items[id] ?? (rows[id] != nil ? readItems(id) ?? [] : [])
         let row = LogItemRow(sessionID: id, seq: list.count, kind: kind, text: text,
                              toolName: toolName, argSummary: argSummary, output: output,
-                             isError: isError, at: .now, edits: edits?.isEmpty == false ? edits : nil)
+                             isError: isError, at: .now, edits: edits?.isEmpty == false ? edits : nil,
+                             steered: steered)
         list.append(row)
         items[id] = list
         persist(id)
     }
 
-    /// Change the newest stored row of `kind` (the turn's last answer getting its footer).
+    /// Change the newest stored row of `kind` in the current turn (the turn's last answer getting its footer). A
+    /// prompt after the newest such row means the turn has none, and nothing changes — an earlier turn's row is
+    /// never touched.
     public func updateLast(_ id: String, kind: String, _ change: (inout LogItemRow) -> Void) {
         var list = items[id] ?? (rows[id] != nil ? readItems(id) ?? [] : [])
-        guard let index = list.lastIndex(where: { $0.kind == kind }) else { return }
+        guard let index = list.lastIndex(where: { $0.kind == kind || ($0.kind == "user" && !$0.steered) }),
+              list[index].kind == kind else { return }
         change(&list[index])
         items[id] = list
         persist(id)

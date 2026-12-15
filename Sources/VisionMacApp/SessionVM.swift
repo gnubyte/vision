@@ -404,6 +404,12 @@ public final class SessionVM: Identifiable {
         updatedAt = .now
     }
 
+    /// A message the agent read mid-turn, replayed from the log: part of the turn it was sent into, so it is not the
+    /// latest prompt.
+    public func appendReadSteer(_ text: String, at: Date) {
+        entries.append(ChatEntry(at: at, kind: .message(.init(role: .user, text: text, steer: .read))))
+    }
+
     /// The agent read these messages (as one, oldest first): the first bubble now holds them all and says so, the
     /// others go. Returns the text it holds, or nil when none of them is here.
     @discardableResult

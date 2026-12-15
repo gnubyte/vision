@@ -76,6 +76,14 @@ final class ChatMetaHostTests: XCTestCase {
         XCTAssertEqual(rows.first { $0.kind == "tool" }?.edits, [edit])
         XCTAssertEqual(rows.first { $0.kind == "assistant" }?.stats, stats)
         XCTAssertNotNil(TranscriptStamp.known(rows.first?.at))
+
+        // A turn with no answer of its own leaves the earlier turn's footer alone.
+        reopened.writeDelay = 0
+        reopened.recordItem("c", kind: "user", text: "again", toolName: nil, argSummary: nil, output: nil, isError: false)
+        let other = GenerationStats(outputTokens: 7, tokensReported: true, tokensPerSecond: nil, timeToFirstToken: nil,
+                                    duration: 1)
+        reopened.updateLast("c", kind: "assistant") { $0.stats = other }
+        XCTAssertEqual(reopened.loadItems("c").first { $0.kind == "assistant" }?.stats, stats)
     }
 
     func testLogRowsCarryFootersAndEdits() {
@@ -139,6 +147,34 @@ final class ChatMetaHostTests: XCTestCase {
         XCTAssertEqual(vm.fileEdits.count, 2)
         XCTAssertEqual(ChangedFilesPanel.rows(for: vm, scope: .latest).map(\.path), ["/repo/b.swift"])
         XCTAssertEqual(ChangedFilesPanel.rows(for: vm, scope: .whole).count, 2)
+    }
+
+    func testAMessageSentMidTurnStaysPartOfThatTurnAfterARelaunch() throws {
+        let dir = root.appendingPathComponent("conversations")
+        let log = ConversationLog(dir: dir)
+        log.writeDelay = 0
+        log.upsert(id: "c", cwd: "/repo", title: "Work", preset: nil)
+        log.recordItem("c", kind: "user", text: "go", toolName: nil, argSummary: nil, output: nil, isError: false)
+        log.recordItem("c", kind: "tool", text: "Edited", toolName: "edit", argSummary: "a.swift", output: "Edited",
+                       isError: false, edits: [FileEdit(path: "/repo/a.swift", operation: .modified, added: 1, removed: 1)])
+        log.recordItem("c", kind: "user", text: "also b", toolName: nil, argSummary: nil, output: nil, isError: false,
+                       steered: true)
+        log.flush(wait: true)
+        let raw = try String(contentsOf: dir.appendingPathComponent("c.json"), encoding: .utf8)
+        XCTAssertEqual(raw.components(separatedBy: "\"steered\"").count - 1, 1, "only the mid-turn message is marked")
+
+        let rows = ConversationLog(dir: dir).loadItems("c")
+        XCTAssertEqual(rows.map(\.steered), [false, false, true])
+
+        // Replayed, it reads as read mid-turn and the turn's edits stay under the prompt that started it.
+        let vm = SessionVM(id: "c", title: "Work", cwd: "/repo")
+        vm.appendMessage(.user, "go")
+        vm.addFinishedTool(id: "log-1", name: "edit", preview: "a.swift", summary: "Edited", output: "Edited", ok: true,
+                           at: .now, edits: rows[1].edits ?? [])
+        vm.appendReadSteer("also b", at: .now)
+        vm.rebuildFileEdits()
+        XCTAssertEqual(ChangedFilesPanel.rows(for: vm, scope: .latest).map(\.path), ["/repo/a.swift"])
+        XCTAssertEqual(AppTransport.logRows(for: vm.entries, sessionID: "c").map(\.steered), [false, false, true])
     }
 
     func testStatsLandOnTheAnswer() {

@@ -270,7 +270,10 @@ public enum FileEdits {
                 }
             case "cp":
                 // A folder copied whole (`-r`, `-R`, `-a`) names no single file.
-                let recursive = flags.contains { $0.contains("r") || $0.contains("R") || $0.contains("a") }
+                let recursive = flags.contains { flag in
+                    flag.hasPrefix("--") ? flag == "--recursive" || flag == "--archive"
+                        : flag.contains("r") || flag.contains("R") || flag.contains("a")
+                }
                 if operands.count == 2, !recursive { add(operands[1], .created) }
             case "touch":
                 operands.forEach { add($0, .created) }
@@ -379,8 +382,54 @@ enum ShellWords {
             if !words.isEmpty { segments.append(words) }
             words = []
         }
+        // Here-documents opened on the current line (`cat > f <<'EOF'`): their bodies start on the next line and
+        // are data, not commands — a body line reading "rm old notes" or "cd there" must not count.
+        var heredocs: [(delimiter: String, stripTabs: Bool)] = []
+        func skipHeredocBodies() {
+            for doc in heredocs {
+                while !chars.isEmpty {
+                    var line = ""
+                    while let next = chars.popFirst(), next != "\n" { line.append(next) }
+                    let compared = doc.stripTabs ? String(line.drop(while: { $0 == "\t" })) : line
+                    if compared == doc.delimiter { break }
+                }
+            }
+            heredocs = []
+        }
         while let c = chars.popFirst() {
             switch c {
+            case "#" where !inWord:
+                // A comment runs to the end of the line.
+                while let next = chars.first, next != "\n" { chars.removeFirst() }
+            case "<" where chars.first == "<":
+                chars.removeFirst()
+                endWord()
+                if chars.first == "<" {
+                    // `<<< word`: a here-string, read like an input redirection.
+                    chars.removeFirst()
+                    words.append(Word(text: "<", isOperator: true))
+                    continue
+                }
+                let stripTabs = chars.first == "-"
+                if stripTabs { chars.removeFirst() }
+                while let next = chars.first, next == " " || next == "\t" { chars.removeFirst() }
+                // The delimiter word, quotes removed (quoting it only turns off expansion in the body).
+                var delimiter = ""
+                while let next = chars.first, !" \t\n;&|<>".contains(next) {
+                    chars.removeFirst()
+                    if next == "'" || next == "\"" {
+                        while let quoted = chars.popFirst(), quoted != next { delimiter.append(quoted) }
+                    } else if next == "\\", let escaped = chars.popFirst() {
+                        delimiter.append(escaped)
+                    } else {
+                        delimiter.append(next)
+                    }
+                }
+                if !delimiter.isEmpty { heredocs.append((delimiter, stripTabs)) }
+                words.append(Word(text: "<<", isOperator: true))
+            case "\n" where !heredocs.isEmpty:
+                endSegment()
+                skipHeredocBodies()
             case "'":
                 inWord = true
                 while let next = chars.popFirst(), next != "'" { current.append(next) }
