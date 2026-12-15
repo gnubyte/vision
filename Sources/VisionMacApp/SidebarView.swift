@@ -30,7 +30,9 @@ struct SidebarView: View {
             navigation
                 .padding(.horizontal, 6)
                 .padding(.top, 6)
-            if model.anythingRunning { runningBar.padding(.top, 6) }
+            // Everything working right now, in every mode, with a stop for each.
+            ActiveAgentsPanel()
+                .padding(.horizontal, 6)
             if !isAgentMode { sortPicker.padding(.horizontal, 10).padding(.top, 8) }
             // A line under the buttons, so a list scrolled part-way reads as scrolled, not as tucked under them.
             Divider().padding(.top, 8)
@@ -133,29 +135,6 @@ struct SidebarView: View {
         .labelsHidden()
         .controlSize(.small)
         .help("Group chats under their projects, or list them newest first")
-    }
-
-    private var runningBar: some View {
-        let running = transport.runningSessions
-        return Button {
-            if let first = running.first { model.select(first.id) }
-        } label: {
-            HStack(spacing: 7) {
-                ProgressView().controlSize(.small).scaleEffect(0.7)
-                Text(running.count == 1 ? "1 agent running" : "\(running.count) agents running")
-                    .font(.system(size: 11, weight: .medium))
-                Spacer()
-                Button("Stop All") { model.stopAll() }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Theme.errorTint)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .background(Color.accentColor.opacity(0.12))
     }
 
     // MARK: Which chats

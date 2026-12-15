@@ -1,0 +1,117 @@
+import XCTest
+@testable import VisionMacApp
+@testable import VisionHarnessCore
+
+/// The sidebar's Active Agents registry reads what the chats already track, follows their changes without a
+/// timer, and never refreshes faster than its interval.
+@MainActor
+final class ActiveAgentsRegistryTests: XCTestCase {
+    private var dir: URL!
+    private var defaultsSuite: String!
+    private var transport: AppTransport!
+
+    override func setUp() async throws {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("vision-active-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defaultsSuite = "vision-active-tests-\(UUID().uuidString)"
+        let config = AppConfig(defaults: UserDefaults(suiteName: defaultsSuite)!, secrets: MemorySecretStore())
+        config.activate(.init(kind: .openAICompat, name: "stub", baseURL: "http://stub.test/v1", model: "stub-model"))
+        transport = AppTransport(config: config, log: ConversationLog(dir: dir.appendingPathComponent("log", isDirectory: true)),
+                                 queueFile: dir.appendingPathComponent("task-queue.json"),
+                                 skillLocations: SkillLocations(home: dir, appSupport: dir.appendingPathComponent("support")),
+                                 vault: CredentialVault(directory: dir.appendingPathComponent("vault"), store: MemoryBlobStore()))
+    }
+
+    override func tearDown() async throws {
+        if let defaultsSuite { UserDefaults.standard.removePersistentDomain(forName: defaultsSuite) }
+        try? FileManager.default.removeItem(at: dir)
+        transport = nil
+    }
+
+    private func sources(_ sessions: [SessionVM], queueTask: QueueTask? = nil) -> [ActiveAgentSource] {
+        ActiveAgentsRegistry.sources(sessions: sessions, queueTask: { queueTask }, model: { _ in "m" },
+                                     runningSince: { _, running in running ? Date(timeIntervalSince1970: 5) : nil })
+    }
+
+    func testIdleChatsAreSkippedAndRunningOnesDescribed() {
+        let idle = SessionVM(id: "idle", title: "Idle", cwd: nil)
+        let code = SessionVM(id: "code", title: "Code", cwd: "/tmp/p")
+        code.historyBucket = .code
+        code.running = true
+        code.pendingGates = [GateVM(id: "g", name: "bash", detail: "rm")]
+        let thread = SessionVM(id: "thread", title: "Agent", cwd: nil)
+        thread.isAgent = true
+        thread.running = true
+        thread.goal = .init(text: "ship it", round: 2, started: Date(timeIntervalSince1970: 1))
+
+        let result = sources([idle, code, thread])
+        XCTAssertEqual(result.map(\.id), ["code", "thread"])
+        XCTAssertEqual(result[0].place, .code)
+        XCTAssertEqual(result[0].model, "m")
+        XCTAssertTrue(result[0].waitingForPermission)
+        XCTAssertEqual(result[0].phase, "Waiting for your permission")
+        XCTAssertEqual(result[0].startedAt, Date(timeIntervalSince1970: 5), "no goal or phase: when it was first seen")
+        XCTAssertEqual(result[1].place, .agentThread)
+        XCTAssertEqual(result[1].startedAt, Date(timeIntervalSince1970: 1), "a goal's clock starts with the goal")
+        XCTAssertEqual(result[1].phase, "Goal round 2")
+    }
+
+    func testQueueTaskAndAutomationRunsAreRecognised() {
+        let queued = SessionVM(id: "q", title: "Task", cwd: nil)
+        queued.running = true
+        let automation = SessionVM(id: "a", title: "⏰ Nightly", cwd: nil)
+        automation.running = true
+        var task = QueueTask(title: "Fix the build", details: "")
+        task.sessionID = "q"
+
+        let result = sources([queued, automation], queueTask: task)
+        XCTAssertEqual(result[0].queueTaskTitle, "Fix the build")
+        XCTAssertFalse(result[0].isAutomation)
+        XCTAssertNil(result[1].queueTaskTitle)
+        XCTAssertTrue(result[1].isAutomation)
+    }
+
+    func testAChatWhoseTurnEndedStillShowsItsRunningSubagents() {
+        let vm = SessionVM(id: "c", title: "Chat", cwd: nil)
+        vm.upsertAgent(AgentRun(id: "a1", description: "explore", agentType: "explore", isBackground: false, startedAt: .now))
+        vm.upsertAgent(AgentRun(id: "a2", description: "done", agentType: "explore", isBackground: false,
+                                startedAt: .now, status: .done))
+        let result = sources([vm])
+        XCTAssertEqual(result.count, 1)
+        XCTAssertFalse(result[0].running)
+        XCTAssertEqual(result[0].runs.map(\.id), ["a1"], "only running runs are carried")
+    }
+
+    /// Start and stop show up by themselves (observation, not a timer), no sooner than the interval allows.
+    func testFollowsChangesAndThrottlesRefreshes() async throws {
+        let vm = transport.newSession(cwd: nil, select: false)
+        let registry = ActiveAgentsRegistry()
+        registry.minimumInterval = 0.4
+        registry.start(transport)
+        XCTAssertEqual(registry.count, 0)
+
+        vm.running = true
+        // Within the interval of the first refresh: not yet.
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(registry.count, 0)
+        try await waitUntil { registry.count == 1 }
+        XCTAssertEqual(registry.agents.first?.sessionID, vm.id)
+        XCTAssertEqual(registry.agents.first?.model, "stub-model")
+
+        vm.running = false
+        try await waitUntil { registry.count == 0 }
+
+        registry.stop()
+        vm.running = true
+        try await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertEqual(registry.count, 0, "a stopped registry no longer follows the chats")
+    }
+
+    private func waitUntil(_ condition: @escaping () -> Bool, timeout: TimeInterval = 3) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() > deadline { return XCTFail("timed out") }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+}
