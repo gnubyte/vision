@@ -546,7 +546,7 @@ struct DocumentTile: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if !label.isEmpty {
                         Text(label)
-                            .font(.system(size: max(7, height * 0.17), weight: .bold))
+                            .font(.system(size: max(7.5, height * 0.2), weight: .heavy))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .minimumScaleFactor(0.6)
