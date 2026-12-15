@@ -25,6 +25,10 @@ struct SetupWizard: View {
     @State private var guardianTwoFactorCode = ""
     @State private var modelID = ""
     @State private var discovered: [String] = []
+    /// The discovered ids that look tool-capable, worked out once when the list arrives (not per row per render).
+    @State private var toolCapable: Set<String> = []
+    /// Narrows a long model list (an aggregator reports hundreds).
+    @State private var modelFilter = ""
     @State private var probe: ProbeState = .idle
     @State private var preset: PermissionPreset = .workspaceWrite
     /// Context window choice: nil = auto-detect from the server.
@@ -505,9 +509,12 @@ struct SetupWizard: View {
             } else {
                 Text("These are the models \(baseURL) reports.")
                     .font(.callout).foregroundStyle(.secondary)
+                if discovered.count > 30 {
+                    SearchField(text: $modelFilter, prompt: "Filter \(discovered.count) models")
+                }
                 ScrollView {
-                    VStack(spacing: 4) {
-                        ForEach(discovered, id: \.self) { candidate in
+                    LazyVStack(spacing: 4) {
+                        ForEach(shownModels, id: \.self) { candidate in
                             Button {
                                 modelID = candidate
                             } label: {
@@ -516,7 +523,7 @@ struct SetupWizard: View {
                                         .foregroundStyle(modelID == candidate ? Color.accentColor : .secondary)
                                     Text(candidate).font(Theme.mono(12))
                                     Spacer()
-                                    if isToolCapable(candidate) {
+                                    if toolCapable.contains(candidate) {
                                         Text("tools")
                                             .font(.system(size: 9, weight: .semibold))
                                             .padding(.horizontal, 5).padding(.vertical, 1)
@@ -547,6 +554,11 @@ struct SetupWizard: View {
                     Image(systemName: "info.circle").foregroundStyle(.secondary)
                 }
             }
+        }
+        .onAppear { toolCapable = Set(discovered.filter(isToolCapable)) }
+        .onChange(of: discovered) { _, ids in
+            toolCapable = Set(ids.filter(isToolCapable))
+            modelFilter = ""
         }
     }
 
@@ -628,6 +640,16 @@ struct SetupWizard: View {
     }
 
     /// A hint, not a guarantee — the families that reliably emit tool calls.
+    /// The discovered models the filter lets through.
+    private var shownModels: [String] {
+        let words = modelFilter.lowercased().split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return discovered }
+        return discovered.filter { id in
+            let lower = id.lowercased()
+            return words.allSatisfy { lower.contains($0) }
+        }
+    }
+
     private func isToolCapable(_ id: String) -> Bool {
         let lowered = id.lowercased()
         return ["qwen", "deepseek", "gpt-4", "gpt-5", "llama-3", "llama3", "mistral", "command-r"]
