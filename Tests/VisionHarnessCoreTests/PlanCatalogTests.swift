@@ -6,7 +6,8 @@ final class PlanCatalogTests: XCTestCase {
     private func plan(_ id: String) -> SubscriptionPlan { PlanCatalog.plan(id)! }
 
     func testTheCatalogHasEveryPlanWithItsAddresses() {
-        XCTAssertEqual(PlanCatalog.plans.map(\.id), ["zai-coding", "zai-api", "kimi-code", "moonshot-api", "openai", "qwen-coding", "qwen-api"])
+        XCTAssertEqual(PlanCatalog.plans.map(\.id), ["zai-coding", "zai-api", "kimi-code", "moonshot-api", "openai", "qwen-coding", "qwen-api",
+                                                       "fireworks", "digitalocean"])
         let expected: [String: [String]] = [
             "zai-coding": ["https://api.z.ai/api/coding/paas/v4", "https://open.bigmodel.cn/api/coding/paas/v4"],
             "zai-api": ["https://api.z.ai/api/paas/v4", "https://open.bigmodel.cn/api/paas/v4"],
@@ -15,6 +16,8 @@ final class PlanCatalogTests: XCTestCase {
             "openai": ["https://api.openai.com/v1"],
             "qwen-coding": ["https://coding-intl.dashscope.aliyuncs.com/v1", "https://coding.dashscope.aliyuncs.com/v1"],
             "qwen-api": ["https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "https://dashscope.aliyuncs.com/compatible-mode/v1"],
+            "fireworks": ["https://api.fireworks.ai/inference/v1"],
+            "digitalocean": ["https://inference.do-ai.run/v1"],
         ]
         for (id, urls) in expected {
             XCTAssertEqual(plan(id).regions.map(\.baseURL), urls, id)
@@ -27,6 +30,8 @@ final class PlanCatalogTests: XCTestCase {
         XCTAssertEqual(plan("openai").name, "OpenAI API")
         XCTAssertEqual(plan("qwen-coding").name, "Qwen — Alibaba Cloud Coding Plan")
         XCTAssertEqual(plan("qwen-api").name, "Qwen — Model Studio pay-as-you-go")
+        XCTAssertEqual(plan("fireworks").name, "Fireworks AI — pay-as-you-go API")
+        XCTAssertEqual(plan("digitalocean").name, "DigitalOcean — Gradient AI serverless inference")
     }
 
     func testWhereEachKeyComesFrom() {
@@ -41,6 +46,9 @@ final class PlanCatalogTests: XCTestCase {
                        ["https://modelstudio.console.alibabacloud.com/", "https://bailian.console.aliyun.com/cn-beijing/subscription/coding-plan"])
         XCTAssertEqual(plan("qwen-api").regions.map(\.keyPage.absoluteString),
                        ["https://modelstudio.console.alibabacloud.com/", "https://bailian.console.aliyun.com/"])
+        XCTAssertEqual(plan("fireworks").regions.first?.keyPage.absoluteString, "https://app.fireworks.ai/settings/users/api-keys")
+        XCTAssertEqual(plan("digitalocean").regions.first?.keyPage.absoluteString, "https://cloud.digitalocean.com/model-studio/manage-keys")
+        XCTAssertEqual(plan("digitalocean").regions.first?.keyPlace, "Model Access Keys")
         for p in PlanCatalog.plans {
             let steps = p.keySteps(region: p.regions[0])
             XCTAssertTrue(steps.last?.contains("shown only once") == true, p.id)
@@ -58,6 +66,40 @@ final class PlanCatalogTests: XCTestCase {
         XCTAssertEqual(plan("qwen-api").models.map(\.id), ["qwen3.7-plus"])
         XCTAssertTrue(plan("openai").models.isEmpty, "OpenAI's come from /models")
         XCTAssertEqual(FallbackContextWindow.limit(for: "glm-5.3"), 1_000_000)
+        XCTAssertEqual(plan("fireworks").recommended?.id, "accounts/fireworks/models/glm-5p3")
+        XCTAssertEqual(plan("digitalocean").recommended?.id, "glm-5.3")
+    }
+
+    func testFireworksAndDigitalOceanListTheirModelsWithKnownWindows() {
+        for id in ["fireworks", "digitalocean"] {
+            XCTAssertTrue(plan(id).listsModels, id)
+            XCTAssertFalse(plan(id).isSubscription, id)
+            XCTAssertFalse(plan(id).interactiveOnly, id)
+            for model in plan(id).models {
+                XCTAssertNotNil(model.contextWindow, model.id)
+                // The gauge finds the same window from the id alone, as the saved route carries none.
+                XCTAssertEqual(FallbackContextWindow.limit(for: model.id), model.contextWindow, model.id)
+            }
+        }
+        XCTAssertTrue(plan("fireworks").models.allSatisfy { $0.id.hasPrefix("accounts/fireworks/models/") })
+        XCTAssertEqual(FallbackContextWindow.limit(for: "accounts/deepseek-ai/models/deepseek-v4p1-flash"), 1_048_576)
+        XCTAssertEqual(FallbackContextWindow.limit(for: "deepseek-r1:14b"), 65_536, "older DeepSeek windows are unchanged")
+    }
+
+    func testTheirListsPutKnownModelsFirstAndDropWhatDoesntChat() {
+        let listed = ["accounts/fireworks/models/llama-v3p1-8b-instruct", "accounts/fireworks/models/nomic-embed-text-v1.5",
+                      "accounts/fireworks/models/kimi-k3", "accounts/fireworks/models/flux-1-dev-fp8",
+                      "accounts/fireworks/models/glm-5p3", "accounts/fireworks/models/whisper-v3"]
+        XCTAssertEqual(PlanCatalog.models(for: plan("fireworks"), listed: listed).map(\.id),
+                       ["accounts/fireworks/models/glm-5p3", "accounts/fireworks/models/kimi-k3",
+                        "accounts/fireworks/models/llama-v3p1-8b-instruct"])
+        let offered = PlanCatalog.models(for: plan("digitalocean"), listed: ["anthropic-claude-opus-5.5", "openai-gpt-oss-120b", "glm-5.3"])
+        XCTAssertEqual(offered.map(\.id), ["glm-5.3", "openai-gpt-oss-120b", "anthropic-claude-opus-5.5"])
+        XCTAssertEqual(offered.first?.contextWindow, 1_000_000)
+        XCTAssertEqual(PlanCatalog.models(for: plan("digitalocean"), listed: nil).map(\.id).first, "glm-5.3",
+                       "without a list, the plan's own models")
+        XCTAssertEqual(PlanCatalog.models(for: plan("fireworks"), listed: ["accounts/fireworks/models/nomic-embed-text-v1.5"]).map(\.id),
+                       plan("fireworks").models.map(\.id), "a list with nothing that chats falls back to the plan's own")
     }
 
     func testOnlyTheQwenCodingPlanIsInteractiveOnly() {
@@ -113,6 +155,10 @@ final class PlanCatalogTests: XCTestCase {
         let openai = plan("openai")
         XCTAssertEqual(PlanCatalog.explain(LLMError.http(500, #"{"error":{"message":"server melted"}}"#), plan: openai, region: openai.regions[0]),
                        "OpenAI API replied 500: server melted")
+        let fireworks = plan("fireworks")
+        XCTAssertEqual(PlanCatalog.explain(LLMError.http(401, ""), plan: fireworks, region: fireworks.regions[0]),
+                       "The key wasn't accepted — check it's a Fireworks AI — pay-as-you-go API key.",
+                       "a plan with one region doesn't talk about regions")
     }
 
     func testAKimiRefusalInAChatIsExplainedToo() {

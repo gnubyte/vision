@@ -29,6 +29,7 @@ final class RoutePrivacyTests: XCTestCase {
             "https://api.openai.com/v1", "https://openrouter.ai/api/v1", "https://api.z.ai/api/coding/paas/v4",
             "https://open.bigmodel.cn/api/coding/paas/v4", "https://api.kimi.ai/coding/v1", "https://api.moonshot.ai/v1",
             "https://coding-intl.dashscope.aliyuncs.com/v1", "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "https://api.fireworks.ai/inference/v1", "https://inference.do-ai.run/v1",
             "http://172.32.0.1/v1", "http://172.15.0.1/v1", "http://100.63.255.255/v1", "http://100.128.0.1/v1",
             "http://8.8.8.8/v1", "http://192.169.1.1/v1", "http://[2001:db8::1]/v1",
             "https://my-gpu-box.example.com/v1", "https://models.mycompany.io/v1",   // unknown hosts: not private (the safe way)
@@ -62,7 +63,8 @@ final class RoutePrivacyTests: XCTestCase {
         // The plans' hosts are hosted services.
         for url in ["https://api.z.ai/api/paas/v4", "https://open.bigmodel.cn/api/paas/v4", "https://api.kimi.com/coding/v1",
                     "https://api.moonshot.cn/v1", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-                    "https://modelstudio.console.alibabacloud.com/x"] {
+                    "https://modelstudio.console.alibabacloud.com/x",
+                    "https://api.fireworks.ai/inference/v1", "https://inference.do-ai.run/v1"] {
             XCTAssertFalse(route(url).isSelfHosted, url)
         }
     }

@@ -13,7 +13,7 @@
 <p align="center">
   A native SwiftUI coding agent that <em>is</em> the harness. It runs the tool loop itself and talks
   straight to an OpenAI-compatible model server — a DGX Spark or Strix Halo on your LAN, a local
-  Ollama or LM Studio, a GLM, Kimi, Qwen or OpenAI plan — or Amazon Bedrock, and it can put several
+  Ollama or LM Studio, a GLM, Kimi, Qwen, OpenAI, Fireworks AI or DigitalOcean plan — or Amazon Bedrock, and it can put several
   of them to work at once. No Node, no sidecar process, no web view.
 </p>
 
@@ -151,11 +151,11 @@ hostage. A Swapper older than 2.0 (no Connect tab) connects there with
 **Connect with an address and login instead** (the guide has the same link); its password goes to the
 Keychain. A Spark set up in Settings ▸ Spark before 0.14 is carried over as the first box.
 
-### Subscription plans: GLM, Kimi, Qwen, OpenAI
+### Subscription plans: GLM, Kimi, Qwen, OpenAI, Fireworks AI, DigitalOcean
 
 Choose **A subscription or API plan — GLM, Kimi, Qwen, OpenAI** in the wizard, or **Add ▸ Subscription
 plan…** in **Settings ▸ AI Models**. The guide knows these plans, each with its International and China
-addresses where it has both:
+addresses where it has both (the wizard's choice also names Fireworks AI and DigitalOcean):
 
 | Plan | Models |
 |---|---|
@@ -166,6 +166,8 @@ addresses where it has both:
 | OpenAI API | what `/models` lists, the newest `gpt-*` chat model recommended |
 | Qwen — Alibaba Cloud Coding Plan | `qwen3.7-plus`, `qwen3-coder-plus`, `qwen3-coder-next`, … |
 | Qwen — Model Studio pay-as-you-go | what `/models` lists |
+| Fireworks AI — pay-as-you-go API | what `/models` lists; `accounts/fireworks/models/glm-5p3` recommended, then `kimi-k3`, `minimax-m3`, `qwen4-max`, `gpt-oss-120b` |
+| DigitalOcean — Gradient AI serverless inference | what `/models` lists; `glm-5.3` recommended, then `kimi-k3`, `deepseek-v4.1-flash`, `qwen3.8-max`, `openai-gpt-oss-120b` |
 
 It walks you through getting a key for that plan (with a button to the right page, and the plan's
 terms), takes the key — it goes to your Keychain — and catches recognisable mistakes, checks it
@@ -179,6 +181,12 @@ pick the model, asks how Vision should use it, and says hello through it.
 - **The Qwen Coding Plan is for interactive use only** under Alibaba's terms, so its route is marked
   *Interactive use only*: the Task Queue and `/goal` won't run while it's the primary.
 - A ChatGPT Plus or Pro subscription doesn't include API access; the OpenAI API is billed separately.
+- **Fireworks AI** (`https://api.fireworks.ai/inference/v1`) takes a key from
+  [app.fireworks.ai ▸ API Keys](https://app.fireworks.ai/settings/users/api-keys); its model ids are full
+  paths like `accounts/fireworks/models/glm-5p3`. **DigitalOcean** (`https://inference.do-ai.run/v1`) takes a
+  *model access key* from the control panel's **Serverless Inference ▸ Model Access Keys**; a key limited to some
+  models lists only those. Both are billed per token, both offer whatever `/models` serves today (embedding,
+  speech and image models left out) with the models above first, and the context gauge knows their windows.
 - Every plan is an online service, so its route starts out **not private** (see below).
 
 ### Pointing it at a DGX Spark
@@ -217,7 +225,11 @@ very small models will flail.
 
 **Add** offers a Spark Swapper (connection code), a subscription plan, Amazon Bedrock, or any other
 OpenAI-compatible server; **Test All** asks every model whether it answers and shows the result on its
-row. The model menu in the toolbar and under the composer groups them the same way and makes any of them
+row. **Duplicate** (the copy button on a row, or right-click) copies a model's whole setup — address,
+headers, model, context window, thinking, privacy, certificate and API key — into a new row named
+“<name> copy” just below it, and opens it in the editor, so another model on the same account is one field
+away. The copy is switched on with no role; the original keeps its key, its roles and its place, and each
+has its own Keychain item, so removing one never takes the other's key. The model menu in the toolbar and under the composer groups them the same way and makes any of them
 the primary in one click.
 
 - **Subagents** run on the subagent servers, least busy first and several at a time (the count is set per

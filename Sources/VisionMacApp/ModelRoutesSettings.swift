@@ -26,6 +26,7 @@ struct ProviderSettings: View {
             ScrollView {
                 ProviderRoutesList(results: results,
                                    edit: { editing = $0 },
+                                   duplicate: { duplicate($0) },
                                    remove: { removing = $0 },
                                    report: { status = $0 })
                     .padding(20)
@@ -93,6 +94,15 @@ struct ProviderSettings: View {
     }
 
     // MARK: Actions
+
+    /// Copy a route under a new name (its key too) and open the copy in the editor, to change its model or
+    /// anything else. Cancelling the editor keeps the copy as it is; Remove takes it away again.
+    private func duplicate(_ provider: ProviderProfile) {
+        guard let copy = config.duplicateRoute(provider) else { return }
+        model.transport.resetRouteCache()
+        status = StatusLine(text: "Duplicated \(provider.name) as \(copy.name).")
+        editing = copy
+    }
 
     private func remove(_ provider: ProviderProfile) {
         config.removeProvider(provider)
@@ -165,7 +175,7 @@ private enum RosterColumn {
     static let role: CGFloat = 62
     static let privacy: CGFloat = 70
     static let status: CGFloat = 14
-    static let actions: CGFloat = 96
+    static let actions: CGFloat = 124
 }
 
 /// The intro, the fleet card, the table of routes, and what the roles mean: everything that scrolls on the page.
@@ -173,6 +183,7 @@ struct ProviderRoutesList: View {
     @Environment(AppModel.self) private var model
     var results: [String: ProviderSettings.StatusLine] = [:]
     let edit: (ProviderProfile) -> Void
+    let duplicate: (ProviderProfile) -> Void
     let remove: (ProviderProfile) -> Void
     let report: (ProviderSettings.StatusLine) -> Void
 
@@ -196,6 +207,7 @@ struct ProviderRoutesList: View {
                         RouteRow(provider: provider,
                                  result: results[provider.routeID],
                                  edit: { edit(provider) },
+                                 duplicate: { duplicate(provider) },
                                  remove: { remove(provider) },
                                  report: report)
                     }
@@ -294,6 +306,7 @@ struct RouteRow: View {
     let provider: ProviderProfile
     var result: ProviderSettings.StatusLine?
     let edit: () -> Void
+    let duplicate: () -> Void
     let remove: () -> Void
     let report: (ProviderSettings.StatusLine) -> Void
     @State private var primaryCantBeOff = false
@@ -368,6 +381,9 @@ struct RouteRow: View {
 
                 HStack(spacing: 6) {
                     Button("Edit…", action: edit).controlSize(.small)
+                    Button(action: duplicate) { Image(systemName: "plus.square.on.square") }
+                        .controlSize(.small)
+                        .help("Duplicate — a copy of this model's setup, key included, to change the model or anything else")
                     Button(role: .destructive, action: remove) { Image(systemName: "trash") }
                         .controlSize(.small)
                         .help("Remove this model")
@@ -393,6 +409,12 @@ struct RouteRow: View {
         )
         .contentShape(Rectangle())
         .onTapGesture(count: 2, perform: edit)
+        .contextMenu {
+            Button("Edit…", action: edit)
+            Button("Duplicate", action: duplicate)
+            Divider()
+            Button("Remove…", role: .destructive, action: remove)
+        }
         .alert("\(provider.name) is the primary", isPresented: $primaryCantBeOff) {
             Button("OK", role: .cancel) {}
         } message: {

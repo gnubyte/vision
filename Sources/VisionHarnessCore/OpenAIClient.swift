@@ -806,6 +806,9 @@ public enum FallbackContextWindow {
         "glm-4.5": 131_072, "glm-4.5-air": 131_072, "glm-4.6": 131_072,
         // The subscription plans' models (see `PlanCatalog`).
         "glm-5.3": 1_000_000, "kimi-for-coding": 1_000_000, "k3-256k": 262_144,
+        // Fireworks AI ("accounts/fireworks/models/<name>") and DigitalOcean serverless inference.
+        "glm-5p3": 1_048_576, "kimi-k3": 1_048_576, "minimax-m3": 512_000, "gpt-oss-120b": 131_072,
+        "openai-gpt-oss-120b": 128_000, "qwen3.8-max": 1_000_000,
     ]
 
     /// Prefix rules on the base name, checked after the exact table.
@@ -820,7 +823,7 @@ public enum FallbackContextWindow {
         // SGLang, llama.cpp); the probe reports a YaRN-stretched window when one is configured.
         ("qwen4", 262_144), ("qwen-4", 262_144),
         ("qwen3", 32_768), ("qwen2.5", 32_768), ("qwen2-72b", 131_072),
-        ("deepseek-r1", 65_536), ("deepseek-v3", 131_072), ("deepseek", 65_536),
+        ("deepseek-r1", 65_536), ("deepseek-v3", 131_072), ("deepseek-v4", 1_048_576), ("deepseek", 65_536),
         ("gpt-4o", 128_000), ("gpt-4.1", 1_048_576), ("gpt-4", 128_000),
         ("claude-3.5", 200_000), ("claude-3", 100_000), ("claude-", 200_000),
         ("mistral-large", 131_072), ("mistral-small", 131_072),
