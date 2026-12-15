@@ -13,6 +13,72 @@ swift build -c "$CONFIG" --package-path "$ROOT" >/dev/null
 BIN="$(swift build -c "$CONFIG" --package-path "$ROOT" --show-bin-path)/$BIN_NAME"
 [ -f "$BIN" ] || { echo "missing binary: $BIN" >&2; exit 1; }
 
+# Siri and Shortcuts know the app's actions (SiriIntents.swift) only from Contents/Resources/Metadata.appintents,
+# which Xcode generates and SwiftPM doesn't. The compiler writes each intent's constant values (.swiftconstvalues):
+# Swift Build, SwiftPM's default build system, does that by itself; the older native one is asked to with
+# -emit-const-values. appintentsmetadataprocessor turns them into the metadata. Never fatal: without it the app
+# works and vision:// links still start agents — only Siri and Shortcuts don't list Vision's actions.
+AI_WORK="$(mktemp -d)"
+trap 'rm -rf "$AI_WORK"' EXIT
+appintents_constvalues() {
+  local cap; cap="$(printf '%s' "${CONFIG:0:1}" | tr '[:lower:]' '[:upper:]')${CONFIG:1}"
+  find "$ROOT/.build" \( -path "*/$cap/Vision-p.build/*" -o -path "*/$cap/VisionMacApp.build/*" \
+                        -o -path "*/$CONFIG/VisionMacApp.build/*" \) -name '*.swiftconstvalues' 2>/dev/null |
+  while read -r file; do
+    # A whole-module build writes one file; a per-file build one per source — skip those left by deleted sources.
+    local name; name="$(basename "$file" .swiftconstvalues)"; name="${name%.swift}"
+    if [[ "$name" == *-primary ]] || [ -n "$(find "$ROOT/Sources/VisionMacApp" -name "$name.swift" -print -quit)" ]; then
+      echo "$file"
+    fi
+  done
+}
+appintents_metadata() {
+  local tool swiftc
+  tool="$(xcrun --find appintentsmetadataprocessor 2>/dev/null)" && swiftc="$(xcrun --find swiftc 2>/dev/null)" || {
+    echo "   warning: appintentsmetadataprocessor not found (it comes with Xcode) — Siri and Shortcuts won't list Vision's actions"
+    return 0
+  }
+  appintents_constvalues > "$AI_WORK/constvalues.txt"
+  if [ ! -s "$AI_WORK/constvalues.txt" ]; then
+    printf '%s' '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","_GenerativeFunctionExtractable"]' > "$AI_WORK/protocols.json"
+    swift build -c "$CONFIG" --package-path "$ROOT" -Xswiftc -emit-const-values \
+      -Xswiftc -Xfrontend -Xswiftc -const-gather-protocols-file -Xswiftc -Xfrontend -Xswiftc "$AI_WORK/protocols.json" >/dev/null || true
+    appintents_constvalues > "$AI_WORK/constvalues.txt"
+  fi
+  if [ ! -s "$AI_WORK/constvalues.txt" ]; then
+    echo "   warning: the compiler wrote no App Intents constants — Siri and Shortcuts won't list Vision's actions"
+    return 0
+  fi
+  find "$ROOT/Sources/VisionMacApp" -name '*.swift' > "$AI_WORK/sources.txt"
+  mkdir -p "$AI_WORK/Resources"
+  "$tool" --force --quiet-warnings \
+    --output "$AI_WORK/Resources" \
+    --toolchain-dir "$(dirname "$(dirname "$(dirname "$swiftc")")")" \
+    --module-name VisionMacApp \
+    --sdk-root "$(xcrun --sdk macosx --show-sdk-path)" \
+    --xcode-version "$(xcodebuild -version 2>/dev/null | awk '/Build version/ { print $3 }')" \
+    --platform-family macOS \
+    --deployment-target 14.0 \
+    --target-triple "$(uname -m)-apple-macos14.0" \
+    --binary-file "$BIN" \
+    --dependency-file "$AI_WORK/dependency_info.dat" \
+    --stringsdata-file "$AI_WORK/ExtractedAppShortcutsMetadata.stringsdata" \
+    --source-file-list "$AI_WORK/sources.txt" \
+    --swift-const-vals-list "$AI_WORK/constvalues.txt" >/dev/null 2>"$AI_WORK/processor.log" || {
+      echo "   warning: appintentsmetadataprocessor failed — Siri and Shortcuts won't list Vision's actions:"
+      sed 's/^/     /' "$AI_WORK/processor.log" | tail -5
+      return 0
+    }
+  if grep -q '"StartAgentIntent"' "$AI_WORK/Resources/Metadata.appintents/extract.actionsdata" 2>/dev/null; then
+    echo "==> App Intents metadata: Siri and Shortcuts actions"
+  else
+    echo "   warning: the App Intents metadata lists no actions — Siri and Shortcuts won't see them"
+    rm -rf "$AI_WORK/Resources/Metadata.appintents"
+  fi
+}
+echo "==> App Intents metadata (Siri, Shortcuts)"
+appintents_metadata
+
 echo "==> assembling $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -21,6 +87,8 @@ cp "$BIN" "$APP/Contents/MacOS/Vision"
 # Copy the logo assets into the bundle (app icon + in-app logo).
 cp "$ROOT/assets/logo/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/assets/logo/logo.png"     "$APP/Contents/Resources/Logo.png"
+# Siri and Shortcuts' actions, when the step above made them.
+[ -d "$AI_WORK/Resources/Metadata.appintents" ] && cp -R "$AI_WORK/Resources/Metadata.appintents" "$APP/Contents/Resources/"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -39,6 +107,17 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIconFile</key>        <string>AppIcon</string>
   <key>LSMinimumSystemVersion</key>  <string>14.0</string>
   <key>NSHighResolutionCapable</key> <true/>
+  <!-- vision:// links (URLCommands.swift): a Shortcuts "Open URL" action, "Hey Siri, <that shortcut>", or a link
+       anywhere starts an agent or a /goal, or shows the active agents. Apps other than Shortcuts and Siri get a
+       confirmation showing the prompt first. -->
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>    <string>com.503cm.vision.mac.link</string>
+      <key>CFBundleTypeRole</key>   <string>Viewer</string>
+      <key>CFBundleURLSchemes</key> <array><string>vision</string></array>
+    </dict>
+  </array>
   <!-- Model servers on your own network (a DGX Spark, vLLM, Ollama, LM Studio)
        speak plain HTTP. NSAllowsLocalNetworking permits loopback, .local, and
        private-range addresses while ATS still governs the public internet. -->
