@@ -1,0 +1,248 @@
+import SwiftUI
+import AppKit
+@preconcurrency import Speech
+import VisionHarnessCore
+
+// MARK: - Voice input in the prompt
+
+/// Above the prompt while voice input listens: a pulsing microphone, the level, how long it has listened, and Stop.
+/// When listening couldn't start, the reason, with a way to the setting that fixes it. Nothing otherwise. It reads
+/// the controller itself, so the meter's updates redraw this bar alone, not the chat.
+struct DictationBar: View {
+    @State private var dictation = DictationController.shared
+
+    var body: some View {
+        if dictation.isActive {
+            listening
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if let message = dictation.errorMessage {
+            problem(message)
+                .transition(.opacity)
+        }
+    }
+
+    private var listening: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "mic.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 20, height: 20)
+                .background(Circle().fill(dictation.phase == .finishing ? Color.secondary : Theme.errorTint))
+                .symbolEffect(.pulse, options: .repeating, isActive: dictation.phase == .listening)
+            LevelMeter(level: dictation.level)
+            Text(status)
+                .foregroundStyle(.secondary)
+            if let started = dictation.startedAt {
+                TimelineView(.periodic(from: started, by: 1)) { context in
+                    Text(Self.elapsed(context.date.timeIntervalSince(started)))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+            Text(dictation.sendsByItself ? "sends when you stop · esc to stop" : "esc or ⇧⌘S to stop")
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+            Button {
+                dictation.stop()
+            } label: {
+                Label("Stop", systemImage: "stop.fill")
+                    .labelStyle(.titleAndIcon)
+            }
+            .controlSize(.small)
+            .disabled(dictation.phase == .finishing)
+            .help("Stop listening (⇧⌘S or esc)")
+        }
+        .font(Theme.metaFont)
+        .lineLimit(1)
+        .padding(.horizontal, 8)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Listening")
+    }
+
+    private var status: String {
+        switch dictation.phase {
+        case .starting: "Starting…"
+        case .finishing: "Finishing…"
+        default: dictation.onDevice ? "Listening" : "Listening (Apple's servers)"
+        }
+    }
+
+    private func problem(_ message: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "mic.slash")
+                .foregroundStyle(Theme.errorTint)
+            Text(message)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if let permission = dictation.errorPermission {
+                Button("Open System Settings") { PermissionsCenter.openSettings(for: permission) }
+                    .controlSize(.small)
+            }
+            Button {
+                dictation.errorMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Dismiss")
+        }
+        .font(Theme.metaFont)
+        .padding(.horizontal, 8)
+    }
+
+    nonisolated static func elapsed(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+/// Five bars that rise with the voice.
+private struct LevelMeter: View {
+    let level: Double
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 2) {
+            ForEach(0..<5, id: \.self) { index in
+                // The middle bars reach highest, so a voice looks like a voice.
+                let shape = [0.55, 0.8, 1.0, 0.8, 0.55][index]
+                Capsule()
+                    .fill(Theme.errorTint.opacity(0.85))
+                    .frame(width: 3, height: 3 + 11 * CGFloat(min(1, level * shape * 1.25)))
+            }
+        }
+        .frame(height: 14)
+        .animation(.easeOut(duration: 0.08), value: level)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The microphone beside the prompt's + menu: starts or stops voice input (⇧⌘S).
+struct DictationMicButton: View {
+    @State private var dictation = DictationController.shared
+
+    var body: some View {
+        Button {
+            dictation.toggle()
+        } label: {
+            Image(systemName: dictation.isActive ? "mic.fill" : "mic")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(dictation.isActive ? AnyShapeStyle(Theme.errorTint) : AnyShapeStyle(.secondary))
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(dictation.isActive ? "Stop listening (⇧⌘S)" : "Voice input: type by talking (⇧⌘S)")
+        .accessibilityLabel(dictation.isActive ? "Stop voice input" : "Start voice input")
+    }
+}
+
+// MARK: - Settings ▸ General ▸ Voice
+
+struct VoiceSettingsSection: View {
+    @AppStorage(DictationSettings.localeKey) private var locale = ""
+    @AppStorage(DictationSettings.preferOnDeviceKey) private var preferOnDevice = true
+    @AppStorage(DictationSettings.sendOnSilenceKey) private var sendOnSilence = false
+    @AppStorage(DictationSettings.silenceSecondsKey) private var silenceSeconds = 2.0
+    @AppStorage(DictationSettings.voiceSendKey) private var voiceSend = false
+    @AppStorage(ReadAloudSettings.readRepliesKey) private var readReplies = false
+    @AppStorage(ReadAloudSettings.rateKey) private var rate = 0.5
+    /// The languages Speech recognizes, by name; loaded off the main thread when the section appears.
+    @State private var languages: [(id: String, name: String)] = []
+    @State private var onDeviceSupported: Bool?
+
+    var body: some View {
+        Section {
+            Picker("Language", selection: $locale) {
+                Text("System (\(DictationController.languageName(Locale.current)))").tag("")
+                ForEach(languages, id: \.id) { language in
+                    Text(language.name).tag(language.id)
+                }
+            }
+            Toggle(isOn: $preferOnDevice) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Recognize speech on this Mac when possible")
+                    Text(onDeviceNote)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Toggle(isOn: $sendOnSilence) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Send when I stop talking")
+                    Text("After a pause, voice input stops and sends the prompt.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if sendOnSilence {
+                Slider(value: $silenceSeconds, in: 1...5, step: 0.5) {
+                    Text("Pause: \(silenceSeconds.formatted(.number.precision(.fractionLength(1)))) s")
+                }
+            }
+            Toggle(isOn: $voiceSend) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Say “send it” to send")
+                    Text("Ending with “send it” (or “send” after a full stop) sends the prompt without the command.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Toggle(isOn: $readReplies) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Read replies aloud")
+                    Text("Each reply in the chat on screen is spoken when its turn ends, without code blocks. ⌘. stops it.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Slider(value: $rate, in: 0.35...0.65) {
+                Text("Reading speed")
+            } minimumValueLabel: {
+                Image(systemName: "tortoise")
+            } maximumValueLabel: {
+                Image(systemName: "hare")
+            }
+        } header: {
+            Text("Voice")
+        } footer: {
+            Text("⇧⌘S (Edit ▸ Start Voice Input) or the microphone beside the prompt types what you say at the caret; ⇧⌘S again or esc stops. The speaker under a reply reads it aloud.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .task(id: locale) {
+            let chosen = locale
+            let loaded = await Task.detached(priority: .utility) { () -> ([(id: String, name: String)], Bool?) in
+                let names = SFSpeechRecognizer.supportedLocales()
+                    .map { (id: $0.identifier, name: Locale.current.localizedString(forIdentifier: $0.identifier) ?? $0.identifier) }
+                    .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                let locale = chosen.isEmpty ? Locale.current : Locale(identifier: chosen)
+                return (names, SFSpeechRecognizer(locale: locale)?.supportsOnDeviceRecognition)
+            }.value
+            languages = loaded.0
+            onDeviceSupported = loaded.1
+        }
+    }
+
+    private var onDeviceNote: String {
+        switch onDeviceSupported {
+        case true?: "This language works on this Mac: what you say doesn't leave it."
+        case false?: "This language is recognized by Apple's servers, so voice input needs a network connection."
+        case nil: "Otherwise Apple's servers recognize it."
+        }
+    }
+}
+
+// MARK: - Edit menu
+
+/// Edit ▸ Start Voice Input (⇧⌘S) and Stop Speaking. (macOS adds its own Start Dictation… to the Edit menu; this
+/// is Vision's, which types into the prompt and can send it.)
+struct VoiceMenuItems: View {
+    @State private var dictation = DictationController.shared
+    @State private var reader = SpeechReader.shared
+
+    var body: some View {
+        Divider()
+        Button(dictation.isActive ? "Stop Voice Input" : "Start Voice Input") { dictation.toggle() }
+            .keyboardShortcut("s", modifiers: [.command, .shift])
+        Button("Stop Speaking") { reader.stop() }
+            .disabled(!reader.isSpeaking)
+    }
+}

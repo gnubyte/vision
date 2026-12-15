@@ -29,6 +29,11 @@ struct VisionMacApp: App {
                 .tint(Theme.accent)
                 .frame(minWidth: 900, minHeight: 560)
                 .task {
+                    // Voice input's `.newChat` target (the menu bar, Siri) opens chats through the model.
+                    DictationController.shared.openNewChat = { [model] in
+                        if model.mode == .automations { model.mode = .chat }
+                        model.select(model.newChat().id)
+                    }
                     if Snapshot.isActive { await Snapshot.drive(model) }
                 }
         }
@@ -181,15 +186,21 @@ struct AppCommands: Commands {
                 .disabled(model.code.activeBuffer == nil)
         }
 
+        // ⇧⌘S: voice input, and stopping a reply being read aloud (DictationViews.swift).
+        CommandGroup(after: .textEditing) { VoiceMenuItems() }
+
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") { model.showSettings = true }
                 .keyboardShortcut(",", modifiers: .command)
         }
 
         CommandMenu("Session") {
-            Button("Stop Turn") { model.stopSelected() }
+            Button("Stop Turn") {
+                model.stopSelected()
+                SpeechReader.shared.stop()
+            }
                 .keyboardShortcut(".", modifiers: .command)
-                .disabled(!(model.selectedSession?.running ?? false))
+                .disabled(!(model.selectedSession?.running ?? false) && !SpeechReader.shared.isSpeaking)
             Button("Stop All Agents") { model.stopAll() }
                 .keyboardShortcut(".", modifiers: [.command, .shift])
                 .disabled(!model.anythingRunning)

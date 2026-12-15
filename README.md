@@ -465,7 +465,8 @@ see on the screen. The separate look at a picture and several of the rules below
 - **Re-request permissions** (0.21). macOS keys Screen Recording, Accessibility and Automation to the app's
   signature, so after reinstalling an ad-hoc-signed build System Settings can show Vision as allowed while the
   new copy is refused. **Settings ▸ Computer ▸ Permissions** (or **Help ▸ Re-request Permissions…**) shows
-  each with a status dot and an **Open System Settings** button, and **Reset & Re-request…** clears Vision's
+  each with a status dot and an **Open System Settings** button — the Microphone and Speech Recognition that
+  voice input uses are listed too, with **Ask Now** until macOS has asked — and **Reset & Re-request…** clears Vision's
   entries with `tccutil`, reopens the app and asks again. If `tccutil` refuses, the alert gives the Terminal
   command to run by hand.
 - **Send while the agent works** (0.21). The composer stays open while a turn runs, and ↩ sends into it: the
@@ -635,6 +636,31 @@ down), the time to the first token, and the whole turn. The token count is the s
 (`usage.completion_tokens`, asked for in the stream where the server supports it); a `~` marks an estimate from
 the text when it reports none. Both are kept in the chat's file. A chat from an older build shows no time rather
 than a wrong one.
+
+### Voice input and reading aloud
+
+**⇧⌘S** — or **Edit ▸ Start Voice Input**, or the microphone beside the composer's **+** — types what you say
+into the prompt at the caret (into any text field that has the focus, in fact; the prompt when nothing does).
+Words appear as they're heard and are corrected in place as the recognizer settles on them, with a space
+before them when you were mid-line. A bar above the prompt pulses while it listens, with a level meter and
+the time; **⇧⌘S** again, **esc** or its **Stop** button stops. It's Apple's speech recognition: on the Mac
+when your language supports it (the bar says when it's Apple's servers instead), in the language picked in
+**Settings ▸ General ▸ Voice** or the system's. Server recognition stops after about a minute, so a long
+dictation is quietly handed to a fresh recognizer at a pause; you don't see the seams. macOS asks for the
+Microphone and Speech Recognition the first time; if either is off, the bar says so with a button into
+System Settings. (macOS's own **Start Dictation…** is still in the Edit menu; Vision's is the one that can
+send.)
+
+Two settings, both off at first, let it send for you: **Send when I stop talking** (after a pause you set,
+one to five seconds) and **Say "send it" to send** — end with "send it" ("send that", or "send" on its own
+after a full stop) and the prompt goes without the command. While the agent works, that goes into its turn
+the way ↩ does.
+
+The speaker under a reply reads it aloud (click again, **⌘.**, or **Edit ▸ Stop Speaking** to stop); it's on
+the reply's right-click menu too, as **Read Aloud**. Code blocks are left out ("code block"), links read as
+their words and bare addresses as "link", and markdown's asterisks and pipes aren't spoken. **Read replies
+aloud** speaks each reply in the chat on screen when its turn ends, at the speed set beside it. Speech stops
+when you send a prompt or start voice input, so the microphone never hears it.
 
 ### Changed files
 

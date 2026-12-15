@@ -75,6 +75,17 @@ enum ComposerPasteboard {
 /// stays greyed out with a screenshot on the clipboard and a dropped file turns into its path.
 final class ComposerTextView: NSTextView {
     var onMedia: ((ComposerMedia) -> Void)?
+    /// Sends the prompt, as Return does: voice input's "send it" and "send when I stop talking" use it.
+    var onSubmit: (() -> Void)?
+
+    /// The prompt that last had the keyboard focus, for voice input when the focus is elsewhere.
+    static weak var lastFocused: ComposerTextView?
+
+    override func becomeFirstResponder() -> Bool {
+        let became = super.becomeFirstResponder()
+        if became { Self.lastFocused = self }
+        return became
+    }
 
     override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
         let own = super.readablePasteboardTypes

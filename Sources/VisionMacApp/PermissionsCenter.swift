@@ -3,11 +3,14 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import CoreServices
+@preconcurrency import AVFoundation
+@preconcurrency import Speech
 import VisionHarnessCore
 
 // MARK: - macOS privacy permissions, and asking for them again
 //
-// macOS keys its privacy grants (Screen Recording, Accessibility, Automation)
+// macOS keys its privacy grants (Screen Recording, Accessibility, Automation,
+// and the Microphone and Speech Recognition that voice input uses)
 // to the app's code signature. A build signed ad hoc gets a new signature every
 // time, so after reinstalling one, System Settings still lists Vision as
 // allowed while the new build is refused — and toggling the switch doesn't
@@ -17,13 +20,14 @@ import VisionHarnessCore
 //
 // Settings ▸ Computer lists each permission with its state and a button into
 // the right pane of System Settings. "Reset & Re-request" runs tccutil for all
-// three, notes that the next launch should ask, and reopens the app; the new
-// process asks for Screen Recording and Accessibility once. If tccutil fails,
-// an alert gives the Terminal command to run by hand.
+// of them, notes that the next launch should ask, and reopens the app; the new
+// process asks for Screen Recording and Accessibility once (the Microphone and
+// Speech Recognition ask the next time voice input starts, or from "Ask Now").
+// If tccutil fails, an alert gives the Terminal command to run by hand.
 
-/// A privacy permission the agent's computer-use tools depend on.
+/// A privacy permission the agent's computer-use tools, or voice input, depend on.
 enum PrivacyPermission: String, CaseIterable, Identifiable, Sendable {
-    case screenRecording, accessibility, automation
+    case screenRecording, accessibility, automation, microphone, speechRecognition
 
     var id: String { rawValue }
 
@@ -32,6 +36,8 @@ enum PrivacyPermission: String, CaseIterable, Identifiable, Sendable {
         case .screenRecording: "Screen Recording"
         case .accessibility: "Accessibility"
         case .automation: "Automation"
+        case .microphone: "Microphone"
+        case .speechRecognition: "Speech Recognition"
         }
     }
 
@@ -40,6 +46,8 @@ enum PrivacyPermission: String, CaseIterable, Identifiable, Sendable {
         case .screenRecording: "Screenshots of the screen and other apps' windows."
         case .accessibility: "Clicking, typing and reading other apps' controls."
         case .automation: "Scripting other apps (Apple Events), such as System Events and Terminal."
+        case .microphone: "Hearing you for voice input (⇧⌘S)."
+        case .speechRecognition: "Turning what you say into text, on this Mac or with Apple's servers."
         }
     }
 
@@ -48,6 +56,8 @@ enum PrivacyPermission: String, CaseIterable, Identifiable, Sendable {
         case .screenRecording: "rectangle.dashed.badge.record"
         case .accessibility: "accessibility"
         case .automation: "gearshape.2"
+        case .microphone: "mic"
+        case .speechRecognition: "waveform"
         }
     }
 
@@ -57,6 +67,8 @@ enum PrivacyPermission: String, CaseIterable, Identifiable, Sendable {
         case .screenRecording: "ScreenCapture"
         case .accessibility: "Accessibility"
         case .automation: "AppleEvents"
+        case .microphone: "Microphone"
+        case .speechRecognition: "SpeechRecognition"
         }
     }
 
@@ -66,8 +78,13 @@ enum PrivacyPermission: String, CaseIterable, Identifiable, Sendable {
         case .screenRecording: "Privacy_ScreenCapture"
         case .accessibility: "Privacy_Accessibility"
         case .automation: "Privacy_Automation"
+        case .microphone: "Privacy_Microphone"
+        case .speechRecognition: "Privacy_SpeechRecognition"
         }
     }
+
+    /// Whether the app can show macOS's own prompt for it now (the others are granted in System Settings).
+    var askableInApp: Bool { self == .microphone || self == .speechRecognition }
 
     /// The pane's address, newest form first; the older form opens it on systems before Ventura.
     var settingsURLs: [URL] {
@@ -128,9 +145,37 @@ final class PermissionsCenter {
                 .screenRecording: CGPreflightScreenCaptureAccess() ? .granted : .denied,
                 .accessibility: AXIsProcessTrusted() ? .granted : .denied,
                 .automation: Self.automationState(),
+                .microphone: Self.state(of: AVCaptureDevice.authorizationStatus(for: .audio)),
+                .speechRecognition: Self.state(of: SFSpeechRecognizer.authorizationStatus()),
             ]
         }.value
         states = read
+    }
+
+    nonisolated static func state(of status: AVAuthorizationStatus) -> PermissionState {
+        switch status {
+        case .authorized: .granted
+        case .denied, .restricted: .denied
+        case .notDetermined: .notDetermined
+        @unknown default: .unknown
+        }
+    }
+
+    nonisolated static func state(of status: SFSpeechRecognizerAuthorizationStatus) -> PermissionState {
+        switch status {
+        case .authorized: .granted
+        case .denied, .restricted: .denied
+        case .notDetermined: .notDetermined
+        @unknown default: .unknown
+        }
+    }
+
+    /// Show macOS's prompt for the Microphone or Speech Recognition (both, as voice input needs both), then read
+    /// the states again.
+    func ask(_ permission: PrivacyPermission) async {
+        guard permission.askableInApp else { return }
+        _ = await DictationController.authorize()
+        await refresh()
     }
 
     /// Automation is granted per target app; System Events (or Finder, which
@@ -313,6 +358,10 @@ struct PermissionsSection: View {
                         Text(permission.detail).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
+                    if permission.askableInApp, state == .notDetermined {
+                        Button("Ask Now") { Task { await center.ask(permission) } }
+                            .controlSize(.small)
+                    }
                     Button("Open System Settings") { PermissionsCenter.openSettings(for: permission) }
                         .controlSize(.small)
                 }
@@ -338,7 +387,7 @@ struct PermissionsSection: View {
         .confirmationDialog("Reset \(AppIdentity.name)'s permissions?", isPresented: $confirmReset) {
             Button("Reset and Reopen") { Task { await center.resetAndRequest() } }
         } message: {
-            Text("Screen Recording, Accessibility and Automation are cleared for \(AppIdentity.name), which then quits and reopens. macOS asks for Screen Recording and Accessibility again right away; Automation asks the next time an app is scripted.")
+            Text("Screen Recording, Accessibility, Automation, the Microphone and Speech Recognition are cleared for \(AppIdentity.name), which then quits and reopens. macOS asks for Screen Recording and Accessibility again right away; Automation asks the next time an app is scripted, and the Microphone and Speech Recognition the next time you use voice input.")
         }
         .alert("Couldn't reset the permissions", isPresented: Binding(
             get: { center.manualCommand != nil }, set: { if !$0 { center.manualCommand = nil } })) {

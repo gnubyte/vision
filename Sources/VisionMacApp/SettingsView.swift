@@ -78,6 +78,8 @@ private struct GeneralSettings: View {
                 }
             }
 
+            VoiceSettingsSection()
+
             Section("How the agent answers") {
                 Picker("Planning", selection: Binding(
                     get: { model.config.turnStyle },

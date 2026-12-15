@@ -1,4 +1,6 @@
 import XCTest
+import AVFoundation
+import Speech
 @testable import VisionMacApp
 
 /// The parts of Settings ▸ Computer ▸ Permissions that don't need macOS to answer: the tccutil commands,
@@ -11,13 +13,35 @@ final class PermissionsCenterTests: XCTestCase {
                        ["reset", "Accessibility", "com.example.app"])
         XCTAssertEqual(PermissionsCenter.tccArguments(.automation, bundleID: "com.example.app"),
                        ["reset", "AppleEvents", "com.example.app"])
+        XCTAssertEqual(PermissionsCenter.tccArguments(.microphone, bundleID: "com.example.app"),
+                       ["reset", "Microphone", "com.example.app"])
+        XCTAssertEqual(PermissionsCenter.tccArguments(.speechRecognition, bundleID: "com.example.app"),
+                       ["reset", "SpeechRecognition", "com.example.app"])
     }
 
-    func testTheManualCommandCoversAllThree() {
+    func testTheManualCommandCoversEveryPermission() {
         XCTAssertEqual(PermissionsCenter.manualResetCommand(bundleID: "com.example.app"),
                        "/usr/bin/tccutil reset ScreenCapture com.example.app && "
                        + "/usr/bin/tccutil reset Accessibility com.example.app && "
-                       + "/usr/bin/tccutil reset AppleEvents com.example.app")
+                       + "/usr/bin/tccutil reset AppleEvents com.example.app && "
+                       + "/usr/bin/tccutil reset Microphone com.example.app && "
+                       + "/usr/bin/tccutil reset SpeechRecognition com.example.app")
+    }
+
+    func testVoiceInputPermissionsCanBeAskedForInTheApp() {
+        XCTAssertTrue(PrivacyPermission.microphone.askableInApp)
+        XCTAssertTrue(PrivacyPermission.speechRecognition.askableInApp)
+        XCTAssertFalse(PrivacyPermission.screenRecording.askableInApp)
+        XCTAssertTrue(PrivacyPermission.microphone.settingsURLs[0].absoluteString.hasSuffix("Privacy_Microphone"))
+        XCTAssertTrue(PrivacyPermission.speechRecognition.settingsURLs[0].absoluteString.hasSuffix("Privacy_SpeechRecognition"))
+        XCTAssertEqual(PermissionsCenter.state(of: AVAuthorizationStatus.denied), .denied)
+        XCTAssertEqual(PermissionsCenter.state(of: SFSpeechRecognizerAuthorizationStatus.notDetermined), .notDetermined)
+    }
+
+    func testTheListeningClockReadsMinutesAndSeconds() {
+        XCTAssertEqual(DictationBar.elapsed(0), "0:00")
+        XCTAssertEqual(DictationBar.elapsed(65.4), "1:05")
+        XCTAssertEqual(DictationBar.elapsed(-3), "0:00")
     }
 
     func testSettingsAddressesTryTheNewPaneThenTheOldOne() {

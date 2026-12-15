@@ -63,6 +63,12 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
        macOS prompts; grants live in System Settings → Privacy & Security. -->
   <key>NSAppleEventsUsageDescription</key>
   <string>Vision lets the agent inspect and control apps you approve — window titles, accessibility trees, and keyboard input — to debug what you are building.</string>
+  <!-- Voice input (⇧⌘S): the microphone, and Apple's speech recognition to
+       turn it into text in the prompt. Without these keys macOS refuses both. -->
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Vision listens while voice input is on (⇧⌘S) and types what you say into the prompt.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Vision turns what you say into text in the prompt — on this Mac when your language allows, otherwise with Apple's speech recognition.</string>
 </dict>
 </plist>
 PLIST

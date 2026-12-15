@@ -101,6 +101,8 @@ struct ChatView: View {
             if recall.isBrowsing, text != recall.shown { recall.end() }
         }
         .onChange(of: session.returnedDraft) { _, _ in takeReturnedDraft() }
+        // "Read replies aloud" (ReadAloud.swift): the chat on screen finished a turn.
+        .onChange(of: session.running) { was, now in if was, !now { SpeechReader.shared.turnEnded(in: session) } }
         // A chip added or taken off changes what the kept draft spells out, even with nothing typed.
         .onChange(of: folders) { _, _ in scheduleDraftSave(draft) }
         .onChange(of: fileLinks) { _, _ in scheduleDraftSave(draft) }
@@ -328,6 +330,8 @@ struct ChatView: View {
             if recall.isBrowsing {
                 recallBar
             }
+            // Voice input (⇧⌘S) listening, or why it couldn't (Dictation.swift).
+            DictationBar()
 
             // The card: the prompt on top, and inside it a row with how it runs and the send button.
             VStack(alignment: .leading, spacing: 4) {
@@ -374,6 +378,8 @@ struct ChatView: View {
     private var controlsRow: some View {
         HStack(spacing: 8) {
             attachMenu
+            DictationMicButton()
+                .disabled(!composerEnabled)
             // The controls scroll rather than truncate when the window is narrow.
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
@@ -480,6 +486,7 @@ struct ChatView: View {
             }
             RoundButton(symbol: session.stopping ? "hourglass" : "stop.fill", fill: .primary, glyph: Theme.canvas) {
                 transport.stopSession(session.id)
+                SpeechReader.shared.stop()
             }
             .disabled(session.stopping)
             .help(session.stopping ? "Stopping…" : "Stop the agent (⌘.)")
@@ -570,6 +577,7 @@ struct ChatView: View {
         let text = ComposerLinks.compose(draft.trimmingCharacters(in: .whitespacesAndNewlines),
                                          links: fileLinks.map(ComposerLink.file))
         guard !text.isEmpty || !attachments.isEmpty || !folders.isEmpty else { return }
+        SpeechReader.shared.stop()
         // Only a prompt that was taken leaves the box: when the model's server is switching (or the agent is
         // busy after all), the chat says so and what was typed — and attached — stays put.
         if session.running {
@@ -741,6 +749,7 @@ struct ComposerField: NSViewRepresentable {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.allowsUndo = true
         (textView as? ComposerTextView)?.onMedia = onMedia
+        (textView as? ComposerTextView)?.onSubmit = onSubmit
         context.coordinator.textView = textView
         return scrollView
     }
@@ -755,6 +764,7 @@ struct ComposerField: NSViewRepresentable {
         if changed { textView.string = text }
         textView.isEditable = isEnabled
         (textView as? ComposerTextView)?.onMedia = onMedia
+        (textView as? ComposerTextView)?.onSubmit = onSubmit
         textView.textColor = isEnabled ? .labelColor : .disabledControlTextColor
         if changed { context.coordinator.reportHeight(textView) }
     }
@@ -922,10 +932,22 @@ private struct MessageRow: View {
                         MaskedChip(summary: summary, categories: masked.categories)
                     }
                     if body_.role == .assistant, !streaming {
-                        ReplyFooter(at: at, stats: body_.stats)
+                        HStack(spacing: 8) {
+                            ReplyFooter(at: at, stats: body_.stats)
+                            ReadAloudButton(text: body_.text)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contextMenu {
+                    if body_.role == .assistant, !streaming {
+                        Button("Read Aloud") { SpeechReader.shared.speak(body_.text) }
+                        Button("Copy Reply") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(body_.text, forType: .string)
+                        }
+                    }
+                }
                 .background(background)
                 .foregroundStyle(foreground)
             }
