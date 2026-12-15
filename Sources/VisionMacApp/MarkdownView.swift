@@ -35,6 +35,8 @@ final class MarkdownParsePacer {
 
     /// The newest text seen (a parse already waiting picks it up when it runs).
     var latest = ""
+    /// The text the blocks on screen were parsed from.
+    var parsed = ""
     /// A parse is scheduled or running.
     var pending = false
     var lastParsedAt = Date.distantPast
@@ -65,7 +67,9 @@ private struct MarkdownBody: View {
     var body: some View {
         MarkdownBlocks(blocks: shown, liveTail: live)
             .equatable()
-            .onAppear { if live, !liveParsed { showNow(source) } }
+            // Back on screen mid-stream (a lazy row scrolled away cancels its parse): catch up with the text now
+            // rather than show the old blocks until the next chunk, which may be a while.
+            .onAppear { if live, !liveParsed || pacer.parsed != source { showNow(source) } }
             .onChange(of: source) { _, text in if live { schedule(text) } }
             .onChange(of: live) { _, isLive in
                 if isLive { showNow(source) } else { pacer.cancel() }
@@ -84,6 +88,7 @@ private struct MarkdownBody: View {
         liveBlocks = Markdown.parse(text)
         liveParsed = true
         pacer.latest = text
+        pacer.parsed = text
         pacer.lastParsedAt = Date()
     }
 
@@ -101,6 +106,7 @@ private struct MarkdownBody: View {
             guard generation == pacer.generation else { return }
             liveBlocks = blocks
             liveParsed = true
+            pacer.parsed = text
             pacer.lastParsedAt = Date()
             pacer.pending = false
             // More text came while that parse ran: it gets its turn (the stream may have paused, sending no more).

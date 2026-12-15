@@ -172,6 +172,10 @@ private struct TranscriptView: View {
                 if scroll.atBottom { scrollToEnd(proxy, animated: true) }
             }
             .onChange(of: Self.lastEntryLength(entries)) { _, _ in follow(proxy) }
+            // The end of a reply (its last text parsed, its footer) and of a turn (the working row going, the
+            // footer coming) grow the bottom without a new chunk: follow that too.
+            .onChange(of: streamingID) { _, _ in follow(proxy) }
+            .onChange(of: running) { _, _ in follow(proxy) }
             .onChange(of: session.id) { _, _ in
                 scroll.atBottom = true
                 follower.reset()
@@ -433,7 +437,11 @@ private struct ChatComposer: View {
     var body: some View {
         composer
         .onChange(of: draft) { _, text in
-            guard text.hasPrefix("/"), slashSkillsRevision != transport.skillsRevision || slashSkills.isEmpty else { return }
+            // A bare "/" starts a command: the list is looked up again then (the cache answers at once while it is
+            // fresh), so a skill added since shows up.
+            let starting = text == "/"
+            guard text.hasPrefix("/"),
+                  starting || slashSkillsRevision != transport.skillsRevision || slashSkills.isEmpty else { return }
             slashSkillsRevision = transport.skillsRevision
             loadSlashSkills()
         }
@@ -482,6 +490,9 @@ private struct ChatComposer: View {
             attachments = attachmentStash[newID] ?? []
             folders = folderStash[newID] ?? []
             fileLinks = fileLinkStash[newID] ?? []
+            // The other chat may be in another project, with other skills.
+            slashSkills = []
+            slashSkillsRevision = -1
             let saved = ComposerLinks.restore(transport.savedDraft(newID), chips: chipLinks)
             draft = saved
             restoredDraft = !saved.isEmpty
@@ -976,25 +987,36 @@ enum SlashSkillCache {
         let sources: Int
     }
 
-    private static var entries: [Key: [Skill]] = [:]
+    private struct Entry {
+        let skills: [Skill]
+        let loadedAt: Date
+    }
+
+    private static var entries: [Key: Entry] = [:]
+
+    /// How long a list stays good. The revision only moves for changes made in the app; a skill added on disk (by
+    /// the agent's own tools, another editor, a `git pull`) shows up once the list is this old.
+    static let lifetime: TimeInterval = 30
 
     private static func key(_ project: URL?, _ revision: Int, _ sources: SkillSources) -> Key {
         Key(project: project?.standardizedFileURL.path, revision: revision, sources: Int(sources.rawValue))
     }
 
-    static func cached(project: URL?, revision: Int, sources: SkillSources) -> [Skill]? {
-        entries[key(project, revision, sources)]
+    static func cached(project: URL?, revision: Int, sources: SkillSources, now: Date = Date()) -> [Skill]? {
+        guard let entry = entries[key(project, revision, sources)],
+              now.timeIntervalSince(entry.loadedAt) < lifetime else { return nil }
+        return entry.skills
     }
 
     static func load(project: URL?, revision: Int, sources: SkillSources, locations: SkillLocations) async -> [Skill] {
+        if let hit = cached(project: project, revision: revision, sources: sources) { return hit }
         let key = key(project, revision, sources)
-        if let hit = entries[key] { return hit }
         let skills = await Task.detached(priority: .userInitiated) {
             SkillCatalog.loadAll(project: project, locations: locations, sources: sources)
         }.value
         // An older revision's lists are stale for good.
         entries = entries.filter { $0.key.revision == revision }
-        entries[key] = skills
+        entries[key] = Entry(skills: skills, loadedAt: Date())
         return skills
     }
 }
@@ -1174,6 +1196,7 @@ private struct EntryRow: View, Equatable {
             // (One view, so the transcript's spacing goes above the row and not between its parts.)
             VStack(alignment: .leading, spacing: 10) {
                 MessageRow(body: body, at: entry.at, streaming: isStreaming, masked: masked)
+                    .equatable()
                 // A turn that ended in an error leaves the way back right under it, instead of a prompt to retype.
                 if body.role == .error, let prompt = retryPrompt {
                     HStack(spacing: 8) {
@@ -1294,6 +1317,7 @@ private struct MessageRow: View, Equatable {
                     if body_.role == .assistant, !streaming {
                         HStack(spacing: 8) {
                             ReplyFooter(at: at, stats: body_.stats)
+                                .equatable()
                             ReadAloudButton(text: body_.text)
                         }
                     }
@@ -1342,7 +1366,7 @@ private struct MessageRow: View, Equatable {
                           ? "The agent is in the middle of a step. It reads this before its next one; if it stops first, the message comes back to the box."
                           : "The agent read this mid-task, after the step it was on.")
             }
-            MessageStamp(at: at)
+            MessageStamp(at: at).equatable()
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, 56)
@@ -2392,8 +2416,10 @@ private struct ThinkingRow: View {
                 }
                 .font(.callout)
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                // A retry's line wraps, as it always did: cut in the middle it lost the countdown and the attempt.
+                .lineLimit(session.retry == nil ? 1 : nil)
                 .truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: session.retry != nil)
                 Spacer()
             }
             .frame(minHeight: 20)

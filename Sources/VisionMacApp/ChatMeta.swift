@@ -53,7 +53,7 @@ struct ReplyFooter: View, Equatable {
 
     var body: some View {
         HStack(spacing: 6) {
-            MessageStamp(at: at)
+            MessageStamp(at: at).equatable()
             if let stats {
                 if TranscriptStamp.known(at) != nil {
                     Text("·").font(Theme.stampFont).foregroundStyle(.tertiary)

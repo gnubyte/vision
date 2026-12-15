@@ -191,8 +191,9 @@ private struct ToolFrameThumbnail: View {
             }
             let data = data
             // Enough pixels for the height on a Retina screen, and for a wide frame's width.
+            // (A picture ImageIO can't thumbnail is decoded whole, as the strip always did, rather than never.)
             let decoded = await Task.detached(priority: .utility) {
-                ImageThumbnails.image(from: data, maxEdge: 600)
+                ImageThumbnails.image(from: data, maxEdge: 600) ?? NSImage(data: data)
             }.value
             guard !Task.isCancelled, let decoded else { return }
             ToolThumbnailCache.insert(decoded, for: key)

@@ -196,5 +196,8 @@ final class ChatResponsivenessTests: XCTestCase {
         let loaded = await SlashSkillCache.load(project: nil, revision: 9_999, sources: .all, locations: locations)
         XCTAssertEqual(SlashSkillCache.cached(project: nil, revision: 9_999, sources: .all), loaded)
         XCTAssertNil(SlashSkillCache.cached(project: nil, revision: 10_000, sources: .all))
+        // Skills added on disk outside the app don't move the revision: a list that old is read again.
+        XCTAssertNil(SlashSkillCache.cached(project: nil, revision: 9_999, sources: .all,
+                                            now: Date().addingTimeInterval(SlashSkillCache.lifetime + 1)))
     }
 }
