@@ -97,10 +97,8 @@ extension HarnessMemory {
         try? data.write(to: timelineFile, options: .atomic)
     }
 
-    /// Note when (and from which chat) a line was saved.
-    func recordTimeline(file: URL, line: String, at date: Date, source: MemorySource?) {
-        Self.timelineLock.lock()
-        defer { Self.timelineLock.unlock() }
+    /// Note when (and from which chat) a line was saved. The caller holds `timelineLock`.
+    func appendTimelineRecord(file: URL, line: String, at date: Date, source: MemorySource?) {
         var records = readTimelineRecords()
         records.append(MemoryTimelineRecord(file: file.lastPathComponent, line: line, at: date, source: source))
         writeTimelineRecords(records)

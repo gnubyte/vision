@@ -23,7 +23,10 @@ extension AppTransport {
         guard let ref = vm.worktree, ref.autoMerge == true else { return }
         let git = worktrees
         let title = vm.title
-        Task { [weak self] in
+        let previous = autoMergeChain
+        autoMergeChain = Task { [weak self] in
+            // One merge at a time: two chats of one repo finishing together would race on its index.
+            await previous?.value
             let result = await Task.detached(priority: .utility) { await git.autoMerge(ref, title: title) }.value
             guard let self else { return }
             if let text = result.notice(for: ref) {

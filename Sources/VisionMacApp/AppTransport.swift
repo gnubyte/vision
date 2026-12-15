@@ -77,6 +77,8 @@ public final class AppTransport {
     @ObservationIgnored private var gitSyncDeclined: Set<String> = []
     /// Each chat's unfinished `/goal` progress on disk (see `GoalCheckpoint`).
     @ObservationIgnored let goalCheckpoints: GoalCheckpointStore
+    /// The auto-merge running now: merges go one at a time, since worktree chats share their main checkout.
+    @ObservationIgnored var autoMergeChain: Task<Void, Never>?
     /// Chats whose titles the user set by hand — auto-naming never overrides.
     @ObservationIgnored private var userRenamed: Set<String> = []
     /// Chats the harness has already auto-named (it names once, not every turn).
@@ -466,6 +468,8 @@ public final class AppTransport {
         systemPrompts[id] = nil
         log.delete(id)
         sessions.removeAll { $0.id == id }
+        // Its unfinished goal goes with it (a goal stopped by the cancel above sees the chat gone and doesn't re-save).
+        goalCheckpoints.remove(id)
         // Tasks that used this chat start a fresh one next time.
         queue.detachSession(id)
         if selectedID == id {
@@ -2235,7 +2239,9 @@ public final class AppTransport {
             if let goal {
                 finished = try await runGoal(vm, goal: goal, resuming: resumingGoal) == .complete
             } else {
-                _ = try await turn(vm, modelText: modelText ?? text, displayText: text, attachments: attachments)
+                let result = try await turn(vm, modelText: modelText ?? text, displayText: text, attachments: attachments)
+                // Cut off by the step limit: mid-work, whatever it said — not finished.
+                finished = !result.hitIterationLimit
             }
             // The engine run ended: validate what happened. Only a turn that
             // got as far as executing validates; a stopped one is closed out.
@@ -2247,7 +2253,9 @@ public final class AppTransport {
                 phasesPlanFromProse(vm)
                 phasesValidate(vm, result: nil)
             }
-            if finished { autoMergeAfterTurn(vm) }
+            // Only work that finished merges by itself: a goal the model declared complete, or a turn that passed
+            // validation (a resumed goal may carry an earlier turn's phase card, so its verdict is the goal's own).
+            if finished, goal != nil || vm.turnPhase?.lastValidationFailure == nil { autoMergeAfterTurn(vm) }
         } catch is CancellationError {
             endedByItself = false
             phasesAbandon(vm, reason: "Stopped before finishing.", completed: false)

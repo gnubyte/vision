@@ -95,6 +95,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated {
             ConversationLog.shared.flush(wait: true)
             Snapshot.cleanUp()
+            // "Reset & Re-request" is quitting to reopen: start the copy that asks again.
+            PermissionsCenter.relaunchIfPending()
         }
     }
 }

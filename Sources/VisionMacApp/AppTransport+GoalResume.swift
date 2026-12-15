@@ -53,7 +53,8 @@ extension AppTransport {
     /// Otherwise it stays, marked with how the run ended, for `/goal-resume`.
     func goalCheckpointEnd(_ vm: SessionVM, _ checkpoint: GoalCheckpoint,
                            _ end: (status: GoalCheckpoint.Status, reason: String?)?) {
-        guard let end else {
+        // Deleted while the goal ran: nothing to come back to.
+        guard let end, sessions.contains(where: { $0 === vm }) else {
             vm.goalCheckpoint = nil
             goalCheckpoints.remove(vm.id)
             return

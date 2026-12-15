@@ -115,6 +115,9 @@ public struct HarnessMemory: Sendable {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return memoryFile }
         let target = durable ? memoryFile : dailyFile(date)
+        // The same lock as the timeline's edits and deletes, so an edit can't write over a line saved meanwhile.
+        Self.timelineLock.lock()
+        defer { Self.timelineLock.unlock() }
         var body = (try? String(contentsOf: target, encoding: .utf8)) ?? ""
         let entry = "- [\(Self.dayStamp(date))] \(clean.replacingOccurrences(of: "\n", with: " "))"
         if body.isEmpty {
@@ -125,7 +128,7 @@ public struct HarnessMemory: Sendable {
             body += entry + "\n"
         }
         try? body.write(to: target, atomically: true, encoding: .utf8)
-        recordTimeline(file: target, line: entry, at: date, source: source)
+        appendTimelineRecord(file: target, line: entry, at: date, source: source)
         return target
     }
 

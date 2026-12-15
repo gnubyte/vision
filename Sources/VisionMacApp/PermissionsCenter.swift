@@ -202,14 +202,24 @@ final class PermissionsCenter {
             relaunchByHand = true
             return
         }
-        let reopened = await Task.detached(priority: .userInitiated) {
-            Self.launchDetached("/bin/sh", ["-c", "sleep 0.7; /usr/bin/open -n \"$0\"", bundlePath])
-        }.value
-        guard reopened else {
-            relaunchByHand = true
-            return
-        }
+        // The relauncher starts only once the quit is certain (`relaunchIfPending`, from applicationWillTerminate):
+        // a quit called off over unsaved editor changes must not leave a second copy running beside this one.
+        Self.pendingRelaunchPath = bundlePath
         NSApp.terminate(nil)
+        // Still here: the quit was called off.
+        Self.pendingRelaunchPath = nil
+        relaunchByHand = true
+    }
+
+    /// The app to reopen once this one has quit, set by `resetAndRequest` just before it quits.
+    static var pendingRelaunchPath: String?
+
+    /// The app is quitting: start the relauncher a reset asked for. Returns whether it started.
+    @discardableResult
+    static func relaunchIfPending() -> Bool {
+        guard let bundlePath = pendingRelaunchPath else { return false }
+        pendingRelaunchPath = nil
+        return launchDetached("/bin/sh", ["-c", "sleep 0.7; /usr/bin/open -n \"$0\"", bundlePath])
     }
 
     /// At launch: if the last run reset the permissions, ask for them once now.
