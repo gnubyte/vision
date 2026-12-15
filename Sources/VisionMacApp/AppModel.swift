@@ -421,7 +421,10 @@ final class AppModel {
             config.touchProject(url.path)
         }
         transport.adoptProject(url, additional: additionalProjects)
-        code.open(root: url)
+        // The file tree, editors and terminals follow only while code mode is on screen: re-rooting them closes
+        // every editor and ends every terminal (a dev server included), which a click on a chat from another
+        // project in the sidebar must not do. Code mode catches up with the project when it is shown.
+        if mode == .code { code.open(root: url) }
 
         guard activateSession else { return }
         // Return to this project's most recent chat rather than piling up
@@ -651,6 +654,8 @@ final class AppModel {
 
     private func modeChanged(from old: WorkspaceMode) {
         guard old != mode else { return }
+        // Code mode shows the project's files: catch up with a project opened while it wasn't on screen.
+        if mode == .code, let project, code.root != project { code.open(root: project) }
         if mode == .agent {
             lastChatID = transport.selected.flatMap { $0.isAgent ? nil : $0.id } ?? lastChatID
             enterAgentMode()

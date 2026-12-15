@@ -197,6 +197,37 @@ final class ShellResponsivenessTests: XCTestCase {
         XCTAssertEqual(again.loadItems("s").map(\.text), ["hi", "hello"])
     }
 
+    // MARK: Moving between projects
+
+    func testAProjectSeenBeforeComesBackAtOnceAndIsCheckedAgainInTheBackground() async throws {
+        let transport = try transport()
+        let one = root.appendingPathComponent("one", isDirectory: true)
+        let two = root.appendingPathComponent("two", isDirectory: true)
+        for folder in [one, two] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let agents = one.appendingPathComponent("AGENTS.md")
+        try "first rules".write(to: agents, atomically: true, encoding: .utf8)
+        transport.adoptProject(one)
+        XCTAssertTrue(transport.projectContext?.instructions.contains { $0.text.contains("first rules") } ?? false)
+        transport.adoptProject(two)
+        XCTAssertEqual(transport.projectContext?.root, two)
+        try "second rules".write(to: agents, atomically: true, encoding: .utf8)
+        transport.adoptProject(one)
+        XCTAssertEqual(transport.projectContext?.root, one, "the folder is the project at once")
+        try await waitUntil { transport.projectContext?.instructions.contains { $0.text.contains("second rules") } ?? false }
+    }
+
+    func testReloadProjectContextReadsTheFilesAgainAtOnce() throws {
+        let transport = try transport()
+        let one = root.appendingPathComponent("one", isDirectory: true)
+        try FileManager.default.createDirectory(at: one, withIntermediateDirectories: true)
+        let agents = one.appendingPathComponent("AGENTS.md")
+        try "first rules".write(to: agents, atomically: true, encoding: .utf8)
+        transport.adoptProject(one)
+        try "second rules".write(to: agents, atomically: true, encoding: .utf8)
+        transport.refreshProjectContext()
+        XCTAssertTrue(transport.projectContext?.instructions.contains { $0.text.contains("second rules") } ?? false)
+    }
+
     private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() {

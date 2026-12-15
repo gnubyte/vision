@@ -408,11 +408,42 @@ public final class AppTransport {
     /// Empty in single-folder sessions.
     @ObservationIgnored private var additionalRoots: [URL] = []
 
+    /// What a project folder contributes, as read from disk.
+    struct LoadedProject: Sendable, Equatable {
+        let context: ProjectContext
+        let plugins: [PluginManifest]
+        let errors: [String]
+
+        static func == (a: LoadedProject, b: LoadedProject) -> Bool {
+            a.context.root == b.context.root && a.context.additionalRoots == b.context.additionalRoots
+                && a.context.instructions == b.context.instructions && a.context.skills == b.context.skills
+                && a.plugins == b.plugins && a.errors == b.errors
+        }
+
+        nonisolated static func load(_ url: URL, extras: [URL]) -> LoadedProject {
+            let plugins = PluginLoader.load(project: url)
+            return LoadedProject(context: ProjectContext.load(root: url, additionalRoots: extras),
+                                 plugins: plugins.plugins, errors: plugins.errors)
+        }
+    }
+
+    /// Each project folder (with its extra folders) as last read, so moving between chats of two projects doesn't
+    /// read their instructions, skills and plugins again on every click. A cached one is used at once and checked
+    /// again in the background.
+    @ObservationIgnored private var loadedProjects: [String: LoadedProject] = [:]
+    /// Bumped on every adoption, so a background check finishing late can't overwrite a newer project.
+    @ObservationIgnored private var adoptionGeneration = 0
+
+    private static func projectKey(_ url: URL, _ extras: [URL]) -> String {
+        ([url] + extras).map(\.standardizedFileURL.path).joined(separator: "\n")
+    }
+
     /// Adopt a project folder: reload its plugins, instructions, and skills.
     /// `additional` are extra folders the agent also works in (multi-folder
     /// sessions): their instruction files load too, and their paths become
-    /// part of the permission boundary.
-    public func adoptProject(_ url: URL?, additional: [URL] = []) {
+    /// part of the permission boundary. `fresh` reads everything from disk again (Reload Project Context).
+    public func adoptProject(_ url: URL?, additional: [URL] = [], fresh: Bool = false) {
+        adoptionGeneration += 1
         guard let url else {
             projectContext = nil
             additionalRoots = []
@@ -421,19 +452,44 @@ public final class AppTransport {
             return
         }
         let extras = additional.filter { $0.standardizedFileURL != url.standardizedFileURL }
+        let key = Self.projectKey(url, extras)
+        if !fresh, let cached = loadedProjects[key] {
+            apply(cached, extras: extras)
+            // Check it again off the main thread; a change (an instruction file edited) applies when it's read.
+            let generation = adoptionGeneration
+            Task { [weak self] in
+                let loaded = await Task.detached(priority: .utility) { LoadedProject.load(url, extras: extras) }.value
+                guard let self else { return }
+                if loaded != self.loadedProjects[key] { self.loadedProjects[key] = loaded }
+                guard generation == self.adoptionGeneration, loaded != cached else { return }
+                self.apply(loaded, extras: extras, changed: true)
+            }
+        } else {
+            let loaded = LoadedProject.load(url, extras: extras)
+            loadedProjects[key] = loaded
+            apply(loaded, extras: extras, changed: fresh)
+        }
+    }
+
+    /// Make `loaded` the current project's. Engines are made again only when what they were built from changed:
+    /// the project's extra folders and plugin tools go into every chat's engine, but a chat's own project
+    /// instructions are its own whichever project is open, so moving between projects alone rebuilds nothing.
+    private func apply(_ loaded: LoadedProject, extras: [URL], changed: Bool = false) {
+        let rebuild = changed || extras != additionalRoots || loaded.plugins != plugins
         additionalRoots = extras
-        projectContext = ProjectContext.load(root: url, additionalRoots: extras)
-        let loaded = PluginLoader.load(project: url)
-        plugins = loaded.plugins
-        pluginErrors = loaded.errors
-        // Sessions pick the new context up on their next turn.
-        engines.removeAll()
-        systemPrompts.removeAll()
+        projectContext = loaded.context
+        if plugins != loaded.plugins { plugins = loaded.plugins }
+        if pluginErrors != loaded.errors { pluginErrors = loaded.errors }
+        if rebuild {
+            // Sessions pick the new context up on their next turn.
+            engines.removeAll()
+            systemPrompts.removeAll()
+        }
     }
 
     /// Re-read instructions, skills, and plugins from disk.
     public func refreshProjectContext() {
-        adoptProject(projectContext?.root, additional: additionalRoots)
+        adoptProject(projectContext?.root, additional: additionalRoots, fresh: true)
     }
 
     // MARK: - Sessions
