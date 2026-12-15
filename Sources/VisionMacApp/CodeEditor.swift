@@ -215,7 +215,7 @@ struct CodeEditorView: NSViewRepresentable {
             let location = min(selection.location, length)
             textView.setSelectedRange(NSRange(location: location, length: min(selection.length, length - location)))
             restoreScroll(topCharacter: min(next.viewTopCharacter, length))
-            publishCaret()
+            scheduleCaret()
         }
 
         /// The buffer took new text from outside the editor (the agent, a reload from disk). Replace only the span
@@ -249,7 +249,7 @@ struct CodeEditorView: NSViewRepresentable {
             // Its actions describe the text as it was.
             buffer.undoManager.removeAllActions()
             scrollView?.verticalRulerView?.needsDisplay = true
-            publishCaret()
+            scheduleCaret()
         }
 
         /// Fit the text view to the clip view for the wrapping mode (on a mode or font change, and when the pane
@@ -344,6 +344,11 @@ struct CodeEditorView: NSViewRepresentable {
         /// The caret moved (typing, a click, the arrow keys): the status bar's "Ln, Col" follows, once per run-loop
         /// turn, from the line index rather than a walk of the document.
         func textViewDidChangeSelection(_ notification: Notification) {
+            scheduleCaret()
+        }
+
+        /// (Never written during a SwiftUI update: the caret is observed state.)
+        private func scheduleCaret() {
             guard !caretScheduled else { return }
             caretScheduled = true
             DispatchQueue.main.async { [weak self] in
