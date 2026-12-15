@@ -94,6 +94,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ConversationLog.shared.flush(wait: true)
             Snapshot.cleanUp()
         }
+        // Drafts and the prompt ledger are written on queues of their own; let the last writes land.
+        AppTransport.waitForDraftWrites()
+        PromptHistoryStore.waitForWrites()
     }
 }
 

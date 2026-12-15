@@ -3310,7 +3310,12 @@ public final class AppTransport {
     public func saveDraft(_ sessionID: String, _ text: String) {
         let url = draftsDirectory.appendingPathComponent("\(sessionID).txt")
         let directory = draftsDirectory
-        draftsInFlight[sessionID] = text
+        // Numbered, so a write that lands only forgets the in-memory copy when nothing newer was asked for since
+        // (the same text saved twice around a different one would otherwise be forgotten while the middle write
+        // is still the one on disk).
+        draftGeneration &+= 1
+        let generation = draftGeneration
+        draftsInFlight[sessionID] = (text, generation)
         Self.draftIO.async { [weak self] in
             var failure: String?
             if text.isEmpty {
@@ -3325,22 +3330,28 @@ public final class AppTransport {
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.draftsInFlight[sessionID] == text { self.draftsInFlight[sessionID] = nil }
+                if self.draftsInFlight[sessionID]?.generation == generation { self.draftsInFlight[sessionID] = nil }
                 if let failure { self.reportSaveFailure("your unsent draft", failure) }
             }
         }
     }
 
     public func savedDraft(_ sessionID: String) -> String {
-        if let unwritten = draftsInFlight[sessionID] { return unwritten }
+        if let unwritten = draftsInFlight[sessionID] { return unwritten.text }
         let url = draftsDirectory.appendingPathComponent("\(sessionID).txt")
         return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
     }
 
     /// Drafts handed to the writer and not yet on disk, by chat.
-    @ObservationIgnored private var draftsInFlight: [String: String] = [:]
+    @ObservationIgnored private var draftsInFlight: [String: (text: String, generation: UInt64)] = [:]
+    @ObservationIgnored private var draftGeneration: UInt64 = 0
     /// Where draft files are written, one at a time.
-    private static let draftIO = DispatchQueue(label: "vision.drafts.io", qos: .utility)
+    private nonisolated static let draftIO = DispatchQueue(label: "vision.drafts.io", qos: .utility)
+
+    /// Wait until every draft handed to the writer is on disk (the app quitting: the last autosave must not be lost).
+    public nonisolated static func waitForDraftWrites() {
+        draftIO.sync {}
+    }
 
     public func clearDraft(_ sessionID: String) {
         saveDraft(sessionID, "")

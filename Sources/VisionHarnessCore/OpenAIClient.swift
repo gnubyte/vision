@@ -205,6 +205,9 @@ public struct OpenAIClient: LLMClient {
                 allAnswered = false
                 continue
             }
+            // A server error (a box swapping or loading its model answers 502/503 for a while) says nothing about
+            // what the server is: don't remember it as not SGLang.
+            if let http = response as? HTTPURLResponse, http.statusCode >= 500 { allAnswered = false }
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
             if let v = obj["context_len"] as? Int, v > 0 { return v }
