@@ -353,9 +353,11 @@ struct GuardianSettings: View {
     /// that aren't regular or are too big aren't read.
     nonisolated static func projectFiles(in project: URL) -> [String: String] {
         var files: [String: String] = [:]
-        let root = project.path
+        // From the resolved folder, so the paths the enumerator hands back start with it (/var vs /private/var).
+        let base = project.resolvingSymlinksInPath()
+        let root = base.path
         guard let enumerator = FileManager.default.enumerator(
-            at: project, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]) else { return files }
+            at: base, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]) else { return files }
         while let next = enumerator.nextObject() {
             guard let url = next as? URL else { continue }
             let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
@@ -366,7 +368,9 @@ struct GuardianSettings: View {
             guard values?.isRegularFile == true, (values?.fileSize ?? 0) < maxUploadBytes,
                   let text = try? String(contentsOf: url, encoding: .utf8),
                   text.utf8.count < maxUploadBytes else { continue }
-            files[String(url.path.dropFirst(root.count + 1))] = text
+            let path = url.path.hasPrefix(root + "/") ? url.path : url.resolvingSymlinksInPath().path
+            guard path.hasPrefix(root + "/") else { continue }
+            files[String(path.dropFirst(root.count + 1))] = text
             if files.count >= maxUploadFiles { break }
         }
         return files

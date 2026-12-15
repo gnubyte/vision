@@ -22,7 +22,12 @@ struct ArchivedChat: Identifiable, Hashable, Sendable {
 @MainActor
 @Observable
 public final class ChatArchive {
-    private(set) var chats: [ArchivedChat] = []
+    private(set) var chats: [ArchivedChat] = [] {
+        didSet { edits &+= 1 }
+    }
+    /// Bumped on every change to `chats`, so a scan that finishes after an archive or restore doesn't overwrite it
+    /// with what the folder held before.
+    @ObservationIgnored private var edits = 0
     let directory: URL
 
     /// The parts of a chat file the archive reads. `items` stays a raw value
@@ -59,10 +64,13 @@ public final class ChatArchive {
 
     /// Read the index afresh. Off the main thread: an archive can get big.
     func reload() {
-        let directory = directory
+        let directory = directory, started = edits
         Task.detached(priority: .utility) {
             let chats = Self.scan(directory)
-            await MainActor.run { self.chats = chats }
+            await MainActor.run {
+                // Changed meanwhile: read the folder again rather than lose the change.
+                if self.edits == started { self.chats = chats } else { self.reload() }
+            }
         }
     }
 
