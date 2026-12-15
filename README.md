@@ -424,6 +424,29 @@ see on the screen. The separate look at a picture and several of the rules below
 
 ### Since 0.21
 
+- **Pick a goal back up** (0.21). A `/goal` saves its progress after every round — the rounds done, its
+  plan's steps and which are ticked off, and the end of its last reply — so stopping it by accident, a
+  block, an error, quitting or a crash doesn't lose the thread. **`/goal-resume`** (or **Resume Goal** on the
+  banner above the composer and in the plan panel) restarts it with a prompt that tells the model what was
+  already done and where it said it was, and the round count carries on. The checkpoint goes when the goal
+  completes; the banner's ✕ forgets it. (One small file per chat in `goals/` under app support.)
+- **Memory timeline** (0.21). **Memory & Skills ▸ Timeline** shows every memory the harness has saved,
+  newest first and grouped by day, with the time it was saved and the chat it came from (click to open it).
+  Search it, edit a line, or delete it — the change lands in `MEMORY.md` or the day's log, which is what the
+  model reads, and their text is otherwise untouched. Memories from before the timeline still show, dated by
+  their `[YYYY-MM-DD]` stamp or their log's name, or as undated.
+- **Auto-merge a worktree chat** (0.21). The worktree bar above the composer has an **Auto-merge** checkbox
+  (per chat, off by default). With it on, every turn or goal that finishes merges the branch's commits into
+  the branch it was cut from — a fast-forward when it can, a merge commit when the base has moved on — and
+  says so in the chat. The same rules as **Finish…** hold: the main checkout must be on that branch and
+  clean, and a conflict is aborted with the files named, leaving the base unchanged. Uncommitted edits wait
+  for a commit; untracked build output doesn't hold it up. It never forces and never pushes.
+- **Re-request permissions** (0.21). macOS keys Screen Recording, Accessibility and Automation to the app's
+  signature, so after reinstalling an ad-hoc-signed build System Settings can show Vision as allowed while the
+  new copy is refused. **Settings ▸ Computer ▸ Permissions** (or **Help ▸ Re-request Permissions…**) shows
+  each with a status dot and an **Open System Settings** button, and **Reset & Re-request…** clears Vision's
+  entries with `tccutil`, reopens the app and asks again. If `tccutil` refuses, the alert gives the Terminal
+  command to run by hand.
 - **Send while the agent works** (0.21). The composer stays open while a turn runs, and ↩ sends into it: the
   agent reads the message at its next step — after every tool call of the step it is on has its answer — and
   takes it as the user changing course. The bubble stays at the bottom with "Sent while working — read at the
@@ -603,6 +626,7 @@ behind it.
 | Command | What it does |
 |---|---|
 | `/goal <task>` | Works on the task round after round until the model ends a reply with `GOAL_COMPLETE` (or `GOAL_BLOCKED: …` when it needs you). The goal is restated every round so it survives compaction. There is no round cap. ⌘. stops it, and the completion notice reports the elapsed time. |
+| `/goal-resume` | Picks the chat's last unfinished goal back up — after a Stop, a block, an error, a quit or a crash — telling the model which rounds and steps were already done. |
 | `/queue` | Starts the task queue. It works queued tasks one at a time, unattended. Tasks take attachments and long prompts (the panel's **+** opens a roomy editor). |
 | `/compact [focus]` | Summarizes the conversation now, keeping a short recent tail. Earlier messages stay visible above the divider; the model carries the summary, and its key facts go to harness memory. |
 | `/git-sync on\|off` | Whether this chat keeps its branch synced with origin before turns. |
@@ -610,6 +634,7 @@ behind it.
 | `/context` | Window size, usage, and where the figure came from. |
 | `/swap [model]` | Lists the Spark's models, or switches what it serves. |
 | `/goal <task>` | Works on the task round after round until the model ends a reply with `GOAL_COMPLETE` (or `GOAL_BLOCKED: …` when it needs you). The goal is restated every round so it survives compaction. There is no round cap. ⌘. stops it. |
+| `/goal-resume` | Picks the last unfinished goal back up where it left off. |
 | `/queue` | Starts the task queue. It works queued tasks one at a time, unattended. |
 | `/compact [focus]` | Summarizes the conversation now, keeping a short recent tail. Earlier messages stay visible above the divider; the model carries the summary. |
 | `/think off\|low\|medium\|high\|max\|default` | Thinking level for this chat. |
@@ -633,6 +658,10 @@ and uncommitted files. **Finish…** commits what's left if you say so, merges i
 deletes the worktree and branch, and archives the chat. It refuses rather than guesses: the main checkout
 must be on that branch with no uncommitted changes, and a conflicting merge is aborted, leaving the base
 unchanged. Git sync skips worktree chats, so their branches stay local.
+
+Tick **Auto-merge** on the bar and every turn or goal that finishes merges the branch into its base by
+itself — fast-forward when possible, otherwise a merge commit — under the same rules; a conflict is aborted
+and reported in the chat. Nothing is forced or pushed.
 
 **+ ▸ Add Folder to This Chat…** (⌘⇧O) lets one chat work across another folder: its instruction files
 load and it's inside the permission boundary, for that chat only.
@@ -725,6 +754,8 @@ it as deployment truth.
 `MEMORY.md` for durable facts plus a daily log. The model contributes with `save_memory`, and every
 compaction folds the summary's *Key facts* section in. Edit both in **Session ▸ Memory & Skills…**
 (⇧⌘M) ▸ Harness memory.
+**Timeline** lists every saved memory newest first, by day, with when it was saved and which chat saved it
+(kept beside the logs in `memory/timeline.json`), searchable, each editable or deletable.
 `VISION.md` · `MEMORY.md` · `memory/YYYY-MM-DD.md`
 
 A chat without a project reads the same files from your home folder instead (`~/AGENTS.md`,

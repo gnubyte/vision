@@ -98,9 +98,15 @@ struct PlanPanel: View {
             section("Goal") {
                 card {
                     VStack(alignment: .leading, spacing: 4) {
-                        Label("Not finished — send /goal to pick it back up", systemImage: "pause.circle")
+                        Label("Not finished — send /goal-resume to pick it back up", systemImage: "pause.circle")
                             .font(.callout.weight(.semibold))
                         Text(unfinished).font(.callout).foregroundStyle(.secondary).lineLimit(4)
+                        if let checkpoint = session.goalCheckpoint {
+                            Text(checkpoint.progressLine).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Button("Resume Goal") { _ = model.send("/goal-resume", in: session) }
+                            .controlSize(.small)
+                            .disabled(session.running)
                     }
                 }
             }

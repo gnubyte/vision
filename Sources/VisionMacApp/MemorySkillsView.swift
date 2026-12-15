@@ -17,7 +17,7 @@ struct MemorySkillsView: View {
     /// Bumped after a save, so the user's own files are read again.
     @State private var revision = 0
 
-    enum Selection: Hashable { case instructions, skills, prompt, harnessMemory }
+    enum Selection: Hashable { case instructions, skills, prompt, harnessMemory, timeline }
 
     private var context: ProjectContext? { model.transport.projectContext }
 
@@ -40,6 +40,7 @@ struct MemorySkillsView: View {
             Picker("", selection: $selection) {
                 Text("Instructions").tag(Selection.instructions)
                 Text("Harness memory").tag(Selection.harnessMemory)
+                Text("Timeline").tag(Selection.timeline)
                 Text("Skills").tag(Selection.skills)
                 Text("System prompt").tag(Selection.prompt)
             }
@@ -52,6 +53,7 @@ struct MemorySkillsView: View {
                 switch selection {
                 case .instructions: instructions
                 case .harnessMemory: harnessMemory
+                case .timeline: MemoryTimelineView()
                 case .skills: SkillsManagerView()
                 case .prompt: promptPreview
                 }

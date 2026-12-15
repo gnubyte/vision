@@ -205,6 +205,9 @@ public final class SessionVM: Identifiable {
     /// The last `/goal` started in this chat and not yet completed; a bare
     /// `/goal` resumes it.
     public var lastGoal: String?
+    /// The saved progress of this chat's last unfinished `/goal` (rounds, plan steps, last summary), written
+    /// every round and kept until the goal completes; `/goal-resume` restarts from it.
+    public var goalCheckpoint: GoalCheckpoint?
     /// What the sensitive-data shield masked before sending, by the assistant entry it belongs to (a chip on that
     /// turn). Counts only — never the values.
     public var masked: [String: ShieldReport] = [:]

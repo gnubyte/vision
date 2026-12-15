@@ -58,6 +58,13 @@ struct ChatContextBars: View {
             Text(worktree.branch).font(.system(size: 11, weight: .medium)).lineLimit(1)
             Text(Self.describe(status)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             Spacer(minLength: 4)
+            Toggle("Auto-merge", isOn: Binding(
+                get: { worktree.autoMerge == true },
+                set: { model.transport.setAutoMerge($0, in: session) }))
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .font(.system(size: 11))
+                .help("After every turn or goal that finishes, merge this branch's commits into \(worktree.baseBranch) — fast-forward when possible, otherwise a merge commit. Conflicts are aborted and reported; nothing is forced or pushed.")
             Button(ready ? "Merge & Finish…" : "Finish…") { model.finishingWorktree = session }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
