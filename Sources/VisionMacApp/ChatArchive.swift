@@ -11,6 +11,8 @@ struct ArchivedChat: Identifiable, Hashable, Sendable {
     let reason: String?
     let archivedAt: Date
     let updatedAt: Date
+    /// When the chat began; nil for an older file whose rows carry no time.
+    var startedAt: Date? = nil
     let file: URL
 }
 
@@ -58,18 +60,20 @@ public final class ChatArchive {
         return urls.filter { $0.pathExtension == "json" }.compactMap { url -> ArchivedChat? in
             guard let data = try? Data(contentsOf: url),
                   let file = try? JSONDecoder().decode(File.self, from: data) else { return nil }
-            return Self.row(file.session, url: url)
+            return Self.row(file, url: url)
         }
         .sorted { $0.archivedAt > $1.archivedAt }
     }
 
-    nonisolated private static func row(_ session: LogSession, url: URL) -> ArchivedChat {
+    nonisolated private static func row(_ file: File, url: URL) -> ArchivedChat {
+        let session = file.session
         let projectPath = session.worktree?.repoPath ?? session.cwd
         return ArchivedChat(id: session.id, title: session.title,
                             project: projectPath.map { URL(fileURLWithPath: $0).lastPathComponent },
                             branch: session.worktree?.branch, reason: session.archiveReason,
                             archivedAt: session.archivedAt ?? session.updatedAt,
-                            updatedAt: session.updatedAt, file: url)
+                            updatedAt: session.updatedAt,
+                            startedAt: TranscriptStamp.known(session.startedAt ?? file.items.first?.at), file: url)
     }
 
     func archive(_ id: String, from log: ConversationLog, reason: String) {
@@ -86,7 +90,7 @@ public final class ChatArchive {
             if let data = try? Data(contentsOf: target), let file = try? JSONDecoder().decode(File.self, from: data) {
                 try? Self.markdown(file).write(to: target.deletingPathExtension().appendingPathExtension("md"),
                                                atomically: true, encoding: .utf8)
-                chats.insert(Self.row(file.session, url: target), at: 0)
+                chats.insert(Self.row(file, url: target), at: 0)
             }
         } catch {
             // The file stays with the live chats, so nothing is lost; it comes back next launch.

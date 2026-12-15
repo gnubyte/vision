@@ -551,6 +551,14 @@ private struct SessionRow: View {
                             .lineLimit(1)
                         Text("·").font(.system(size: 10)).foregroundStyle(.tertiary)
                     }
+                    if let started = TranscriptStamp.known(session.startedAt) {
+                        Text(TranscriptStamp.short(started))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .help("Started \(TranscriptStamp.full(started))")
+                        Text("·").font(.system(size: 10)).foregroundStyle(.tertiary)
+                    }
                     Text(session.updatedAt.relativeLabel)
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)

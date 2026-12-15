@@ -216,6 +216,8 @@ struct AppCommands: Commands {
                 .keyboardShortcut("p", modifiers: [.command, .shift])
             Button(model.showDevicePane ? "Hide Device" : "Show Device") { model.toggleDevicePane() }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
+            Button(model.showChangedFiles ? "Hide Changed Files" : "Show Changed Files") { model.toggleChangedFiles() }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
             Button("Toggle File Tree") { model.code.showTree.toggle() }
                 .keyboardShortcut("b", modifiers: .command)
             Button("Toggle Editor") {
@@ -268,13 +270,21 @@ struct RootView: View {
                 let planOpen = model.config.planPanelOpen && !model.showQueuePanel
                 // Beside the work when there is room for both; over it when the window is too small — never
                 // squeezing the chat until its edges are cut off.
-                let deviceWidth: CGFloat = model.showDevicePane ? DevicePane.width + 1 : 0
+                let deviceWidth: CGFloat = (model.showDevicePane ? DevicePane.width + 1 : 0)
+                    + (model.showChangedFiles ? ChangedFilesPanel.width + 1 : 0)
                 let beside = planOpen && Self.planFitsBeside(width: proxy.size.width - deviceWidth,
                                                              planWidth: model.config.planPanelWidth,
                                                              codeMode: model.mode == .code)
                 HStack(spacing: 0) {
                     detail
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if model.showChangedFiles {
+                        Rectangle()
+                            .fill(Theme.hairline)
+                            .frame(width: 1)
+                        ChangedFilesPanel()
+                            .transition(.move(edge: .trailing))
+                    }
                     if model.showDevicePane {
                         Rectangle()
                             .fill(Theme.hairline)
@@ -495,7 +505,7 @@ struct RootView: View {
                   : "VS Code layout: explorer, tabbed editor, terminal panel, the agent on the right, a status bar (⌥⌘L)")
         }
 
-        ToolbarItem {
+        ToolbarItemGroup {
             Button {
                 model.toggleDevicePane()
             } label: {
@@ -503,6 +513,13 @@ struct RootView: View {
             }
             .help(model.showDevicePane ? "Hide the Device pane (⇧⌘D)"
                   : "Show the Device pane (⇧⌘D): an iOS simulator's or Android device's screen, live — click it to tap")
+            Button {
+                model.toggleChangedFiles()
+            } label: {
+                Label("Changed Files", systemImage: "doc.badge.gearshape")
+            }
+            .help(model.showChangedFiles ? "Hide the changed files (⇧⌘E)"
+                  : "Show the changed files (⇧⌘E): every file the agent created, edited or deleted in this chat")
         }
 
         ToolbarItem {

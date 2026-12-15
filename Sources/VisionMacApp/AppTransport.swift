@@ -1014,6 +1014,7 @@ public final class AppTransport {
                                preset: PermissionPreset(rawValue: row.preset ?? "") ?? .workspaceWrite)
             if cwd == nil { vm.workFolder = row.scratch }
             vm.updatedAt = row.updatedAt
+            vm.startedAt = TranscriptStamp.known(row.startedAt)
             vm.loaded = false
             vm.additionalFolders = row.additionalFolders ?? []
             vm.worktree = row.worktree
@@ -1057,13 +1058,15 @@ public final class AppTransport {
             switch row.kind {
             // A message sent into a running turn is the user's own words, never the wrapper the model read it in.
             case "user": vm.appendMessage(.user, SteeringInbox.unwrap(row.text) ?? row.text ?? "", at: row.at)
-            case "assistant": vm.appendMessage(.assistant, row.text ?? "", at: row.at)
+            case "assistant":
+                let id = vm.appendMessage(.assistant, row.text ?? "", at: row.at)
+                if let stats = row.stats { vm.setStats(stats, on: id) }
             case "notice": vm.appendMessage(.notice, row.text ?? "", at: row.at)
             case "error": vm.appendMessage(.error, row.text ?? "", at: row.at)
             case "tool":
                 vm.addFinishedTool(id: "log-\(row.seq)", name: row.toolName ?? "tool",
                                    preview: row.argSummary ?? "", summary: row.text,
-                                   output: row.output, ok: !row.isError, at: row.at)
+                                   output: row.output, ok: !row.isError, at: row.at, edits: row.edits ?? [])
             case "compaction":
                 let removed = Int(row.argSummary ?? "") ?? 0
                 vm.entries.append(ChatEntry(at: row.at, kind: .compaction(
@@ -1071,6 +1074,7 @@ public final class AppTransport {
             default: break
             }
         }
+        vm.rebuildFileEdits()
     }
 
     /// Reconstruct a model-facing transcript from a rendered one. Tool calls
@@ -2774,6 +2778,11 @@ public final class AppTransport {
             vm.masked[answer] = pending
             vm.pendingMask = nil
         }
+        // The footer under the turn's last answer: tokens, speed, timing — kept with it in the log.
+        if let stats = result.generation, let answer = vm.currentAnswerID {
+            vm.setStats(stats, on: answer)
+            log.updateLast(sessionID, kind: "assistant") { $0.stats = stats }
+        }
         // How full the context is now: server-reported prompt tokens when
         // available, otherwise a character-based estimate of the whole
         // request (system prompt + transcript).
@@ -2849,6 +2858,7 @@ public final class AppTransport {
             if let taskID = queueSessions[sessionID] { queue.note(taskID, text) }
 
         case .assistantMessage(_, let text, let calls):
+            vm.noteToolCalls(calls)
             // A plan-mode run's proposed plan goes to the plan panel.
             if let plan = calls.last(where: { $0.name == ExitPlanModeTool.name }).flatMap({ JSONArgs.string($0.arguments, "plan") }),
                !plan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2890,15 +2900,17 @@ public final class AppTransport {
                 refreshDrafts()
                 vm.note("📝 The agent drafted a skill. It is not active until you approve it — open **Skills** under the composer (or Settings ▸ Skills) to review it.")
             }
+            let edits = vm.finishFileEdits(toolID: id, name: name, ok: ok, output: output)
             log.recordItem(sessionID, kind: "tool", text: summary, toolName: name,
                            argSummary: vm.entries.last(where: { $0.id == id })?.tool?.preview,
-                           output: output, isError: !ok)
+                           output: output, isError: !ok, edits: edits)
 
         case .toolImages(let id, let images):
             vm.attachImages(id: id, images.compactMap { ImageThumbnails.make(from: $0.data) ?? $0.data })
 
         case .filesChanged(let changes):
             vm.recordFileChanges(changes)
+            vm.noteFileChanges(changes)
             phasesFilesChanged(vm, count: vm.changedFiles.count)
             onFilesChanged?(changes)
 
@@ -3721,7 +3733,8 @@ public final class AppTransport {
             let (kind, text, toolName, argSummary, output, isError) = logRowFields(for: entry)
             out.append(LogItemRow(sessionID: sessionID, seq: seq, kind: kind, text: text,
                                   toolName: toolName, argSummary: argSummary, output: output,
-                                  isError: isError, at: entry.at))
+                                  isError: isError, at: entry.at, stats: entry.message?.stats,
+                                  edits: entry.tool.flatMap { $0.edits.isEmpty ? nil : $0.edits }))
             seq += 1
         }
         return out

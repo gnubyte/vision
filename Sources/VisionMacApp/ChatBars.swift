@@ -318,6 +318,7 @@ struct ChatArchiveView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(chat.title).font(.system(size: 12)).lineLimit(1)
                             Text(subtitle(chat)).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                                .help(chat.startedAt.map { "Started \(TranscriptStamp.full($0))" } ?? "")
                         }
                         .tag(chat.id)
                     }
@@ -355,7 +356,8 @@ struct ChatArchiveView: View {
     }
 
     private func subtitle(_ chat: ArchivedChat) -> String {
-        ([chat.project, chat.archivedAt.relativeLabel] as [String?]).compactMap { $0 }.joined(separator: " · ")
+        ([chat.project, chat.startedAt.map { TranscriptStamp.short($0) }, "archived " + chat.archivedAt.relativeLabel] as [String?])
+            .compactMap { $0 }.joined(separator: " · ")
     }
 
     @ViewBuilder

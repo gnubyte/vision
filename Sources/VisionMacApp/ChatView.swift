@@ -903,6 +903,9 @@ private struct MessageRow: View {
                     if let masked, let summary = masked.summary {
                         MaskedChip(summary: summary, categories: masked.categories)
                     }
+                    if body_.role == .assistant, !streaming {
+                        ReplyFooter(at: at, stats: body_.stats)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(background)
@@ -930,6 +933,7 @@ private struct MessageRow: View {
                           ? "The agent is in the middle of a step. It reads this before its next one; if it stops first, the message comes back to the box."
                           : "The agent read this mid-task, after the step it was on.")
             }
+            MessageStamp(at: at)
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, 56)

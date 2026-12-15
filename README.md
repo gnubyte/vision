@@ -571,6 +571,26 @@ The composer sends on ↩ and inserts a newline on ⇧↩; while the agent works
 this chat's, then the other chats'. The **+** menu attaches an image or a file. The ring at the right of the
 composer is the context window in use. Files the turn touched appear as chips that jump straight to the editor.
 
+Every prompt and reply carries its time, in your own time zone ("Dec 15, 2:41 PM"; hover for the full date to
+the second). When a turn finishes, a small footer under its last answer says what it took: output tokens, the
+decode speed in tokens a second (first streamed token to the end of each reply, so tool time doesn't drag it
+down), the time to the first token, and the whole turn. The token count is the server's own
+(`usage.completion_tokens`, asked for in the stream where the server supports it); a `~` marks an estimate from
+the text when it reports none. Both are kept in the chat's file. A chat from an older build shows no time rather
+than a wrong one.
+
+### Changed files
+
+**⇧⌘E** — or the document button in the toolbar, or **View ▸ Show Changed Files** — opens a panel on the right
+listing every file the agent created, edited or deleted in the selected chat, for the **Latest prompt** or the
+**Whole chat**. Each row has an A/M/D badge, the path relative to the project, and the lines added and removed
+when the call says (an edit's line diff, a written file's length, a patch's lines). It is worked out from the
+tool calls — `write_file`, `edit`, a plugin's `apply_patch`, and shell commands that plainly change files (`rm`,
+`git rm`, `mv`, `cp`, `touch`, `sed -i`, `tee`, `>` and `>>`) — once each call finishes, and kept with the chat,
+so it survives a relaunch. Click a row to open the file in code mode (or Finder, outside the project); its **±**
+button shows `git diff` against the last commit, or the whole file when git doesn't track it yet. The panel sits
+beside the Device pane and the plan without crowding them.
+
 ### Chats without a project
 
 A chat doesn't need a folder. With no project open — or with **File ▸ New Chat Without a Project**
@@ -639,7 +659,8 @@ load and it's inside the permission boundary, for that chat only.
 
 ### The sidebar and the archive
 
-Chats sit under collapsible projects, or newest-first with the **Projects | Recent** switch. **Chat Archive**
+Chats sit under collapsible projects, or newest-first with the **Projects | Recent** switch; each shows when it
+started, in your time zone, beside how long ago it was last active. **Chat Archive**
 keeps every chat that leaves the sidebar under `archive/` in the data folder: JSON plus a readable Markdown
 copy. Search titles and messages, read them, restore them.
 
@@ -915,6 +936,9 @@ Guardian (guardian.503cm.com) is the account side of the family — models, prom
 ```
 VisionHarnessCore/         the harness. No AppKit, no SwiftUI — headlessly testable.
   Engine.swift             the agent loop: stream → tool calls → results → repeat
+  GenerationStats.swift    a turn's tokens, decode speed and timing (the reply footer)
+  FileEdits.swift          which files a tool call created, edited or deleted, and by how many lines
+  TranscriptStamp.swift    the local times under messages and beside chats
   Models.swift             provider-neutral wire shapes, provider profiles
   OpenAIClient.swift       SSE streaming against any /v1/chat/completions
   XMLToolCalls.swift       tool-call recovery for backends without function calling
@@ -985,6 +1009,7 @@ VisionMacApp/              SwiftUI
   SwapperSettings.swift    Settings › Model Servers: the Swapper boxes
   SparkController.swift    the boxes: status, switching, installs, routes that follow
   PlanPanel.swift          the plan panel
+  ChatMeta.swift           message times, the turn footer, the changed-files panel and its diff popover
   Swapper/                 the "Connect my Spark Swapper" guide
   Plans/                   the subscription plan guide
   Bedrock/                 the Amazon Bedrock guide, its model picker and its backend

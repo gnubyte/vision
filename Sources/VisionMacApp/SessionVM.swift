@@ -12,11 +12,14 @@ public struct MessageBody: Hashable, Sendable {
     public var text: String
     /// Set on a user message sent while the agent worked; nil on every other message.
     public var steer: Steer?
+    /// On a turn's last answer: its tokens, decode speed and timing (the footer under the reply).
+    public var stats: GenerationStats?
 
-    public init(role: Role, text: String, steer: Steer? = nil) {
+    public init(role: Role, text: String, steer: Steer? = nil, stats: GenerationStats? = nil) {
         self.role = role
         self.text = text
         self.steer = steer
+        self.stats = stats
     }
 }
 
@@ -34,17 +37,20 @@ public struct ToolActivity: Hashable, Sendable {
     /// What the tool captured (screenshots, frames), as encoded images. Kept
     /// in memory for the live session only — logs store just the text.
     public var images: [Data]
+    /// The files the call created, changed or deleted (set when it finishes).
+    public var edits: [FileEdit]
 
     public var isFinished: Bool { isOk != nil }
 
     public init(name: String, preview: String, summary: String? = nil,
-                output: String? = nil, isOk: Bool? = nil, images: [Data] = []) {
+                output: String? = nil, isOk: Bool? = nil, images: [Data] = [], edits: [FileEdit] = []) {
         self.name = name
         self.preview = preview
         self.summary = summary
         self.output = output
         self.isOk = isOk
         self.images = images
+        self.edits = edits
     }
 }
 
@@ -123,6 +129,8 @@ public final class SessionVM: Identifiable {
     public var title: String
     public var cwd: String?
     public var updatedAt: Date
+    /// When the chat began; nil for a chat from an older file whose rows carry no time.
+    public var startedAt: Date?
     /// Pinned when the session is created, like the preset a chat runs under.
     public var preset: PermissionPreset
 
@@ -160,6 +168,16 @@ public final class SessionVM: Identifiable {
     public var contextUsed: Int?
     /// Files this session's tools touched, newest first — shown as chips.
     public var changedFiles: [FileChange] = []
+    /// Every file edit in this chat, oldest first, with the prompt whose turn made it: the changed-files panel.
+    /// Grows when a tool call finishes (never per streamed token) and is rebuilt when the timeline loads.
+    public var fileEdits: [FileEditRecord] = []
+    /// The newest user prompt's entry (a message sent into a running turn belongs to that turn, not a new one).
+    public var latestPromptID: String?
+    /// File-tool calls announced by the model and not finished yet, by call id (their arguments carry the line
+    /// counts).
+    @ObservationIgnored private var pendingEditCalls: [String: ToolCall] = [:]
+    /// What the tool that is finishing reported changing (the engine sends it just before the tool's result).
+    @ObservationIgnored private var pendingFileChanges: [FileChange] = []
 
     public var running: Bool = false
     public var stopping: Bool = false
@@ -324,6 +342,7 @@ public final class SessionVM: Identifiable {
         self.cwd = cwd
         self.preset = preset
         self.updatedAt = .now
+        self.startedAt = .now
     }
 
     public var isEmpty: Bool { entries.isEmpty }
@@ -364,6 +383,7 @@ public final class SessionVM: Identifiable {
     public func appendMessage(_ role: MessageBody.Role, _ text: String, at: Date = .now) -> String {
         let entry = ChatEntry(at: at, kind: .message(.init(role: role, text: text)))
         entries.insert(entry, at: insertionIndex)
+        if role == .user { latestPromptID = entry.id }
         updatedAt = .now
         return entry.id
     }
@@ -468,10 +488,73 @@ public final class SessionVM: Identifiable {
 
     /// Record a completed tool in one step (used when replaying a stored log).
     public func addFinishedTool(id: String, name: String, preview: String,
-                                summary: String?, output: String?, ok: Bool, at: Date) {
+                                summary: String?, output: String?, ok: Bool, at: Date, edits: [FileEdit] = []) {
         entries.append(ChatEntry(id: id, at: at, kind: .tool(
-            .init(name: name, preview: preview, summary: summary, output: output, isOk: ok)
+            .init(name: name, preview: preview, summary: summary, output: output, isOk: ok, edits: edits)
         )))
+    }
+
+    // MARK: Turn footers and file edits
+
+    /// Put a turn's tokens, speed and timing on its answer.
+    public func setStats(_ stats: GenerationStats, on entryID: String) {
+        guard let index = entries.lastIndex(where: { $0.id == entryID }),
+              case .message(var body) = entries[index].kind else { return }
+        body.stats = stats
+        entries[index].kind = .message(body)
+    }
+
+    /// The folder a call's relative paths mean.
+    private var editBase: String? { cwd ?? workFolder }
+
+    /// The model asked for these calls: keep the file tools' arguments until they finish.
+    public func noteToolCalls(_ calls: [ToolCall]) {
+        for call in calls where FileEdits.toolNames.contains(call.name) { pendingEditCalls[call.id] = call }
+    }
+
+    /// The tool about to report its result changed these files.
+    public func noteFileChanges(_ changes: [FileChange]) {
+        pendingFileChanges.append(contentsOf: changes)
+    }
+
+    /// A tool call finished: work out the files it touched, keep them on its card and in `fileEdits`, and return
+    /// them (for the log).
+    @discardableResult
+    public func finishFileEdits(toolID: String, name: String, ok: Bool, output: String) -> [FileEdit] {
+        let call = pendingEditCalls.removeValue(forKey: toolID)
+        let changes = pendingFileChanges
+        pendingFileChanges = []
+        guard ok, call != nil || !changes.isEmpty else { return [] }
+        let edits = FileEdits.edits(tool: name, arguments: call?.arguments, output: output, changes: changes, base: editBase)
+        guard !edits.isEmpty, let index = entries.lastIndex(where: { $0.id == toolID }),
+              case .tool(var activity) = entries[index].kind else { return edits }
+        activity.edits = edits
+        entries[index].kind = .tool(activity)
+        let at = Date()
+        fileEdits.append(contentsOf: edits.map { FileEditRecord(edit: $0, promptID: latestPromptID, at: at) })
+        return edits
+    }
+
+    /// Rebuild `fileEdits` (and `latestPromptID`) from the timeline — after it loads from disk. Tool rows stored
+    /// before edits were kept fall back to what their name and preview tell.
+    public func rebuildFileEdits() {
+        var records: [FileEditRecord] = []
+        var prompt: String?
+        for entry in entries {
+            switch entry.kind {
+            case .message(let body) where body.role == .user && body.steer == nil:
+                prompt = entry.id
+            case .tool(let activity) where activity.isOk == true:
+                let edits = activity.edits.isEmpty
+                    ? FileEdits.fallback(tool: activity.name, preview: activity.preview, base: editBase)
+                    : activity.edits
+                records += edits.map { FileEditRecord(edit: $0, promptID: prompt, at: entry.at) }
+            default:
+                break
+            }
+        }
+        fileEdits = records
+        latestPromptID = prompt
     }
 
     public func setTodos(_ items: [TodoItem]) {
