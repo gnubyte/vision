@@ -112,6 +112,16 @@ final class FileNode: Identifiable {
         return false
     }
 
+    /// `expand(toward:)` with each folder on the way read off the main actor: a project opened at a file deep in a big
+    /// tree doesn't hitch the window.
+    func expandAsync(toward target: URL) async {
+        guard isDirectory, target.path.hasPrefix(url.path + "/") else { return }
+        if children == nil { await loadAsync() }
+        isExpanded = true
+        guard let next = children?.first(where: { $0.isDirectory && target.path.hasPrefix($0.url.path + "/") }) else { return }
+        await next.expandAsync(toward: target)
+    }
+
     /// SF Symbol for this entry, chosen from its extension.
     var icon: String {
         guard !isDirectory else { return isExpanded ? "folder.fill" : "folder" }
@@ -390,7 +400,8 @@ private struct FilterResults: View {
     private func search() async {
         do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
         searching = true
-        defer { searching = false }
+        // A walk cancelled by a newer query can unwind after that one has started: only the newest clears the flag.
+        defer { if !Task.isCancelled { searching = false } }
         let needle = query.lowercased()
         let walk = Task.detached(priority: .utility) { FilterResults.walk(root, matching: needle) }
         let found = await withTaskCancellationHandler { await walk.value } onCancel: { walk.cancel() }

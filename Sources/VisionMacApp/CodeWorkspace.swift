@@ -78,9 +78,10 @@ final class CodeWorkspace {
         Self.current = self
         root = url
         let node = FileNode(url: url, isDirectory: true)
-        node.load()
         node.isExpanded = true
         tree = node
+        // Read off the main actor: a root with thousands of entries hitched the window on every project switch.
+        Task { await node.loadAsync() }
         watcher = FSWatcher(root: url) { [weak self] changed in
             Task { @MainActor in self?.filesChangedOnDisk(changed, fromWatcher: true) }
         }
@@ -401,8 +402,9 @@ final class CodeWorkspace {
         let active = state.active.flatMap { paths.contains($0) ? $0 : nil }
         if let active { openFile(URL(fileURLWithPath: active)) }
         if state.terminal { newTerminal() }
-        if let first = buffers.first(where: { $0.url.path == active })?.url {
-            tree?.expand(toward: first)
+        if let first = buffers.first(where: { $0.url.path == active })?.url, let tree {
+            // Each folder on the way is read off the main actor too.
+            Task { await tree.expandAsync(toward: first) }
         }
         let others = paths.filter { $0 != active }
         guard !others.isEmpty else { return }

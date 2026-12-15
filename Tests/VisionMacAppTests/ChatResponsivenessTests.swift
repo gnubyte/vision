@@ -37,6 +37,15 @@ final class ChatResponsivenessTests: XCTestCase {
         XCTAssertEqual(mixed.map(\.id), ["a", "b", "live", "c", "d", "bad", "s", "pic"])
     }
 
+    func testACardTheUserOpenedStaysOutOfTheRunThatFolds() {
+        // B was opened while A and B stood alone; C finishing makes a run of three, which would fold B away.
+        let entries = [message("m"), tool("a"), tool("b"), tool("c")]
+        XCTAssertEqual(TranscriptLayout.items(entries, keepOut: ["b"]).map(\.id), ["m", "a", "b", "c"])
+        XCTAssertEqual(TranscriptLayout.items(entries + [tool("d"), tool("e")], keepOut: ["b"]).map(\.id),
+                       ["m", "a", "b", "tools-c"])
+        XCTAssertEqual(TranscriptLayout.items(entries).map(\.id), ["m", "tools-a"])
+    }
+
     func testAGroupKeepsItsIdentityAsCallsJoinIt() {
         let three = TranscriptLayout.items([message("m"), tool("t1"), tool("t2"), tool("t3")])
         let four = TranscriptLayout.items([message("m"), tool("t1"), tool("t2"), tool("t3"), tool("t4")])

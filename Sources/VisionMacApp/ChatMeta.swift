@@ -21,12 +21,14 @@ struct MessageStamp: View, Equatable {
 }
 
 /// A row's two stamp texts, formatted once per time shown: a transcript draws them for every visible row, and each
-/// one builds a calendar and two format styles. Keyed by the second (the hover text shows seconds) and the current
-/// year (the short form adds the year when it isn't this one).
+/// one builds a calendar and two format styles. Keyed by the second (the hover text shows seconds), the current
+/// year (the short form adds the year when it isn't this one) and the time zone (a trip changes every stamp, and the
+/// hover text names the zone).
 enum StampText {
     struct Key: Hashable, Sendable {
         let second: Int
         let year: Int
+        let zone: String
     }
 
     struct Texts: Sendable, Equatable {
@@ -38,7 +40,7 @@ enum StampText {
 
     static func texts(for date: Date, now: Date = .now) -> Texts {
         let key = Key(second: Int(date.timeIntervalSince1970.rounded(.down)),
-                      year: Calendar.current.component(.year, from: now))
+                      year: Calendar.current.component(.year, from: now), zone: TimeZone.current.identifier)
         return cache.value(for: key) {
             Texts(short: TranscriptStamp.short(date, now: now), full: TranscriptStamp.full(date))
         }

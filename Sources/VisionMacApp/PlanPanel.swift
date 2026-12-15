@@ -223,6 +223,9 @@ struct PlanPanelColumn: View {
     @State private var liveWidth: Double?
 
     nonisolated static let widths: ClosedRange<Double> = 240...560
+    /// The widest a drag may make it where it is: beside the work, what leaves the work its minimum (wider would
+    /// squeeze the work during the drag, then flip the panel over it on release); over the work, what the window has.
+    var maxWidth: Double = .infinity
 
     var body: some View {
         HStack(spacing: 0) {
@@ -240,7 +243,8 @@ struct PlanPanelColumn: View {
                             .onChanged { value in
                                 let start = dragStart ?? model.config.planPanelWidth
                                 if dragStart == nil { dragStart = start }
-                                liveWidth = Self.clamped(start - Double(value.translation.width))
+                                liveWidth = min(Self.clamped(start - Double(value.translation.width)),
+                                                max(Self.widths.lowerBound, maxWidth))
                             }
                             .onEnded { _ in
                                 if let liveWidth, liveWidth != model.config.planPanelWidth {

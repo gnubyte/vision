@@ -115,10 +115,11 @@ struct CodeEditorView: NSViewRepresentable {
         let token = buffer.reloadToken
         if coordinator.buffer !== buffer {
             coordinator.show(buffer)
-        } else if coordinator.loadedToken != token {
-            coordinator.reloadFromBuffer()
-        } else if fontChanged {
-            textView.applyBaseAttributes()
+        } else {
+            if coordinator.loadedToken != token { coordinator.reloadFromBuffer() }
+            // Setting the font took the comments' italics off the whole text; a reload in the same update that found
+            // nothing changed would leave them off until an edit.
+            if fontChanged { textView.applyBaseAttributes() }
         }
 
         if coordinator.showsLineNumbers != showsLineNumbers {

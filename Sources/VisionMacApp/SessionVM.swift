@@ -165,6 +165,9 @@ public final class SessionVM: Identifiable {
     public var guardianChatID: String?
 
     public var entries: [ChatEntry] = []
+    /// Tool calls whose card the user opened in the transcript: they stay out of the runs that fold into one line
+    /// (`TranscriptLayout.items`). Not observed: the next fold comes with a change to `entries` anyway.
+    @ObservationIgnored public var openToolCards: Set<String> = []
     /// False while the stored timeline hasn't been read into `entries` (a chat
     /// from a previous launch, or an archived queue chat whose timeline was
     /// released). `AppTransport.hydrate` loads it; nothing may resync a chat

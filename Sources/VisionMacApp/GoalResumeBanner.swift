@@ -37,8 +37,7 @@ struct GoalResumeBanner: View {
             .foregroundStyle(.secondary)
             .help("Forget this goal")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Theme.noticeTint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        // The same strip as the folder, worktree and subagent bars stacked beside it.
+        .statusStrip(tint: Theme.noticeTint)
     }
 }

@@ -341,13 +341,14 @@ struct RootView: View {
                             .transition(.move(edge: .trailing))
                     }
                     if beside {
-                        PlanPanelColumn()
+                        PlanPanelColumn(maxWidth: Double(proxy.size.width - deviceWidth)
+                                            - Double(Self.workMinimum(codeMode: model.mode == .code)))
                             .transition(.move(edge: .trailing))
                     }
                 }
                 .overlay(alignment: .trailing) {
                     if planOpen, !beside {
-                        PlanPanelColumn()
+                        PlanPanelColumn(maxWidth: Double(proxy.size.width - 60))
                             .frame(maxWidth: max(240, proxy.size.width - 60), alignment: .trailing)
                             .shadow(color: .black.opacity(0.35), radius: 14, x: -4)
                             .transition(.move(edge: .trailing))

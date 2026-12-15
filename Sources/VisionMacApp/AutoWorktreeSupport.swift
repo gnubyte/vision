@@ -244,9 +244,7 @@ struct AutoWorktreeBar: View {
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                .statusStrip()
             case .failed(let reason, _):
                 failure(reason)
             case nil:

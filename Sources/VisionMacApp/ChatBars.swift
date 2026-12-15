@@ -322,19 +322,14 @@ struct ChatArchiveView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Chat Archive").font(.system(size: 14, weight: .semibold))
+            SheetHeader(title: "Chat Archive", icon: "archivebox") {
                 Text("\(archive.chats.count)").font(.system(size: 12)).foregroundStyle(.secondary)
-                Spacer()
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([archive.directory]) }
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
-            .padding(12)
             Divider()
             HSplitView {
                 VStack(spacing: 0) {
-                    TextField("Search titles and messages", text: $search)
-                        .textFieldStyle(.roundedBorder)
+                    SearchField(text: $search, prompt: "Search titles and messages")
                         .padding(8)
                     List(visible, selection: $selectedID) { chat in
                         VStack(alignment: .leading, spacing: 1) {
@@ -354,6 +349,8 @@ struct ChatArchiveView: View {
                 .frame(minWidth: 240, idealWidth: 280, maxWidth: 360)
                 detail.frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
             }
+            Divider()
+            SheetFooter(done: { dismiss() })
         }
         .frame(width: 860, height: 600)
         .task(id: search) {
@@ -373,7 +370,10 @@ struct ChatArchiveView: View {
                 transcript = ""
                 return
             }
-            transcript = await Task.detached(priority: .userInitiated) { ChatArchive.transcript(of: chat) }.value
+            let text = await Task.detached(priority: .userInitiated) { ChatArchive.transcript(of: chat) }.value
+            // Another chat was picked while this one was read: its text must not show under the new title.
+            guard !Task.isCancelled else { return }
+            transcript = text
         }
     }
 
@@ -402,13 +402,8 @@ struct ChatArchiveView: View {
                 }
                 .padding(10)
                 Divider()
-                ScrollView {
-                    Text(transcript)
-                        .font(.system(size: 12))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                }
+                // A text view, laid out as it scrolls: a long chat as one SwiftUI Text was laid out whole, at once.
+                ReadOnlyTextView(text: transcript)
             }
             .confirmationDialog("Delete “\(chat.title)” for good?", isPresented: $confirmDelete) {
                 Button("Delete Forever", role: .destructive) {
@@ -421,5 +416,32 @@ struct ChatArchiveView: View {
         } else {
             EmptyStateView(icon: "archivebox", title: "Pick a chat", message: "Read it here, or restore it to the sidebar.") { EmptyView() }
         }
+    }
+}
+
+/// Long read-only text, selectable and scrollable, laid out only as far as it is shown (an archived chat's
+/// transcript can run to megabytes).
+struct ReadOnlyTextView: NSViewRepresentable {
+    let text: String
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        if let view = scroll.documentView as? NSTextView {
+            view.isEditable = false
+            view.isSelectable = true
+            view.drawsBackground = false
+            view.font = .systemFont(ofSize: 12)
+            view.textContainerInset = NSSize(width: 12, height: 12)
+            view.layoutManager?.allowsNonContiguousLayout = true
+            view.string = text
+        }
+        scroll.drawsBackground = false
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let view = scroll.documentView as? NSTextView, view.string != text else { return }
+        view.string = text
+        view.scrollToBeginningOfDocument(nil)
     }
 }

@@ -112,7 +112,7 @@ private struct TranscriptView: View {
                         }
                         .padding(.top, 40)
                     }
-                    ForEach(TranscriptLayout.items(entries)) { item in
+                    ForEach(TranscriptLayout.items(entries, keepOut: session.openToolCards)) { item in
                         switch item.kind {
                         case .entry(let entry):
                             EntryRow(entry: entry, session: session,
@@ -334,7 +334,9 @@ enum TranscriptLayout {
         return activity.isOk == true && activity.name != UseSkillTool.name && activity.images.isEmpty
     }
 
-    static func items(_ entries: [ChatEntry]) -> [Item] {
+    /// `keepOut`: tool calls whose card the user opened, which stay on their own rather than fold into a run under
+    /// the reader (their open card would be torn down and hidden in a closed line).
+    static func items(_ entries: [ChatEntry], keepOut: Set<String> = []) -> [Item] {
         var items: [Item] = []
         items.reserveCapacity(entries.count)
         var run: [ChatEntry] = []
@@ -357,7 +359,7 @@ enum TranscriptLayout {
         }
 
         for entry in entries {
-            if foldable(entry) {
+            if foldable(entry), keepOut.isEmpty || !keepOut.contains(entry.id) {
                 run.append(entry)
             } else {
                 flush()
@@ -1295,7 +1297,12 @@ private struct EntryRow: View, Equatable {
             if activity.name == UseSkillTool.name {
                 SkillCard(activity: activity)
             } else {
-                ToolCard(activity: activity, workspaceURL: workspaceURL)
+                // Opened by the user, the card stays out of the runs that fold (see `TranscriptLayout.items`), and
+                // opens again if its row is made afresh.
+                ToolCard(activity: activity, workspaceURL: workspaceURL,
+                         startsExpanded: session.openToolCards.contains(entry.id)) { [session, id = entry.id] open in
+                    if open { session.openToolCards.insert(id) } else { session.openToolCards.remove(id) }
+                }
             }
         case .todos(let items):
             // With the plan panel open the plan is there; the transcript keeps just a line.
@@ -1533,15 +1540,25 @@ private struct ToolCard: View {
     let activity: ToolActivity
     /// The chat's project, for the paths the file tools name.
     let workspaceURL: URL?
-    @State private var expanded = false
+    /// Told when the user opens or closes the card.
+    var onToggle: ((Bool) -> Void)?
+    @State private var expanded: Bool
     /// A long result opened in full (it starts cut at `ToolOutputPreview`'s limits).
     @State private var showAll = false
+
+    init(activity: ToolActivity, workspaceURL: URL?, startsExpanded: Bool = false, onToggle: ((Bool) -> Void)? = nil) {
+        self.activity = activity
+        self.workspaceURL = workspaceURL
+        self.onToggle = onToggle
+        _expanded = State(initialValue: startsExpanded)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 guard activity.output?.isEmpty == false else { return }
                 withAnimation(.easeOut(duration: 0.12)) { expanded.toggle() }
+                onToggle?(expanded)
             } label: {
                 header
             }

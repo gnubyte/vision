@@ -156,6 +156,13 @@ struct ComposerTray: View {
     /// Takes a referenced picture's or file's line out of the prompt.
     var onRemoveReference: (ComposerLink) -> Void = { _ in }
     @State private var enlarged: EnlargedImage?
+    /// The cards' width, and the tray's: wider cards than tray fade out at the right edge, so the ones past it are
+    /// seen to be there.
+    @State private var contentWidth: CGFloat = 0
+    @State private var trayWidth: CGFloat = 0
+    private var overflows: Bool { contentWidth > trayWidth + 1 }
+    /// How far the fade reaches in from the right edge.
+    private static let fade: CGFloat = 28
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -201,8 +208,22 @@ struct ComposerTray: View {
             .padding(.trailing, 7)
             .padding(.leading, 1)
             .padding(.bottom, 1)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
+            // Scrolled to the end, the last card sits clear of the fade.
+            .padding(.trailing, overflows ? Self.fade : 0)
         }
         .frame(height: AttachmentCard.height + 8)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { trayWidth = $0 }
+        .mask {
+            if overflows {
+                LinearGradient(stops: [.init(color: .black, location: 0),
+                                       .init(color: .black, location: max(0, 1 - Self.fade / max(trayWidth, 1))),
+                                       .init(color: .clear, location: 1)],
+                               startPoint: .leading, endPoint: .trailing)
+            } else {
+                Color.black
+            }
+        }
         .sheet(item: $enlarged) { item in
             EnlargedImageSheet(item: item) { enlarged = nil }
         }

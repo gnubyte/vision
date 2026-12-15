@@ -47,7 +47,7 @@ enum SyntaxHighlighter {
         let safe = text.lineRange(for: NSRange(location: min(range.location, text.length),
                                               length: min(range.length, max(0, text.length - range.location))))
 
-        let italic = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+        let italic = italicFont(for: font)
         storage.beginEditing()
         storage.setAttributes([.font: font, .foregroundColor: palette.plain], range: safe)
         for token in scan(text.substring(with: safe), language: language) {
@@ -58,6 +58,16 @@ enum SyntaxHighlighter {
             storage.addAttributes(attributes, range: absolute)
         }
         storage.endEditing()
+    }
+
+    /// The italic of the editor's font, worked out once per font rather than on every pass.
+    @MainActor private static var italicCache: (base: NSFont, italic: NSFont)?
+
+    @MainActor private static func italicFont(for font: NSFont) -> NSFont {
+        if let cached = italicCache, cached.base == font { return cached.italic }
+        let italic = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+        italicCache = (font, italic)
+        return italic
     }
 
     private static func colour(_ kind: Token.Kind, _ palette: Palette) -> NSColor {
@@ -88,7 +98,7 @@ enum SyntaxHighlighter {
         var offset = 0
         for (i, character) in characters.enumerated() {
             utf16Offsets[i] = offset
-            offset += String(character).utf16.count
+            offset += character.utf16.count
         }
         utf16Offsets[count] = offset
 
