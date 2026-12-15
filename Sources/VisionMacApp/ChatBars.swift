@@ -12,18 +12,23 @@ struct ChatContextBars: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let person = session.person {
+                // A compact line; what it means is on hover (it used to be a full sentence above every message).
                 HStack(spacing: 7) {
-                    PersonAvatar(person: person, size: 18)
-                    Text("You're talking to \(person.displayName) in Guardian. They use their own tools there; this app's tools don't run in this thread.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    PersonAvatar(person: person, size: 16)
+                    Text("Guardian · \(person.displayName)")
+                        .fontWeight(.medium)
+                    Text("their tools, not this app's")
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
                 }
+                .statusStrip()
+                .help("You're talking to \(person.displayName) in Guardian. They use their own tools there; this app's tools don't run in this thread.")
             }
             if !session.additionalFolders.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
-                        Text("Also working in").font(.system(size: 10)).foregroundStyle(.secondary)
+                        Text("Also working in").foregroundStyle(.secondary)
                         ForEach(session.additionalFolders, id: \.self) { path in
                             HStack(spacing: 3) {
                                 Image(systemName: "folder").font(.system(size: 9))
@@ -38,11 +43,12 @@ struct ChatContextBars: View {
                             }
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .background(Theme.surfaceStrong, in: Capsule())
                             .help(path)
                         }
                     }
                 }
+                .statusStrip()
             }
             if let worktree = session.worktree {
                 worktreeBar(worktree)
@@ -55,16 +61,15 @@ struct ChatContextBars: View {
         let status = session.worktreeStatus
         let ready = (status?.hasWork ?? false) && !session.running
         return HStack(spacing: 7) {
-            Image(systemName: "arrow.triangle.branch").font(.system(size: 11))
-            Text(worktree.branch).font(.system(size: 11, weight: .medium)).lineLimit(1)
-            Text(Self.describe(status)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+            Image(systemName: "arrow.triangle.branch").font(Theme.glyphFont)
+            Text(worktree.branch).fontWeight(.medium).lineLimit(1)
+            Text(Self.describe(status)).foregroundStyle(.secondary).lineLimit(1)
             Spacer(minLength: 4)
             Toggle("Auto-merge", isOn: Binding(
                 get: { worktree.autoMerge == true },
                 set: { model.transport.setAutoMerge($0, in: session) }))
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
-                .font(.system(size: 11))
                 .help("After every turn or goal that finishes, merge this branch's commits into \(worktree.baseBranch) — fast-forward when possible, otherwise a merge commit. Conflicts are aborted and reported; nothing is forced or pushed.")
             Button(ready ? "Merge & Finish…" : "Finish…") { model.finishingWorktree = session }
                 .controlSize(.small)
@@ -73,9 +78,7 @@ struct ChatContextBars: View {
                 .disabled(session.running)
                 .help("Merge into \(worktree.baseBranch), delete the worktree and archive this chat")
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background((ready ? Color.green : Color.primary).opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .statusStrip(tint: ready ? Theme.successTint : nil)
     }
 
     private static func describe(_ status: WorktreeStatus?) -> String {

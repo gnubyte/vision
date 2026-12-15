@@ -5,6 +5,9 @@ import VisionHarnessCore
 /// what each is doing right now. With two DGX Sparks and Amazon Bedrock in the fleet this is where the
 /// hardware interleaving is visible: "Spark 2 ×2 · Amazon Bedrock". A count is printed only
 /// when two or more subagents share a server.
+///
+/// The composer always holds it; it draws nothing while no subagent or background agent runs. The roster changes with
+/// every subagent tool call, and only this bar reads it, so those changes redraw the bar and not the composer.
 struct SubagentsBar: View {
     @Environment(AppModel.self) private var model
     let session: SessionVM
@@ -13,13 +16,19 @@ struct SubagentsBar: View {
     var body: some View {
         let runs = session.runningAgentRuns
         let jobs = session.runningBackgroundJobs
+        if !runs.isEmpty || !jobs.isEmpty {
+            bar(runs: runs, jobs: jobs)
+        }
+    }
+
+    private func bar(runs: [AgentRun], jobs: [BackgroundAgents.Job]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
+                StatusSpinner()
                 Text(headline(runs: runs, jobs: jobs))
                     .font(.system(size: 11, weight: .semibold))
                 Text(summary(runs))
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.tail)
                 Spacer()
                 if !runs.isEmpty {
@@ -38,19 +47,19 @@ struct SubagentsBar: View {
                     ForEach(runs) { run in
                         HStack(spacing: 6) {
                             Text(run.agentType)
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(Theme.badgeFont)
                                 .padding(.horizontal, 5).padding(.vertical, 1)
                                 .background(Theme.surfaceStrong, in: Capsule())
                             Text(run.server ?? "waiting for a server")
                                 .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(run.server == nil ? Color.secondary : Color.accentColor)
+                                .foregroundStyle(run.server == nil ? Color.secondary : Theme.accent)
                             Text("“\(run.description)” — \(run.activity)")
-                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.tail)
                             Spacer(minLength: 4)
                             TimelineView(.periodic(from: .now, by: 1)) { context in
                                 Text(run.elapsed(at: context.date).formattedDuration)
-                                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                                    .monospacedDigit().foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -58,9 +67,7 @@ struct SubagentsBar: View {
                 .padding(.leading, 22)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .statusStrip()
     }
 
     private func headline(runs: [AgentRun], jobs: [BackgroundAgents.Job]) -> String {

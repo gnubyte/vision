@@ -53,9 +53,8 @@ struct DictationBar: View {
             .disabled(dictation.phase == .finishing)
             .help("Stop listening (⇧⌘S or esc)")
         }
-        .font(Theme.metaFont)
         .lineLimit(1)
-        .padding(.horizontal, 8)
+        .statusStrip(tint: Theme.errorTint)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Listening")
     }
@@ -88,8 +87,7 @@ struct DictationBar: View {
             .foregroundStyle(.secondary)
             .help("Dismiss")
         }
-        .font(Theme.metaFont)
-        .padding(.horizontal, 8)
+        .statusStrip()
     }
 
     nonisolated static func elapsed(_ seconds: TimeInterval) -> String {

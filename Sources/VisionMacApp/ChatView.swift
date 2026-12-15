@@ -4,9 +4,402 @@ import UniformTypeIdentifiers
 import VisionHarnessCore
 
 /// The conversation: transcript, permission prompts, and the composer.
+///
+/// Each is a view of its own, so each redraws only for what it shows: the transcript for the chat's rows (every
+/// streamed chunk), the composer for typing, the gates for a permission question. A keystroke never re-runs the
+/// transcript, and a streamed chunk never re-runs the composer. They share where the transcript is scrolled
+/// (`TranscriptScroll`), a reference: sending brings the end back into view.
 struct ChatView: View {
     @Environment(AppModel.self) private var model
     let session: SessionVM
+    @State private var scroll = TranscriptScroll()
+
+    private var sparkConfirmShown: Binding<Bool> {
+        Binding(get: { model.spark.confirmTarget != nil },
+                set: { if !$0 { model.spark.confirmTarget = nil } })
+    }
+    private var sparkConfirmTitle: String {
+        guard let t = model.spark.confirmTarget else { return "" }
+        return "Switch \(t.box.name) to \(t.model.title)?"
+    }
+    private var sparkConfirmMessage: String {
+        guard let t = model.spark.confirmTarget else { return "" }
+        let current = t.box.status?.activeModel?.title
+        return (current.map { "\($0) stops, then " } ?? "")
+            + "\(t.model.title) loads (\(t.duration), \(t.model.window.formatted())-token context). Every chat using \(t.box.name) follows it automatically (and OpenClaw, if the box runs it); "
+            + "if it fails to load, the previous model comes back."
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TranscriptView(session: session, scroll: scroll)
+            ChatGates(session: session)
+            ChatComposer(session: session, scroll: scroll)
+        }
+        .background(Theme.canvas)
+        .alert(sparkConfirmTitle, isPresented: sparkConfirmShown) {
+            Button("Switch") {
+                if let target = model.spark.confirmTarget {
+                    Task { await model.spark.swapReporting(target.box, to: target.model.key) }
+                }
+                model.spark.confirmTarget = nil
+            }
+            Button("Cancel", role: .cancel) { model.spark.confirmTarget = nil }
+        } message: {
+            Text(sparkConfirmMessage)
+        }
+    }
+}
+
+/// Whether the end of the transcript is on screen. New output follows the bottom only then: someone who scrolled up
+/// to read is left where they are. Observed, but read only by the jump button, so scrolling redraws nothing else.
+@MainActor @Observable
+final class TranscriptScroll {
+    var atBottom = true
+}
+
+/// The newest permission question, answered inline above the composer.
+private struct ChatGates: View {
+    let session: SessionVM
+
+    var body: some View {
+        if let gate = session.pendingGates.last {
+            GateCard(gate: gate, session: session)
+                .padding(.horizontal, Theme.contentPadding)
+                .padding(.vertical, 10)
+                .frame(maxWidth: Theme.maxTranscriptWidth)
+                .frame(maxWidth: .infinity)
+                .background(.thinMaterial)
+        }
+    }
+}
+
+// MARK: - Transcript
+
+/// The transcript: the rows, the live turn's card, and what follows a finished turn.
+///
+/// Its only inputs are two references, so a redraw of the chat around it (typing, a subagent's tool call, the
+/// composer growing) never reaches it. It re-runs for the rows themselves, and each row is `Equatable` and gets what
+/// it shows as plain values: a streamed chunk redraws the one bubble that grew.
+private struct TranscriptView: View {
+    @Environment(AppModel.self) private var model
+    let session: SessionVM
+    let scroll: TranscriptScroll
+    /// Paces following the bottom while a reply streams (a reference, never observed).
+    @State private var follower = ScrollFollower()
+
+    private let bottomAnchor = "transcript-bottom"
+
+    var body: some View {
+        let entries = session.entries
+        let running = session.running
+        let streamingID = session.streamingID
+        let planPanelOpen = model.config.planPanelOpen
+        let workspaceURL = session.workspaceURL
+        let lastID = entries.last?.id
+        // A turn that ended in an error leaves the way back right under it.
+        let retryPrompt: String? = {
+            guard !running, entries.last?.message?.role == .error,
+                  let prompt = session.promptHistory.last?.text, !prompt.isEmpty else { return nil }
+            return prompt
+        }()
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if entries.isEmpty {
+                        ChatStarterView(session: session) { text in
+                            model.send(text, in: session)
+                        }
+                        .padding(.top, 40)
+                    }
+                    ForEach(TranscriptLayout.items(entries)) { item in
+                        switch item.kind {
+                        case .entry(let entry):
+                            EntryRow(entry: entry, session: session,
+                                     isStreaming: entry.id == streamingID,
+                                     masked: entry.message == nil ? nil : session.masked[entry.id],
+                                     retryPrompt: entry.id == lastID ? retryPrompt : nil,
+                                     planPanelOpen: planPanelOpen,
+                                     workspaceURL: workspaceURL)
+                                .equatable()
+                                .padding(.top, item.gap)
+                        case .tools(let group):
+                            ToolGroupRow(entries: group, workspaceURL: workspaceURL)
+                                .equatable()
+                                .padding(.top, item.gap)
+                        }
+                    }
+                    // The live turn-phase card sits under the newest entry
+                    // while a turn runs; the finished one stays until the
+                    // next turn replaces it.
+                    if let phase = session.visibleTurnPhase {
+                        PhaseCard(state: phase, live: running)
+                            .equatable()
+                            .padding(.leading, Theme.gutter)
+                            .padding(.top, Theme.rowSpacing)
+                            .id("phase-\(phase.turnID)")
+                    }
+                    // While the agent works between replies (a tool running, thinking, a retry): one steady row that
+                    // changes its words, not five spinners that come and go with each tool.
+                    if running, streamingID == nil {
+                        ThinkingRow(session: session)
+                            .padding(.top, Theme.rowSpacing)
+                    }
+                    if !running {
+                        TurnFooter(session: session)
+                    }
+                    // In the lazy stack this exists only while the end of the transcript is on screen, which is
+                    // exactly what `atBottom` needs to know.
+                    Color.clear.frame(height: 1).id(bottomAnchor)
+                        .padding(.top, Theme.rowSpacing)
+                        .onAppear { scroll.atBottom = true }
+                        .onDisappear { scroll.atBottom = false }
+                }
+                .padding(.horizontal, Theme.contentPadding)
+                .padding(.vertical, 20)
+                .frame(maxWidth: Theme.maxTranscriptWidth, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+            .overlay(alignment: .bottom) {
+                JumpToEndButton(session: session, scroll: scroll) {
+                    scroll.atBottom = true
+                    scrollToEnd(proxy, animated: true)
+                }
+            }
+            .onChange(of: entries.count) { _, _ in
+                // Your own message always comes into view; the agent's output only follows the bottom.
+                if session.entries.last?.message?.role == .user { scroll.atBottom = true }
+                if scroll.atBottom { scrollToEnd(proxy, animated: true) }
+            }
+            .onChange(of: Self.lastEntryLength(entries)) { _, _ in follow(proxy) }
+            .onChange(of: session.id) { _, _ in
+                scroll.atBottom = true
+                follower.reset()
+                proxy.scrollTo(bottomAnchor, anchor: .bottom)
+            }
+            .onAppear {
+                proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                // The first pass runs before the transcript has laid out, so
+                // repeat once the run loop has caught up.
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                }
+            }
+        }
+    }
+
+    /// Streaming text changes the last entry without changing the count.
+    static func lastEntryLength(_ entries: [ChatEntry]) -> Int {
+        // (utf8.count is constant-time for native strings; `count` walked the whole reply on every token.) A message
+        // waiting for the agent to read it stays at the bottom; the reply streaming above it is the one that grows.
+        entries.last(where: { $0.message?.steer != .waiting })?.message?.text.utf8.count ?? 0
+    }
+
+    private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool) {
+        follower.didScroll(at: Date())
+        if animated {
+            withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(bottomAnchor, anchor: .bottom) }
+        } else {
+            proxy.scrollTo(bottomAnchor, anchor: .bottom)
+        }
+    }
+
+    /// A streamed chunk grew the reply: keep the end in view, without animation and a few times a second at most.
+    /// (Chunks come about thirty times a second; an animated scroll for each never settled, and the text jittered.)
+    private func follow(_ proxy: ScrollViewProxy) {
+        guard scroll.atBottom else { return }
+        switch follower.request(at: Date()) {
+        case .now:
+            scrollToEnd(proxy, animated: false)
+        case .after(let delay):
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                follower.scheduledFired()
+                if scroll.atBottom { scrollToEnd(proxy, animated: false) }
+            }
+        case .alreadyScheduled:
+            break
+        }
+    }
+}
+
+/// Paces following the bottom of a streaming reply: a scroll at once when the last was long enough ago, otherwise
+/// one more after the interval (so the last chunk is always followed), never several waiting at once.
+@MainActor
+final class ScrollFollower {
+    enum Decision: Equatable {
+        case now
+        case after(TimeInterval)
+        case alreadyScheduled
+    }
+
+    /// The fewest seconds between two follows: about seven a second.
+    static let interval: TimeInterval = 0.15
+
+    private(set) var lastScroll = Date.distantPast
+    private(set) var scheduled = false
+
+    func request(at now: Date) -> Decision {
+        if scheduled { return .alreadyScheduled }
+        let elapsed = now.timeIntervalSince(lastScroll)
+        if elapsed >= Self.interval { return .now }
+        scheduled = true
+        return .after(Self.interval - elapsed)
+    }
+
+    func didScroll(at now: Date) { lastScroll = now }
+
+    func scheduledFired() { scheduled = false }
+
+    func reset() {
+        lastScroll = .distantPast
+        scheduled = false
+    }
+}
+
+/// "Jump to Latest · Run swift test" over the bottom of the transcript while its end is out of view. A view of its
+/// own: it is the only one that reads `atBottom`, so scrolling up or down redraws this button and nothing else.
+private struct JumpToEndButton: View {
+    let session: SessionVM
+    let scroll: TranscriptScroll
+    let action: () -> Void
+
+    var body: some View {
+        if !scroll.atBottom, !session.entries.isEmpty {
+            Button(action: action) {
+                Label(title, systemImage: "arrow.down")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 360)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .padding(.bottom, 8)
+            .help("Scroll to the end of the chat")
+        }
+    }
+
+    private var title: String {
+        guard session.running else { return "Jump to End" }
+        // What the agent is doing right now, out of view below.
+        if let tool = TranscriptLayout.runningTool(in: session.entries) {
+            return "Jump to Latest · \(Theme.toolLabel(tool.name)) \(tool.preview)"
+        }
+        return "Jump to Latest"
+    }
+}
+
+/// How the transcript lays its rows out: consecutive finished tool calls fold into one line, and rows of the same
+/// run of work sit closer together than the turns of the conversation.
+enum TranscriptLayout {
+    /// One row of the transcript: an entry, or a run of finished tool calls shown as one line.
+    struct Item: Identifiable, Equatable {
+        enum Kind: Equatable {
+            case entry(ChatEntry)
+            case tools([ChatEntry])
+        }
+
+        let id: String
+        let kind: Kind
+        /// Space above the row.
+        let gap: CGFloat
+
+        var isTool: Bool {
+            switch kind {
+            case .tools: true
+            case .entry(let entry): entry.tool != nil
+            }
+        }
+    }
+
+    /// The fewest finished tool calls in a row that fold into one line. (Two stay as they are: folding them saves
+    /// nothing.)
+    static let minimumGroup = 3
+    /// The space between two tool rows of the same run of work.
+    static let toolGap: CGFloat = 4
+
+    /// Whether an entry can fold into a run: a tool call that finished and worked. A running call, a failed one, a
+    /// skill being used, and one that captured pictures stay on their own.
+    static func foldable(_ entry: ChatEntry) -> Bool {
+        guard case .tool(let activity) = entry.kind else { return false }
+        return activity.isOk == true && activity.name != UseSkillTool.name && activity.images.isEmpty
+    }
+
+    static func items(_ entries: [ChatEntry]) -> [Item] {
+        var items: [Item] = []
+        items.reserveCapacity(entries.count)
+        var run: [ChatEntry] = []
+        var previousIsTool = false
+
+        func append(_ id: String, _ kind: Item.Kind, isTool: Bool) {
+            let gap: CGFloat = items.isEmpty ? 0 : (isTool && previousIsTool ? toolGap : Theme.rowSpacing)
+            items.append(Item(id: id, kind: kind, gap: gap))
+            previousIsTool = isTool
+        }
+        func flush() {
+            guard !run.isEmpty else { return }
+            if run.count >= minimumGroup {
+                // Known by its first call: the line keeps its place (and whether it is open) as more calls join it.
+                append("tools-" + run[0].id, .tools(run), isTool: true)
+            } else {
+                for entry in run { append(entry.id, .entry(entry), isTool: true) }
+            }
+            run.removeAll(keepingCapacity: true)
+        }
+
+        for entry in entries {
+            if foldable(entry) {
+                run.append(entry)
+            } else {
+                flush()
+                append(entry.id, .entry(entry), isTool: entry.tool != nil)
+            }
+        }
+        flush()
+        return items
+    }
+
+    /// "Used 9 tools · Read ×4 · Search ×3 · Run ×2" — the commonest first.
+    static func summary(of entries: [ChatEntry]) -> String {
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        for entry in entries {
+            guard let tool = entry.tool else { continue }
+            let label = Theme.toolLabel(tool.name)
+            if counts[label] == nil { order.append(label) }
+            counts[label, default: 0] += 1
+        }
+        let total = counts.values.reduce(0, +)
+        let parts = order.enumerated()
+            .sorted { (counts[$0.element]!, -$0.offset) > (counts[$1.element]!, -$1.offset) }
+            .map { counts[$0.element]! > 1 ? "\($0.element) ×\(counts[$0.element]!)" : $0.element }
+        return (["Used \(total) tool\(total == 1 ? "" : "s")"] + parts).joined(separator: " · ")
+    }
+
+    /// The tool call still in flight, looked for among the newest rows only. A call starts at the end of the
+    /// transcript and the rows after it are few (its siblings, a message sent meanwhile), so this never walks a long
+    /// transcript the way a full search did when nothing was running.
+    static func runningTool(in entries: [ChatEntry], lookBack: Int = 24) -> ToolActivity? {
+        for entry in entries.reversed().prefix(lookBack) {
+            if let tool = entry.tool, !tool.isFinished { return tool }
+        }
+        return nil
+    }
+}
+
+// MARK: - Composer
+
+/// The composer and everything that hangs on it: the bars above it, the draft, its attachments and chips, the
+/// history walk, sending.
+private struct ChatComposer: View {
+    @Environment(AppModel.self) private var model
+    let session: SessionVM
+    let scroll: TranscriptScroll
 
     @State private var draft = ""
     /// Grows with the draft, between one line and a sensible ceiling.
@@ -32,54 +425,17 @@ struct ChatView: View {
     /// the message (see `ComposerLinks`). Those waiting in other chats' boxes are stashed like the folders.
     @State private var fileLinks: [String] = []
     @State private var fileLinkStash: [String: [String]] = [:]
-    /// Whether the end of the transcript is on screen. New output follows the bottom only then: someone who
-    /// scrolled up to read is left where they are.
-    @State private var atBottom = true
     /// ⌃↑/⌃↓ (or ⌥⌘↑/⌥⌘↓) in the composer: the walk through the prompts sent before.
     @State private var recall = PromptRecall()
 
     private var transport: AppTransport { model.transport }
 
-    private var sparkConfirmShown: Binding<Bool> {
-        Binding(get: { model.spark.confirmTarget != nil },
-                set: { if !$0 { model.spark.confirmTarget = nil } })
-    }
-    private var sparkConfirmTitle: String {
-        guard let t = model.spark.confirmTarget else { return "" }
-        return "Switch \(t.box.name) to \(t.model.title)?"
-    }
-    private var sparkConfirmMessage: String {
-        guard let t = model.spark.confirmTarget else { return "" }
-        let current = t.box.status?.activeModel?.title
-        return (current.map { "\($0) stops, then " } ?? "")
-            + "\(t.model.title) loads (\(t.duration), \(t.model.window.formatted())-token context). Every chat using \(t.box.name) follows it automatically (and OpenClaw, if the box runs it); "
-            + "if it fails to load, the previous model comes back."
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
-            // The transcript changes with every streamed chunk: in a scope of its own, so the composer and the
-            // prompts don't redraw with it (see `ObservationScope`).
-            ObservationScope { transcript }
-            gates
-            composer
-        }
-        .background(Theme.canvas)
+        composer
         .onChange(of: draft) { _, text in
             guard text.hasPrefix("/"), slashSkillsRevision != transport.skillsRevision || slashSkills.isEmpty else { return }
             slashSkillsRevision = transport.skillsRevision
-            slashSkills = transport.skills(for: session)
-        }
-        .alert(sparkConfirmTitle, isPresented: sparkConfirmShown) {
-            Button("Switch") {
-                if let target = model.spark.confirmTarget {
-                    Task { await model.spark.swapReporting(target.box, to: target.model.key) }
-                }
-                model.spark.confirmTarget = nil
-            }
-            Button("Cancel", role: .cancel) { model.spark.confirmTarget = nil }
-        } message: {
-            Text(sparkConfirmMessage)
+            loadSlashSkills()
         }
         .onChange(of: model.code.pendingMention) { _, mention in
             guard let mention else { return }
@@ -129,7 +485,6 @@ struct ChatView: View {
             let saved = ComposerLinks.restore(transport.savedDraft(newID), chips: chipLinks)
             draft = saved
             restoredDraft = !saved.isEmpty
-            atBottom = true
             recall.reset(items: [])
             takeReturnedDraft()
         }
@@ -182,118 +537,6 @@ struct ChatView: View {
         return links.isEmpty ? text : ComposerLinks.compose(text, links: links)
     }
 
-    // MARK: - Transcript
-
-    private var transcript: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: Theme.rowSpacing) {
-                    if session.entries.isEmpty {
-                        ChatStarterView(session: session) { text in
-                            model.send(text, in: session)
-                        }
-                        .padding(.top, 40)
-                    }
-                    ForEach(session.entries) { entry in
-                        EntryRow(entry: entry, session: session)
-                            .id(entry.id)
-                    }
-                    // The live turn-phase card sits under the newest entry
-                    // while a turn runs; the finished one stays until the
-                    // next turn replaces it.
-                    if let phase = session.visibleTurnPhase {
-                        PhaseCard(state: phase, live: session.running)
-                            .padding(.leading, Theme.gutter)
-                            .id("phase-\(phase.turnID)")
-                    }
-                    if !session.running, session.promptHistory.count > 1 {
-                        PromptHistoryView(session: session)
-                            .padding(.leading, Theme.gutter)
-                    }
-                    if session.running, session.entries.last?.tool?.isFinished ?? true {
-                        ThinkingRow(session: session)
-                    }
-                    if !session.changedFiles.isEmpty {
-                        ProducedFilesRow(session: session)
-                    }
-                    // In the lazy stack this exists only while the end of the transcript is on screen, which is
-                    // exactly what `atBottom` needs to know.
-                    Color.clear.frame(height: 1).id(bottomAnchor)
-                        .onAppear { atBottom = true }
-                        .onDisappear { atBottom = false }
-                }
-                .padding(.horizontal, Theme.contentPadding)
-                .padding(.vertical, 20)
-                .frame(maxWidth: Theme.maxTranscriptWidth, alignment: .leading)
-                .frame(maxWidth: .infinity)
-            }
-            .overlay(alignment: .bottom) {
-                if !atBottom, !session.entries.isEmpty {
-                    Button {
-                        atBottom = true
-                        scroll(proxy)
-                    } label: {
-                        Label(session.running ? "Jump to Latest" : "Jump to End", systemImage: "arrow.down")
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(.regularMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.bottom, 8)
-                    .help("Scroll to the end of the chat")
-                }
-            }
-            .onChange(of: session.entries.count) { _, _ in
-                // Your own message always comes into view; the agent's output only follows the bottom.
-                if session.entries.last?.message?.role == .user { atBottom = true }
-                if atBottom { scroll(proxy) }
-            }
-            .onChange(of: lastEntryLength) { _, _ in if atBottom { scroll(proxy) } }
-            .onChange(of: session.id) { _, _ in
-                proxy.scrollTo(bottomAnchor, anchor: .bottom)
-            }
-            .onAppear {
-                proxy.scrollTo(bottomAnchor, anchor: .bottom)
-                // The first pass runs before the transcript has laid out, so
-                // repeat once the run loop has caught up.
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                    proxy.scrollTo(bottomAnchor, anchor: .bottom)
-                }
-            }
-        }
-    }
-
-    private let bottomAnchor = "transcript-bottom"
-
-    /// Streaming text changes the last entry without changing the count.
-    private var lastEntryLength: Int {
-        // (utf8.count is constant-time for native strings; `count` walked the whole reply on every token.) A message
-        // waiting for the agent to read it stays at the bottom; the reply streaming above it is the one that grows.
-        session.entries.last(where: { $0.message?.steer != .waiting })?.message?.text.utf8.count ?? 0
-    }
-
-    private func scroll(_ proxy: ScrollViewProxy) {
-        withAnimation(.easeOut(duration: 0.15)) {
-            proxy.scrollTo(bottomAnchor, anchor: .bottom)
-        }
-    }
-
-    // MARK: - Gates
-
-    @ViewBuilder
-    private var gates: some View {
-        if let gate = session.pendingGates.last {
-            GateCard(gate: gate, session: session)
-                .padding(.horizontal, Theme.contentPadding)
-                .padding(.vertical, 10)
-                .frame(maxWidth: Theme.maxTranscriptWidth)
-                .frame(maxWidth: .infinity)
-                .background(.thinMaterial)
-        }
-    }
-
     // MARK: - Composer
 
     private var composer: some View {
@@ -305,29 +548,17 @@ struct ChatView: View {
             } else if let checkpoint = session.goalCheckpoint, !session.running {
                 GoalResumeBanner(checkpoint: checkpoint, session: session)
             }
-            if !session.runningBackgroundJobs.isEmpty || !session.runningAgentRuns.isEmpty {
-                SubagentsBar(session: session)
-            }
+            // Always here, and nothing while no subagent runs: only the bar reads the subagents, which change with
+            // every one of their tool calls, so those redraw the bar and not the composer.
+            SubagentsBar(session: session)
             if !slashMatches.isEmpty {
                 SlashHints(matches: slashMatches) { usage in
                     let word = usage.split(separator: " ").first.map(String.init) ?? usage
                     draft = word + " "
                 }
             }
-            // (Finding the running tool reads the whole transcript, so it is scoped like the transcript is.)
-            ObservationScope {
-                if let tool = session.runningTool {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text("\(Theme.toolLabel(tool.name).lowercased()) \(tool.preview)")
-                            .font(Theme.metaFont)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                    }
-                }
-            }
+            // (What the running tool is doing shows in the transcript's working row, and on the jump button while
+            // the end of the transcript is out of view: not a third time here.)
 
             if recall.isBrowsing {
                 recallBar
@@ -378,32 +609,40 @@ struct ChatView: View {
     /// Inside the card, under the prompt: attach, how the chat runs (permissions, model, thinking, skills), the
     /// context meter, and send or stop.
     private var controlsRow: some View {
-        HStack(spacing: 8) {
+        // The meter's figures, worked out once for whichever of its forms fits (it used to be asked three times per
+        // keystroke, each walking the draft).
+        let limit = transport.contextLimit()
+        let used = transport.contextUsed(for: session.id, draft: "") + ContextGauge.draftTokens(draft)
+        let gaugeHelp = ContextGauge.helpText(used: used, limit: limit, transport: transport, usage: session.lastUsage)
+        return HStack(spacing: 8) {
             attachMenu
             DictationMicButton()
                 .disabled(!composerEnabled)
             // The controls scroll rather than truncate when the window is narrow.
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    Label(session.preset.label, systemImage: session.preset.icon)
-                        .foregroundStyle(session.preset == .fullAccess ? Theme.errorTint : .secondary)
+                    // How the agent may act, as a glyph: coloured only when it isn't the usual workspace-write.
+                    Image(systemName: session.preset.icon)
+                        .foregroundStyle(session.preset == .workspaceWrite ? Color.secondary : session.preset.tint)
+                        .help("\(session.preset.label): \(session.preset.detail)")
+                        .accessibilityLabel("Permissions: \(session.preset.label)")
                     ModelMenu(session: session)
                     ThinkingMenu(session: session)
                     SkillsButton(session: session)
-                    // The unsent prompt is saved every couple of seconds;
-                    // this clears it (and the field) on demand.
-                    if !draft.isEmpty || restoredDraft {
+                    // The unsent prompt is saved every couple of seconds. A draft brought back from disk can be
+                    // cleared (with the field) in one click; one being typed is cleared the usual way.
+                    if restoredDraft {
                         Button {
                             draft = ""
                             restoredDraft = false
                             transport.clearDraft(session.id)
                         } label: {
-                            Label("Clear draft", systemImage: "eraser")
-                                .labelStyle(.titleAndIcon)
+                            Image(systemName: "eraser")
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
-                        .help("Clear the unsent prompt (it is saved automatically every few seconds)")
+                        .help("Clear the draft brought back from last time (unsent prompts are saved automatically every few seconds)")
+                        .accessibilityLabel("Clear draft")
                     }
                     // (Adding a folder and sending to Guardian are in the + menu; the project is in the
                     // window's toolbar. They are not repeated here: this row is the model and how it runs.)
@@ -411,24 +650,17 @@ struct ChatView: View {
                 .fixedSize()
             }
             .frame(minWidth: 60, maxWidth: .infinity, alignment: .leading)
-            // Narrow (code mode's chat pane): the last turn's usage gives way, then the token figures.
+            // Narrow (code mode's chat pane): the token figures give way to the ring and the percentage. (The last
+            // turn's tokens in and out are in the meter's tooltip.)
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    if let usage = session.lastUsage {
-                        Text("\(usage.promptTokens.formatted()) in · \(usage.completionTokens.formatted()) out")
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                    ContextGaugeView(session: session, draft: draft)
-                }
-                .fixedSize()
-                ContextGaugeView(session: session, draft: draft)
+                ContextGauge(used: used, limit: limit, help: gaugeHelp)
                     .fixedSize()
-                // Narrower still: the ring and the percentage alone.
-                ContextGaugeView(session: session, draft: draft, compact: true)
+                ContextGauge(used: used, limit: limit, help: gaugeHelp, compact: true)
                     .fixedSize()
             }
             .layoutPriority(1)
+            // A model change (or the first look) asks the server what window it serves; the meter follows the answer.
+            .task(id: transport.activeModelID ?? "") { transport.ensureContextProbe() }
             sendButtons
         }
         .font(Theme.metaFont)
@@ -512,10 +744,9 @@ struct ChatView: View {
                     .foregroundStyle(.tertiary)
                 Spacer(minLength: 0)
             }
-            .font(Theme.metaFont)
             .foregroundStyle(.secondary)
             .lineLimit(1)
-            .padding(.horizontal, 8)
+            .statusStrip()
         }
     }
 
@@ -596,7 +827,7 @@ struct ChatView: View {
         fileLinks = []
         transport.clearDraft(session.id)
         restoredDraft = false
-        atBottom = true
+        scroll.atBottom = true
     }
 
     /// Pick an image from disk and stage it as an attachment.
@@ -713,6 +944,59 @@ struct ChatView: View {
         if !draft.isEmpty, !draft.hasSuffix(" ") { draft += " " }
         draft += "@\(path) "
     }
+
+    /// The skills the "/" autocomplete offers, read off the main thread (it walks every skill folder on disk, which
+    /// stalled the first "/" typed) and shared with the empty chat's openers (`SlashSkillCache`).
+    private func loadSlashSkills() {
+        let project = session.workspaceURL
+        let revision = transport.skillsRevision
+        let sources = model.config.skillSources
+        if let cached = SlashSkillCache.cached(project: project, revision: revision, sources: sources) {
+            slashSkills = cached
+            return
+        }
+        let locations = transport.skillLocations
+        let sessionID = session.id
+        Task { @MainActor in
+            let loaded = await SlashSkillCache.load(project: project, revision: revision, sources: sources,
+                                                    locations: locations)
+            guard session.id == sessionID else { return }
+            slashSkills = loaded
+        }
+    }
+}
+
+/// Skills as a chat sees them, read once per project and skills revision: both the "/" autocomplete and an empty
+/// chat's openers ask, and the read walks every skill folder and rule file on disk. Read off the main thread.
+@MainActor
+enum SlashSkillCache {
+    private struct Key: Hashable {
+        let project: String?
+        let revision: Int
+        let sources: Int
+    }
+
+    private static var entries: [Key: [Skill]] = [:]
+
+    private static func key(_ project: URL?, _ revision: Int, _ sources: SkillSources) -> Key {
+        Key(project: project?.standardizedFileURL.path, revision: revision, sources: Int(sources.rawValue))
+    }
+
+    static func cached(project: URL?, revision: Int, sources: SkillSources) -> [Skill]? {
+        entries[key(project, revision, sources)]
+    }
+
+    static func load(project: URL?, revision: Int, sources: SkillSources, locations: SkillLocations) async -> [Skill] {
+        let key = key(project, revision, sources)
+        if let hit = entries[key] { return hit }
+        let skills = await Task.detached(priority: .userInitiated) {
+            SkillCatalog.loadAll(project: project, locations: locations, sources: sources)
+        }.value
+        // An older revision's lists are stale for good.
+        entries = entries.filter { $0.key.revision == revision }
+        entries[key] = skills
+        return skills
+    }
 }
 
 // MARK: - Composer field
@@ -781,12 +1065,15 @@ struct ComposerField: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             parent.text = textView.string
-            reportHeight(textView)
+            // Typing is never inside a SwiftUI update, so the new height goes in at once: the field doesn't draw a
+            // frame at the old height after Shift-Return and then jump.
+            reportHeight(textView, immediately: true)
         }
 
         /// An NSViewRepresentable has no intrinsic size in SwiftUI, so without
-        /// this the field expands to swallow the whole pane.
-        func reportHeight(_ textView: NSTextView) {
+        /// this the field expands to swallow the whole pane. From `updateNSView` (inside a SwiftUI update) the
+        /// change waits for the next turn of the run loop; from typing it is set at once.
+        func reportHeight(_ textView: NSTextView, immediately: Bool = false) {
             guard let layoutManager = textView.layoutManager,
                   let container = textView.textContainer else { return }
             layoutManager.ensureLayout(for: container)
@@ -796,7 +1083,11 @@ struct ComposerField: NSViewRepresentable {
                              ComposerField.maxHeight)
             guard abs(target - parent.height) > 0.5 else { return }
             let binding = parent.$height
-            DispatchQueue.main.async { binding.wrappedValue = target }
+            if immediately {
+                binding.wrappedValue = target
+            } else {
+                DispatchQueue.main.async { binding.wrappedValue = target }
+            }
         }
 
         func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -855,41 +1146,59 @@ private struct RoundButton: View {
 
 // MARK: - Rows
 
-/// One transcript row, dispatched on its kind.
-private struct EntryRow: View {
+/// One transcript row, dispatched on its kind. It gets what it shows as plain values, worked out once by the
+/// transcript, and is `Equatable` on them: a redraw of the transcript (a chunk streaming into another bubble) skips
+/// every row whose values are the same. The session is only for its actions, never read while drawing.
+private struct EntryRow: View, Equatable {
     @Environment(AppModel.self) private var model
     let entry: ChatEntry
     let session: SessionVM
+    /// This bubble is receiving streamed deltas.
+    let isStreaming: Bool
+    /// What the shield masked before this answer's request went out.
+    let masked: ShieldReport?
+    /// The prompt to send again, on the last row only when it is an error and the chat is idle.
+    let retryPrompt: String?
+    let planPanelOpen: Bool
+    let workspaceURL: URL?
+
+    nonisolated static func == (a: EntryRow, b: EntryRow) -> Bool {
+        a.session === b.session && a.isStreaming == b.isStreaming && a.planPanelOpen == b.planPanelOpen
+            && a.retryPrompt == b.retryPrompt && a.masked == b.masked && a.workspaceURL == b.workspaceURL
+            && a.entry == b.entry
+    }
 
     var body: some View {
         switch entry.kind {
         case .message(let body):
-            MessageRow(body: body, at: entry.at, streaming: session.streamingID == entry.id, masked: session.masked[entry.id])
-            // A turn that ended in an error leaves the way back right under it, instead of a prompt to retype.
-            if body.role == .error, !session.running, entry.id == session.entries.last?.id,
-               let prompt = session.promptHistory.last, !prompt.text.isEmpty {
-                HStack(spacing: 8) {
-                    Button {
-                        model.send(prompt.text, in: session)
-                    } label: {
-                        Label("Try Again", systemImage: "arrow.clockwise")
+            // (One view, so the transcript's spacing goes above the row and not between its parts.)
+            VStack(alignment: .leading, spacing: 10) {
+                MessageRow(body: body, at: entry.at, streaming: isStreaming, masked: masked)
+                // A turn that ended in an error leaves the way back right under it, instead of a prompt to retype.
+                if body.role == .error, let prompt = retryPrompt {
+                    HStack(spacing: 8) {
+                        Button {
+                            model.send(prompt, in: session)
+                        } label: {
+                            Label("Try Again", systemImage: "arrow.clockwise")
+                        }
+                        .help("Send the same prompt again (attachments aren't sent again — use Edit and Resend to add them)")
+                        Button("Edit and Resend") { model.pendingComposerText = prompt }
+                            .help("Put the prompt back in the box to change it first")
                     }
-                    .help("Send the same prompt again (attachments aren't sent again — use Edit and Resend to add them)")
-                    Button("Edit and Resend") { model.pendingComposerText = prompt.text }
-                        .help("Put the prompt back in the box to change it first")
+                    .controlSize(.small)
+                    .padding(.leading, Theme.gutter)
                 }
-                .controlSize(.small)
-                .padding(.leading, Theme.gutter)
             }
         case .tool(let activity):
             if activity.name == UseSkillTool.name {
                 SkillCard(activity: activity)
             } else {
-                ToolCard(activity: activity, session: session)
+                ToolCard(activity: activity, workspaceURL: workspaceURL)
             }
         case .todos(let items):
             // With the plan panel open the plan is there; the transcript keeps just a line.
-            if model.config.planPanelOpen {
+            if planPanelOpen {
                 CollapsedTodoCard(items: items)
             } else {
                 TodoCard(items: items)
@@ -900,7 +1209,60 @@ private struct EntryRow: View {
     }
 }
 
-private struct MessageRow: View {
+/// A run of finished tool calls as one quiet line — "Used 9 tools · Read ×4 · Search ×3 · Run ×2" — that opens to
+/// the calls themselves. A long agent run reads as its prose, not as a wall of near-identical cards.
+private struct ToolGroupRow: View, Equatable {
+    let entries: [ChatEntry]
+    let workspaceURL: URL?
+    @State private var expanded = false
+
+    nonisolated static func == (a: ToolGroupRow, b: ToolGroupRow) -> Bool {
+        a.workspaceURL == b.workspaceURL && a.entries == b.entries
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: TranscriptLayout.toolGap) {
+            Button {
+                withAnimation(.easeOut(duration: 0.12)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "wrench.and.screwdriver")
+                        .font(Theme.glyphFont)
+                        .foregroundStyle(Theme.successTint)
+                        .frame(width: Theme.statusSlot)
+                    Text(TranscriptLayout.summary(of: entries))
+                        .font(Theme.metaFont)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(Theme.chevronFont)
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .frame(width: Theme.statusSlot, height: Theme.statusSlot)
+                }
+                .padding(8)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.corner))
+                .overlay(RoundedRectangle(cornerRadius: Theme.corner).strokeBorder(Theme.hairline, lineWidth: 1))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(expanded ? "Hide these tool calls" : "Show each tool call and its result")
+            .padding(.leading, Theme.gutter)
+
+            if expanded {
+                ForEach(entries) { entry in
+                    if let activity = entry.tool {
+                        ToolCard(activity: activity, workspaceURL: workspaceURL)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct MessageRow: View, Equatable {
     let body_: MessageBody
     let at: Date
     /// True while this bubble is receiving streamed deltas (its markdown
@@ -924,12 +1286,8 @@ private struct MessageRow: View {
                 // A reply reads as plain text; notices and errors keep their sign.
                 if body_.role != .assistant { marker }
                 VStack(alignment: .leading, spacing: 4) {
-                    if streaming {
-                        // The bubble currently receiving deltas: throttled parse.
-                        MarkdownView(source: body_.text, throttled: true)
-                    } else {
-                        MarkdownView(source: body_.text)
-                    }
+                    // One view while it streams and after: the end of the stream doesn't rebuild the reply.
+                    MarkdownView(source: body_.text, throttled: streaming)
                     if let masked, let summary = masked.summary {
                         MaskedChip(summary: summary, categories: masked.categories)
                     }
@@ -978,7 +1336,7 @@ private struct MessageRow: View {
             if let steer = body_.steer {
                 Label(steer == .waiting ? "Sent while working — read at the agent's next step" : "Read by the agent",
                       systemImage: steer == .waiting ? "clock" : "checkmark")
-                    .font(.system(size: 10.5))
+                    .font(Theme.captionFont)
                     .foregroundStyle(.secondary)
                     .help(steer == .waiting
                           ? "The agent is in the middle of a step. It reads this before its next one; if it stops first, the message comes back to the box."
@@ -1046,7 +1404,7 @@ private struct MaskedChip: View {
     var body: some View {
         Button { showing.toggle() } label: {
             Label(summary, systemImage: "eye.slash")
-                .font(.system(size: 10.5))
+                .font(Theme.captionFont)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 7).padding(.vertical, 2)
                 .background(Theme.surface, in: Capsule())
@@ -1071,8 +1429,11 @@ private struct MaskedChip: View {
 private struct ToolCard: View {
     @Environment(AppModel.self) private var model
     let activity: ToolActivity
-    let session: SessionVM
+    /// The chat's project, for the paths the file tools name.
+    let workspaceURL: URL?
     @State private var expanded = false
+    /// A long result opened in full (it starts cut at `ToolOutputPreview`'s limits).
+    @State private var showAll = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1090,15 +1451,33 @@ private struct ToolCard: View {
 
             if expanded, let output = activity.output, !output.isEmpty {
                 Divider().padding(.vertical, 6)
+                // A build log can run to megabytes, and laying it out in one go froze the window: the first part
+                // shows, and the rest is a click away (or copied whole).
+                let preview = showAll ? ToolOutputPreview(text: output, cut: false) : ToolOutputPreview(output)
                 // Both ways: a long result is read by scrolling down, not just the first twenty lines of it.
                 ScrollView([.horizontal, .vertical]) {
-                    Text(output)
+                    Text(preview.text)
                         .font(Theme.mono(11))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 260)
                 .padding(.bottom, 2)
+                if preview.cut {
+                    HStack(spacing: 10) {
+                        Text("Showing the first \(preview.shownLines.formatted()) of \(preview.totalLines.formatted()) lines")
+                            .foregroundStyle(.secondary)
+                        Button("Show All") { showAll = true }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Theme.accent)
+                        Button("Copy Full Output") { copyToPasteboard(output) }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Theme.accent)
+                        Spacer(minLength: 0)
+                    }
+                    .font(Theme.metaFont)
+                    .padding(.top, 4)
+                }
             }
         }
         .padding(8)
@@ -1128,9 +1507,9 @@ private struct ToolCard: View {
     private var header: some View {
         HStack(spacing: 7) {
             Image(systemName: Theme.toolIcon(activity.name))
-                .font(.system(size: 11))
+                .font(Theme.glyphFont)
                 .foregroundStyle(tint)
-                .frame(width: 14)
+                .frame(width: Theme.statusSlot)
             Text(Theme.toolLabel(activity.name))
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
@@ -1141,24 +1520,28 @@ private struct ToolCard: View {
                 // that identifies it.
                 .truncationMode(.head)
             Spacer(minLength: 4)
-            if activity.isFinished {
-                if let summary = activity.summary, !summary.isEmpty {
-                    Text(summary)
-                        .font(Theme.metaFont)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 180, alignment: .trailing)
-                }
-                if activity.output?.isEmpty == false {
+            if activity.isFinished, let summary = activity.summary, !summary.isEmpty {
+                Text(summary)
+                    .font(Theme.metaFont)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 180, alignment: .trailing)
+            }
+            // The spinner and the chevron share one fixed square, so the row keeps its height when the call ends.
+            Group {
+                if !activity.isFinished {
+                    StatusSpinner()
+                } else if activity.output?.isEmpty == false {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(Theme.chevronFont)
                         .foregroundStyle(.tertiary)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
+                } else {
+                    Color.clear
                 }
-            } else {
-                ProgressView().controlSize(.small).scaleEffect(0.7)
             }
+            .frame(width: Theme.statusSlot, height: Theme.statusSlot)
         }
         .contentShape(Rectangle())
     }
@@ -1175,8 +1558,64 @@ private struct ToolCard: View {
     private var resolvedURL: URL? {
         guard isFilePath, !activity.preview.isEmpty else { return nil }
         if activity.preview.hasPrefix("/") { return URL(fileURLWithPath: activity.preview) }
-        guard let root = session.workspaceURL else { return nil }
+        guard let root = workspaceURL else { return nil }
         return root.appendingPathComponent(activity.preview)
+    }
+}
+
+/// A tool's result as the expanded card shows it: the first `maxLines` lines and at most `maxBytes`, so opening a
+/// huge result never lays out megabytes of text at once.
+struct ToolOutputPreview: Equatable {
+    static let maxLines = 2_000
+    static let maxBytes = 64 * 1_024
+
+    let text: String
+    /// Whether some of the result was left out.
+    let cut: Bool
+    let shownLines: Int
+    let totalLines: Int
+
+    private init(text: String, cut: Bool, shownLines: Int, totalLines: Int) {
+        self.text = text
+        self.cut = cut
+        self.shownLines = shownLines
+        self.totalLines = totalLines
+    }
+
+    /// All of `text`.
+    init(text: String, cut: Bool) {
+        let lines = Self.lineCount(text.utf8)
+        self.init(text: text, cut: cut, shownLines: lines, totalLines: lines)
+    }
+
+    init(_ output: String, maxLines: Int = ToolOutputPreview.maxLines, maxBytes: Int = ToolOutputPreview.maxBytes) {
+        let utf8 = output.utf8
+        // Short enough on both counts: as it is (counting lines only when it might be over).
+        if utf8.count <= maxBytes, utf8.count < maxLines || Self.lineCount(utf8) <= maxLines {
+            self.init(text: output, cut: false)
+            return
+        }
+        var end = utf8.startIndex
+        var lines = 1
+        var bytes = 0
+        var index = utf8.startIndex
+        while index != utf8.endIndex {
+            if utf8[index] == UInt8(ascii: "\n") {
+                if lines == maxLines { break }
+                lines += 1
+            }
+            bytes += 1
+            if bytes > maxBytes { break }
+            index = utf8.index(after: index)
+            end = index
+        }
+        // Back up to a character boundary rather than cut one in half.
+        while end > output.startIndex, String.Index(end, within: output) == nil { end = utf8.index(before: end) }
+        self.init(text: String(output[..<end]), cut: true, shownLines: lines, totalLines: Self.lineCount(utf8))
+    }
+
+    private static func lineCount(_ utf8: String.UTF8View) -> Int {
+        utf8.reduce(1) { $1 == UInt8(ascii: "\n") ? $0 + 1 : $0 }
     }
 }
 
@@ -1193,22 +1632,28 @@ private struct SkillCard: View {
             } label: {
                 HStack(spacing: 7) {
                     Image(systemName: "graduationcap.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(activity.isOk == false ? Theme.errorTint : Color.accentColor)
-                        .frame(width: 14)
+                        .font(Theme.glyphFont)
+                        .foregroundStyle(activity.isOk == false ? Theme.errorTint : Theme.accent)
+                        .frame(width: Theme.statusSlot)
                     (Text("Using the ") + Text(activity.preview).fontWeight(.semibold) + Text(" skill"))
                         .font(.system(size: 12))
                     Spacer(minLength: 4)
-                    if !activity.isFinished {
-                        ProgressView().controlSize(.small).scaleEffect(0.7)
-                    } else if activity.isOk == false, let summary = activity.summary {
+                    if activity.isFinished, activity.isOk == false, let summary = activity.summary {
                         Text(summary).font(Theme.metaFont).foregroundStyle(Theme.errorTint).lineLimit(1)
-                    } else if activity.output?.isEmpty == false {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
                     }
+                    Group {
+                        if !activity.isFinished {
+                            StatusSpinner()
+                        } else if !(activity.isOk == false && activity.summary != nil), activity.output?.isEmpty == false {
+                            Image(systemName: "chevron.right")
+                                .font(Theme.chevronFont)
+                                .foregroundStyle(.tertiary)
+                                .rotationEffect(.degrees(expanded ? 90 : 0))
+                        } else {
+                            Color.clear
+                        }
+                    }
+                    .frame(width: Theme.statusSlot, height: Theme.statusSlot)
                 }
                 .contentShape(Rectangle())
             }
@@ -1225,7 +1670,7 @@ private struct SkillCard: View {
             }
         }
         .padding(8)
-        .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: Theme.corner))
+        .background(Theme.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: Theme.corner))
         .overlay(RoundedRectangle(cornerRadius: Theme.corner).strokeBorder(Theme.hairline))
         .padding(.leading, Theme.gutter)
     }
@@ -1358,20 +1803,32 @@ private struct CompactionCard: View {
 /// working badge, runtime vs estimate, stamped steps) → Results. Validation
 /// happens between execution and results; when it loops back, the card says
 /// so and returns to the execution badge.
-struct PhaseCard: View {
+struct PhaseCard: View, Equatable {
     let state: TurnPhaseState
     /// Whether the turn is still running. A turn that was stopped, or that failed, leaves its card in whatever
     /// phase it had reached: it then says so, instead of "Executing" with a spinner and a runtime that counts on.
     var live = true
-    /// Keeps the runtime ticking and the badge animating.
-    @State private var tick = Date()
-    @State private var pulse = false
     @State private var showSteps = false
     @State private var showDraft = false
 
+    nonisolated static func == (a: PhaseCard, b: PhaseCard) -> Bool {
+        a.live == b.live && a.state == b.state
+    }
+
+    /// The phases in the order a turn goes through them.
+    nonisolated static let order: [TurnPhaseState.Phase] = [.planning, .execution, .validation, .results]
+
+    /// Whether `phase` is behind a turn now in `current`: every phase is once results are in, otherwise the ones
+    /// before the current one. (Validation sending the work back to execution makes validation not done again.)
+    nonisolated static func isDone(_ phase: TurnPhaseState.Phase, current: TurnPhaseState.Phase) -> Bool {
+        if current == .results { return true }
+        guard let mine = order.firstIndex(of: phase), let now = order.firstIndex(of: current) else { return false }
+        return mine < now
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // The phase strip: done phases tick, the live one animates.
+            // The phase strip: done phases tick, the live one pulses.
             HStack(spacing: 10) {
                 phaseChip(.planning)
                 chevron
@@ -1394,7 +1851,7 @@ struct PhaseCard: View {
             if ended {
                 // The last step recorded is why it ended (stopped, or the error).
                 Text(state.steps.last?.text ?? "This turn ended before it finished.")
-                    .font(.system(size: 11))
+                    .font(Theme.metaFont)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
@@ -1418,18 +1875,13 @@ struct PhaseCard: View {
             RoundedRectangle(cornerRadius: Theme.corner)
                 .strokeBorder(outline, lineWidth: 1)
         )
-        .task(id: "\(state.phase)-\(live)") {
-            // One timer per phase: the runtime line and the pulsing badge. Nothing ticks once the turn is over.
-            while !Task.isCancelled, live, state.phase != .results {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                tick = Date()
-                pulse.toggle()
-            }
-        }
     }
 
     /// The turn is over without having reached its results.
     private var ended: Bool { !live && state.phase != .results }
+
+    /// Something still moves on the card: the turn is live and not yet at its results.
+    private var ticking: Bool { live && state.phase != .results }
 
     // MARK: Pieces
 
@@ -1441,17 +1893,17 @@ struct PhaseCard: View {
 
     private func phaseChip(_ phase: TurnPhaseState.Phase) -> some View {
         let isLive = phase == state.phase && !ended
-        let isDone = state.phase == .results ||
-            (state.phase == .validation && phase == .planning) ||
-            (state.phase == .validation && phase == .execution && false) ||
-            (state.phase == .results && phase != .results)
+        let isDone = Self.isDone(phase, current: state.phase)
         return HStack(spacing: 4) {
             if isLive, state.phase != .planning {
-                Circle()
-                    .fill(Theme.successTint)
-                    .frame(width: 7, height: 7)
-                    .scaleEffect(pulse ? 1.2 : 0.9)
-                    .animation(.easeInOut(duration: 0.6), value: pulse)
+                // Only this dot redraws each second (the card used to, whole, with every step in it).
+                SecondPulse(active: ticking) { pulse in
+                    Circle()
+                        .fill(Theme.successTint)
+                        .frame(width: 7, height: 7)
+                        .scaleEffect(pulse ? 1.2 : 0.9)
+                        .animation(.easeInOut(duration: 0.6), value: pulse)
+                }
             } else if isDone {
                 Image(systemName: "checkmark")
                     .font(.system(size: 8, weight: .bold))
@@ -1465,11 +1917,12 @@ struct PhaseCard: View {
         }
     }
 
+    /// "runtime 1m 5s", counting while the turn runs — written the way the subagents and the plan write durations.
+    @ViewBuilder
     private var runtime: some View {
-        Group {
-            if let start = state.startedAt {
-                let elapsed = Int(Date().timeIntervalSince(start))
-                Text("runtime \(elapsed / 60)m\(elapsed % 60 < 10 ? "0" : "")\(elapsed % 60)s")
+        if let start = state.startedAt {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text("runtime \(max(0, context.date.timeIntervalSince(start)).formattedDuration)")
                     .font(Theme.mono(10))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -1479,7 +1932,7 @@ struct PhaseCard: View {
 
     private var outline: Color {
         switch state.phase {
-        case .planning: Color.accentColor.opacity(0.35)
+        case .planning: Theme.accent.opacity(0.35)
         case .execution, .validation: Theme.successTint.opacity(0.4)
         case .results: Theme.successTint.opacity(0.55)
         }
@@ -1492,7 +1945,7 @@ struct PhaseCard: View {
             HStack(spacing: 6) {
                 Text("Drafting the plan")
                     .font(.system(size: 11, weight: .semibold))
-                ProgressView().controlSize(.small).scaleEffect(0.6)
+                StatusSpinner()
                 if let kind = state.taskKind {
                     Text(kind.label).font(Theme.metaFont).foregroundStyle(.secondary)
                 }
@@ -1500,13 +1953,13 @@ struct PhaseCard: View {
             }
             if state.draft.isEmpty {
                 Text("Reading the ask…")
-                    .font(.system(size: 11))
+                    .font(Theme.metaFont)
                     .foregroundStyle(.tertiary)
                     .padding(.bottom, 8)
             } else {
                 // The live draft: the plan being written right now.
                 Text(state.draft)
-                    .font(.system(size: 11))
+                    .font(Theme.metaFont)
                     .foregroundStyle(.secondary)
                     .lineLimit(showDraft ? nil : 3)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1514,7 +1967,7 @@ struct PhaseCard: View {
                 Button(showDraft ? "Show less" : "Show the draft") { showDraft.toggle() }
                     .buttonStyle(.plain)
                     .font(Theme.metaFont)
-                    .foregroundStyle(.tint)
+                    .foregroundStyle(Theme.accent)
                     .padding(.bottom, 8)
             }
         }
@@ -1527,21 +1980,22 @@ struct PhaseCard: View {
     private var executionBody: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 7) {
-                // The green, semi-animated working badge. Pulsed by the 1s
-                // tick below — deliberately NOT a .repeatForever animation,
-                // which re-arms on every tick and makes the icon bounce clean
-                // out of its row (the "bouncing hammer" bug).
-                Image(systemName: "hammer.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.successTint)
-                    .opacity(pulse ? 1 : 0.55)
-                    .animation(.easeInOut(duration: 0.9), value: pulse)
+                // The green, semi-animated working badge, pulsed once a second — deliberately NOT a .repeatForever
+                // animation, which re-arms on every redraw and makes the icon bounce clean out of its row (the
+                // "bouncing hammer" bug).
+                SecondPulse(active: ticking) { pulse in
+                    Image(systemName: "hammer.fill")
+                        .font(Theme.glyphFont)
+                        .foregroundStyle(Theme.successTint)
+                        .opacity(pulse ? 1 : 0.55)
+                        .animation(.easeInOut(duration: 0.9), value: pulse)
+                }
                 Text("Executing")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Theme.successTint)
                 if let eta = state.etaSeconds {
                     Text("· est. \(TurnPhaseState.phrase(eta))")
-                        .font(.system(size: 11))
+                        .font(Theme.metaFont)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
@@ -1549,29 +2003,39 @@ struct PhaseCard: View {
                 Button(showSteps ? "Hide what it's doing" : "What it's doing") { showSteps.toggle() }
                     .buttonStyle(.plain)
                     .font(Theme.metaFont)
-                    .foregroundStyle(.tint)
+                    .foregroundStyle(Theme.accent)
             }
             if let failure = state.lastValidationFailure, state.loopbacks > 0 {
                 Text("Validation sent it back (\(state.loopbacks)\(state.loopbackCap.map { " of \($0)" } ?? "") retries): \(failure)")
-                    .font(.system(size: 10.5))
+                    .font(Theme.captionFont)
                     .foregroundStyle(Theme.noticeTint)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if showSteps {
-                // Timestamped steps, newest last — what drilling into the badge shows.
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(state.steps.suffix(40).enumerated().reversed()), id: \.offset) { _, step in
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(step.at, style: .time)
-                                .font(Theme.mono(9.5))
-                                .foregroundStyle(.tertiary)
-                            Text(step.text)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                // Timestamped steps, newest first — what drilling into the badge shows. The last 40, in a box of
+                // their own height, so a long run doesn't push a wall of lines into the middle of the transcript.
+                let shown = Array(state.steps.suffix(40))
+                let first = state.steps.count - shown.count
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        // Known by their place in the whole list: a new step doesn't renumber the others.
+                        ForEach(Array(shown.enumerated().reversed()), id: \.offset) { offset, step in
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(step.at, style: .time)
+                                    .font(Theme.microMono)
+                                    .foregroundStyle(.tertiary)
+                                Text(step.text)
+                                    .font(Theme.captionFont)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .id(first + offset)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxHeight: 180)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 2)
             }
         }
@@ -1584,7 +2048,7 @@ struct PhaseCard: View {
     private var validationBody: some View {
         HStack(spacing: 7) {
             Image(systemName: "checkmark.seal")
-                .font(.system(size: 11))
+                .font(Theme.glyphFont)
                 .foregroundStyle(Theme.successTint)
             Text("Validating the work against the plan…")
                 .font(.system(size: 11, weight: .semibold))
@@ -1619,18 +2083,18 @@ struct PhaseCard: View {
                         Image(systemName: item.kind.symbol)
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
-                            .frame(width: 14)
+                            .frame(width: Theme.statusSlot)
                         VStack(alignment: .leading, spacing: 1) {
                             HStack(spacing: 6) {
                                 Text(item.title)
                                     .font(.system(size: 11, weight: .medium))
                                 Text(item.at, style: .time)
-                                    .font(Theme.mono(9.5))
+                                    .font(Theme.microMono)
                                     .foregroundStyle(.tertiary)
                             }
                             if !item.detail.isEmpty {
                                 Text(item.detail)
-                                    .font(.system(size: 10.5))
+                                    .font(Theme.captionFont)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(3)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -1645,72 +2109,125 @@ struct PhaseCard: View {
     }
 }
 
-/// One quiet line under a finished turn: how many prompts this chat has taken, and the way into their history
-/// (sorted by time, copyable, with the files and screenshots each one carried). The list itself lives in the
-/// Prompt History window — a long chat's prompts don't belong at the bottom of its transcript.
-struct PromptHistoryView: View {
-    @Environment(AppModel.self) private var model
-    let session: SessionVM
+/// Its content with a flag that flips once a second while `active` — and only its content redraws for it.
+private struct SecondPulse<Content: View>: View {
+    let active: Bool
+    @ViewBuilder let content: (Bool) -> Content
 
     var body: some View {
-        Button {
-            model.openPromptHistory(chatID: session.id)
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "clock.arrow.circlepath")
-                Text("\(session.promptHistory.count) prompts in this chat")
-                Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+        if active {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                content(Int(context.date.timeIntervalSinceReferenceDate) % 2 == 0)
             }
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .contentShape(Rectangle())
+        } else {
+            content(false)
         }
-        .buttonStyle(.plain)
-        .help("This chat's prompts: sort by time, copy them out, reopen what you attached (⇧⌘H)")
     }
 }
 
-/// Files this session's tools touched.
+/// One quiet line under a finished turn: "4 files changed · Review ⇧⌘E · 12 prompts ›". The files open as chips
+/// under it (each opens in the editor) and in the changed-files panel; the prompts open in the Prompt History window
+/// (sorted by time, copyable, with the files and screenshots each one carried). Shown only while the chat is idle, so
+/// the bottom of the transcript doesn't shift as files change mid-turn.
+private struct TurnFooter: View {
+    @Environment(AppModel.self) private var model
+    let session: SessionVM
+    @State private var showFiles = false
+
+    var body: some View {
+        let files = session.changedFiles
+        let prompts = session.promptHistory.count
+        if !files.isEmpty || prompts > 1 {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    if !files.isEmpty {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.12)) { showFiles.toggle() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.badge.gearshape")
+                                Text("\(files.count) file\(files.count == 1 ? "" : "s") changed")
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 8, weight: .semibold))
+                                    .rotationEffect(.degrees(showFiles ? 90 : 0))
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(showFiles ? "Hide the files" : "Show the files this chat's tools touched")
+                        // The panel says it all, with diffs: no need to offer it while it is open.
+                        if !model.showChangedFiles {
+                            Text("·")
+                            Button("Review") { model.toggleChangedFiles() }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(Theme.accent)
+                                .help("Open the changed files, with what git says changed (⇧⌘E)")
+                        }
+                    }
+                    if prompts > 1 {
+                        if !files.isEmpty { Text("·") }
+                        Button {
+                            model.openPromptHistory(chatID: session.id)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                Text("\(prompts) prompts")
+                                Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("This chat's prompts: sort by time, copy them out, reopen what you attached (⇧⌘H)")
+                    }
+                    Spacer(minLength: 0)
+                }
+                .font(Theme.metaFont)
+                .foregroundStyle(.secondary)
+                if showFiles, !files.isEmpty {
+                    ProducedFilesRow(session: session)
+                }
+            }
+            .padding(.leading, Theme.gutter)
+            .padding(.top, Theme.rowSpacing)
+        }
+    }
+}
+
+/// Files this session's tools touched, as chips that open in the editor.
 private struct ProducedFilesRow: View {
     @Environment(AppModel.self) private var model
     let session: SessionVM
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Files changed")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-            FlowLayout(spacing: 6) {
-                ForEach(session.changedFiles, id: \.url) { change in
-                    Button {
-                        model.mode = .code
-                        model.code.reveal(change.url)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Circle().fill(change.kind.tint).frame(width: 6, height: 6)
-                            Text(name(change.url))
-                                .font(Theme.mono(11))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Theme.surface, in: Capsule())
+        FlowLayout(spacing: 6) {
+            ForEach(session.changedFiles, id: \.url) { change in
+                Button {
+                    model.mode = .code
+                    model.code.reveal(change.url)
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle().fill(change.kind.tint).frame(width: 6, height: 6)
+                        Text(name(change.url))
+                            .font(Theme.mono(11))
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.plain)
-                    .help("\(change.url.path) — \(change.kind.label)")
-                    .contextMenu {
-                        Button("Reveal in Finder") {
-                            NSWorkspace.shared.activateFileViewerSelecting([change.url])
-                        }
-                        Button("Copy Path") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(change.url.path, forType: .string)
-                        }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.surface, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("\(change.url.path) — \(change.kind.label)")
+                .contextMenu {
+                    Button("Reveal in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([change.url])
+                    }
+                    Button("Copy Path") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(change.url.path, forType: .string)
                     }
                 }
             }
         }
-        .padding(.leading, Theme.gutter)
     }
 
     private func name(_ url: URL) -> String {
@@ -1727,6 +2244,9 @@ private struct ProducedFilesRow: View {
 /// default); the used figure is the server's prompt-token count after the last
 /// turn, with the in-flight draft added on, or a character estimate when the
 /// server hasn't reported yet. Amber from 70%, red from 90%.
+///
+/// This form works its figures out itself, for places that show it once (code mode's status bar). The composer
+/// works them out once and hands them to `ContextGauge`.
 struct ContextGaugeView: View {
     @Environment(AppModel.self) private var model
     let session: SessionVM
@@ -1765,11 +2285,53 @@ struct ContextGaugeView: View {
     var body: some View {
         let transport = model.transport
         let limit = transport.contextLimit()
-        let used = transport.contextUsed(for: session.id, draft: draft)
+        let used = transport.contextUsed(for: session.id, draft: "") + ContextGauge.draftTokens(draft)
+        ContextGauge(used: used, limit: limit,
+                     help: ContextGauge.helpText(used: used, limit: limit, transport: transport, usage: nil),
+                     compact: compact)
+            // A model change (or the first look) asks the server what window it serves; the meter follows the answer.
+            .task(id: transport.activeModelID ?? "") { transport.ensureContextProbe() }
+    }
+}
+
+/// The context meter drawn from figures worked out by its owner: no model reads of its own, so the composer can
+/// offer two widths of it (whichever fits) without asking for the figures twice.
+struct ContextGauge: View {
+    let used: Int
+    let limit: Int
+    let help: String
+    /// The short form for a narrow pane: the ring and the percentage.
+    var compact = false
+
+    /// What the unsent draft adds: about a token per four bytes, nothing for blank space. (Bytes, not characters:
+    /// counting the characters walked the whole draft on every keystroke.)
+    nonisolated static func draftTokens(_ draft: String) -> Int {
+        guard draft.contains(where: { !$0.isWhitespace }) else { return 0 }
+        return max(1, draft.utf8.count / 4)
+    }
+
+    /// The tooltip: the figures in full, where the window size comes from, and the last turn's tokens in and out.
+    @MainActor
+    static func helpText(used: Int, limit: Int, transport: AppTransport, usage: LLMUsage?) -> String {
+        let name = transport.activeModelID ?? "this model"
+        let left = max(limit - used, 0)
+        let percent = ContextGaugeView.percent(used: used, limit: limit)
+        var text = "Context window for \(name): \(used.formatted()) of \(limit.formatted()) tokens in use (\(percent)), "
+            + "\(left.formatted()) left. Where the window size comes from: \(transport.contextSource()). "
+            + "Amber from 70%, red from 90%; the conversation is compacted automatically at "
+            + "\(Int(Compaction.triggerFraction * 100))%. Type /compact to free space now, /context for the figures."
+        if let usage {
+            text += "\nLast turn: \(usage.promptTokens.formatted()) tokens in · \(usage.completionTokens.formatted()) out."
+        }
+        return text
+    }
+
+    var body: some View {
         let fraction = limit > 0 ? Double(used) / Double(limit) : 0
-        let color = tint(Self.level(fraction))
-        let percent = Self.percent(used: used, limit: limit)
-        return HStack(spacing: 5) {
+        let level = ContextGaugeView.level(fraction)
+        let color = tint(level)
+        let percent = ContextGaugeView.percent(used: used, limit: limit)
+        HStack(spacing: 5) {
             ZStack {
                 Circle()
                     .stroke(Theme.hairline, lineWidth: 2.5)
@@ -1782,31 +2344,20 @@ struct ContextGaugeView: View {
             .animation(.easeOut(duration: 0.25), value: fraction)
             Text(percent)
                 .monospacedDigit()
-                .foregroundStyle(Self.level(fraction) == .roomy ? Color.secondary : color)
+                .foregroundStyle(level == .roomy ? Color.secondary : color)
             if !compact {
-                Text("\(Self.short(used)) / \(Self.short(limit))")
+                Text("\(ContextGaugeView.short(used)) / \(ContextGaugeView.short(limit))")
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
         }
-        .help(helpText(used: used, limit: limit, percent: percent, transport: transport))
+        .help(help)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Context window")
         .accessibilityValue("\(percent) used, \(used.formatted()) of \(limit.formatted()) tokens")
-        // A model change (or the first look) asks the server what window it serves; the meter follows the answer.
-        .task(id: transport.activeModelID ?? "") { transport.ensureContextProbe() }
     }
 
-    private func helpText(used: Int, limit: Int, percent: String, transport: AppTransport) -> String {
-        let name = transport.activeModelID ?? "this model"
-        let left = max(limit - used, 0)
-        return "Context window for \(name): \(used.formatted()) of \(limit.formatted()) tokens in use (\(percent)), "
-            + "\(left.formatted()) left. Where the window size comes from: \(transport.contextSource()). "
-            + "Amber from 70%, red from 90%; the conversation is compacted automatically at "
-            + "\(Int(Compaction.triggerFraction * 100))%. Type /compact to free space now, /context for the figures."
-    }
-
-    private func tint(_ level: Level) -> Color {
+    private func tint(_ level: ContextGaugeView.Level) -> Color {
         switch level {
         case .full: Theme.errorTint
         case .filling: Theme.noticeTint
@@ -1815,28 +2366,40 @@ struct ContextGaugeView: View {
     }
 }
 
-/// Shown while the agent is busy: what it's doing, and — for reasoning
-/// models — a live tail of its thinking. The icon is steady (a bouncing
-/// "working" icon reads as motion the user didn't ask for); the countdown
-/// refreshes once a second only while a retry is pending.
+/// Shown while the agent works between replies: what it's doing (the tool running, a retry, thinking), and — for
+/// reasoning models — a live tail of its thinking. One steady row that changes its words as tools come and go,
+/// instead of appearing and vanishing with each. The icon is steady (a bouncing "working" icon reads as motion the
+/// user didn't ask for); the headline redraws once a second only while it shows a count (a retry's countdown,
+/// seconds of thinking).
 private struct ThinkingRow: View {
     let session: SessionVM
-    @State private var now = Date()
 
     var body: some View {
+        let counting = session.retry != nil || (!session.reasoning.isEmpty && session.reasoningStarted != nil)
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 10) {
                 Image(systemName: session.reasoning.isEmpty ? "sparkle" : "brain")
                     .foregroundStyle(.secondary)
                     .frame(width: 18)
-                Text(headline)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                Group {
+                    if counting {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text(headline(now: context.date))
+                        }
+                    } else {
+                        Text(headline(now: Date()))
+                    }
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
                 Spacer()
             }
+            .frame(minHeight: 20)
             if !session.reasoning.isEmpty {
                 Text(tail)
-                    .font(.system(size: 11))
+                    .font(Theme.metaFont)
                     .foregroundStyle(.tertiary)
                     .lineLimit(3)
                     .truncationMode(.head)
@@ -1844,16 +2407,9 @@ private struct ThinkingRow: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .task {
-            // One wake per second, only to keep the retry countdown honest.
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                now = Date()
-            }
-        }
     }
 
-    private var headline: String {
+    private func headline(now: Date) -> String {
         if session.stopping { return "Stopping…" }
         if let retry = session.retry {
             let wait = Int(retry.nextAttempt.timeIntervalSince(now).rounded(.up))
@@ -1861,6 +2417,9 @@ private struct ThinkingRow: View {
             return "Model unavailable (\(retry.reason)) — \(when) · attempt \(retry.attempt + 1). Stop to give up."
         }
         if let activity = session.activity { return activity }
+        if let tool = TranscriptLayout.runningTool(in: session.entries) {
+            return "\(Theme.toolLabel(tool.name)) \(tool.preview)"
+        }
         if !session.reasoning.isEmpty, let start = session.reasoningStarted {
             return "Thinking… \(Int(now.timeIntervalSince(start)))s"
         }
@@ -1882,22 +2441,19 @@ private struct GoalBanner: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "target")
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(Theme.accent)
             Text("Goal · round \(goal.round)")
                 .font(.system(size: 11, weight: .semibold))
             Text(goal.text)
-                .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer()
             Text("⌘. to stop")
-                .font(.system(size: 10))
+                .font(Theme.stampFont)
                 .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .statusStrip(tint: Theme.accent)
     }
 }
 
@@ -1914,7 +2470,7 @@ private struct SlashHints: View {
                 } label: {
                     HStack(spacing: 10) {
                         Text(info.usage).font(Theme.mono(11))
-                        Text(info.summary).font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text(info.summary).font(Theme.metaFont).foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer()
                     }
@@ -1925,8 +2481,8 @@ private struct SlashHints: View {
             }
         }
         .padding(4)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.hairline, lineWidth: 1))
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.corner))
+        .overlay(RoundedRectangle(cornerRadius: Theme.corner).strokeBorder(Theme.hairline, lineWidth: 1))
     }
 }
 
@@ -2078,21 +2634,34 @@ private struct ChatStarterView: View {
         .task(id: session.id) {
             guard session.isPlain else { return }
             let disabled = model.config.disabledSkills
-            skills = model.transport.skills(for: session)
-                .filter { !$0.shadowed && !disabled.contains($0.id) && $0.kind == .skill && $0.origin != .builtin }
+            let transport = model.transport
+            // Read off the main thread (a walk over every skill folder), and shared with the "/" autocomplete.
+            let all = await SlashSkillCache.load(project: session.workspaceURL, revision: transport.skillsRevision,
+                                                 sources: model.config.skillSources,
+                                                 locations: transport.skillLocations)
+            guard !Task.isCancelled else { return }
+            skills = all.filter { !$0.shadowed && !disabled.contains($0.id) && $0.kind == .skill && $0.origin != .builtin }
         }
     }
 }
 
-/// Wraps chips onto as many lines as they need.
+/// Wraps chips onto as many lines as they need. Each chip is measured once per layout pass (the sizes are cached
+/// for placing), not once to size the row and again to place it.
 struct FlowLayout: Layout {
     var spacing: CGFloat = 6
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    func makeCache(subviews: Subviews) -> [CGSize] {
+        subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
+    func updateCache(_ cache: inout [CGSize], subviews: Subviews) {
+        cache = makeCache(subviews: subviews)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
         let width = proposal.width ?? .infinity
         var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+        for size in cache {
             if x + size.width > width, x > 0 {
                 x = 0
                 y += rowHeight + spacing
@@ -2104,10 +2673,9 @@ struct FlowLayout: Layout {
         return CGSize(width: proposal.width ?? x, height: y + rowHeight)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) {
         var x = bounds.minX, y = bounds.minY, rowHeight: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+        for (subview, size) in zip(subviews, cache) {
             if x + size.width > bounds.maxX, x > bounds.minX {
                 x = bounds.minX
                 y += rowHeight + spacing
@@ -2164,36 +2732,27 @@ private struct ModelMenu: View {
     static func short(_ n: Int) -> String { ModelSizes.short(n) }
 }
 
-/// Live progress while a box switches models, above the composer.
+/// Live progress while a box switches models, above the composer. The lines count the time as they go: they redraw
+/// once a second, in a timeline of their own (nothing ticks while no box is switching).
 private struct SparkSwapBanner: View {
     @Environment(AppModel.self) private var model
-    @State private var tick = Date()
 
     var body: some View {
-        let lines = model.spark.progressLines
-        if !lines.isEmpty {
+        if !model.spark.progressLines.isEmpty {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(lines, id: \.self) { line in
-                        Text(line)
-                            .font(.system(size: 11))
-                            .monospacedDigit()
-                            .lineLimit(1)
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(model.spark.progressLines, id: \.self) { line in
+                            Text(line)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
                     }
                 }
                 Spacer()
-                Text(tick, style: .time).hidden()   // keeps the timer line redrawing
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Theme.noticeTint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-            .task {
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    tick = Date()
-                }
-            }
+            .statusStrip(tint: Theme.noticeTint)
         }
     }
 }
