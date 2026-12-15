@@ -14,12 +14,17 @@ public struct MessageBody: Hashable, Sendable {
     public var steer: Steer?
     /// On a turn's last answer: its tokens, decode speed and timing (the footer under the reply).
     public var stats: GenerationStats?
+    /// What a user message carried — pictures and files, kept on disk (`AttachmentStore`) — for the thumbnails under
+    /// its bubble. Empty on every other message.
+    public var attachments: [AttachmentReference]
 
-    public init(role: Role, text: String, steer: Steer? = nil, stats: GenerationStats? = nil) {
+    public init(role: Role, text: String, steer: Steer? = nil, stats: GenerationStats? = nil,
+                attachments: [AttachmentReference] = []) {
         self.role = role
         self.text = text
         self.steer = steer
         self.stats = stats
+        self.attachments = attachments
     }
 }
 
@@ -424,13 +429,32 @@ public final class SessionVM: Identifiable {
         guard let first = indices.first, case .message(var body) = entries[first].kind else { return nil }
         let texts = indices.compactMap { entries[$0].message?.text }.filter { !$0.isEmpty }
         body.text = texts.joined(separator: "\n\n")
+        body.attachments = indices.flatMap { entries[$0].message?.attachments ?? [] }
         body.steer = .read
         entries[first].kind = .message(body)
+        // What those messages carried may still be on its way to the disk (`setAttachments` comes after the copy):
+        // it goes to the bubble that now holds them.
+        for index in indices.dropFirst() { steersMerged[entries[index].id] = entries[first].id }
         let rest = Set(ids.dropFirst())
         entries.removeAll { rest.contains($0.id) && $0.message?.steer == .waiting }
         updatedAt = .now
         return body.text
     }
+
+    /// Show what a message carried under its bubble (see `MessageBody.attachments`). Adds to what it shows already:
+    /// a bubble holding several messages read as one gets each one's, in whatever order their copies land.
+    public func setAttachments(id: String, _ attachments: [AttachmentReference]) {
+        let target = steersMerged[id] ?? id
+        guard let index = entries.lastIndex(where: { $0.id == target }),
+              case .message(var body) = entries[index].kind else { return }
+        let added = attachments.filter { !body.attachments.contains($0) }
+        guard !added.isEmpty else { return }
+        body.attachments += added
+        entries[index].kind = .message(body)
+    }
+
+    /// Messages read as one (`markSteersRead`): each one's id to the bubble that holds it now.
+    @ObservationIgnored private var steersMerged: [String: String] = [:]
 
     /// Take away the bubbles of messages that never reached the agent (they are sent again, or back in the box).
     public func removeSteers(ids: Set<String>) {

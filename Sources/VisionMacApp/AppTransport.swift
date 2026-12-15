@@ -1073,6 +1073,7 @@ public final class AppTransport {
         vm.entries.append(contentsOf: replayed)
         if replayed.contains(where: { $0.message != nil }) { vm.updatedAt = .now }
         vm.rebuildFileEdits()
+        showKeptAttachments(in: vm)
     }
 
     /// A stored timeline's rows as transcript entries.
@@ -1406,6 +1407,7 @@ public final class AppTransport {
         // (Not a row of its own in the prompt ledger: it is part of the turn it was sent into, whose row the turn's
         // outcome lands on. The composer's history keys find it in the chat itself.)
         vm.appendSteer(id: message.id, text: message.text)
+        showAttachments(attachments, onMessage: message.id, in: vm)
         return true
     }
 
@@ -2732,6 +2734,7 @@ public final class AppTransport {
             transcripts[sessionID] = vm.entries.isEmpty ? [] : Self.replayMessages(vm.entries)
         }
         let userEntryID = vm.appendMessage(.user, displayText)
+        showAttachments(attachments, onMessage: userEntryID, in: vm)
         log.recordItem(sessionID, kind: "user", text: displayText, toolName: nil, argSummary: nil, output: nil, isError: false)
         // A working title immediately (the first line), then the model names
         // the chat properly once it replies — unless the user renamed it.

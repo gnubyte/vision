@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import ImageIO
+import UniformTypeIdentifiers
 import VisionHarnessCore
 
 /// Small JPEG copies of what a tool captured, for the transcript. The model
@@ -38,6 +39,99 @@ enum ImageThumbnails {
 struct EnlargedImage: Identifiable {
     let id = UUID()
     let data: Data
+    var name: String = "Image"
+}
+
+/// Copying a picture to the clipboard and saving it to a file — the right-click menu on every picture in the chat
+/// (a tool's screenshots, the pictures you sent) and the enlarged view's buttons.
+@MainActor
+enum ImageClipboard {
+    /// The picture's own type ("public.png", "public.jpeg"…), read from its bytes.
+    nonisolated static func type(of data: Data) -> String? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source) else { return nil }
+        return type as String
+    }
+
+    /// The picture on the clipboard as itself and as TIFF, so an app that wants either can paste it.
+    static func copy(_ data: Data) {
+        let item = NSPasteboardItem()
+        if let type = type(of: data) { item.setData(data, forType: NSPasteboard.PasteboardType(type)) }
+        if let tiff = NSImage(data: data)?.tiffRepresentation { item.setData(tiff, forType: .tiff) }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([item])
+    }
+
+    /// Ask where, then write the bytes there as they are (off the main thread).
+    static func save(_ data: Data, suggestedName: String) {
+        let panel = NSSavePanel()
+        let type = type(of: data).flatMap { UTType($0) }
+        let ext = type?.preferredFilenameExtension ?? "png"
+        var base = (suggestedName as NSString).deletingPathExtension
+        if base.isEmpty { base = "Image" }
+        panel.nameFieldStringValue = base + "." + ext
+        if let type { panel.allowedContentTypes = [type] }
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task.detached(priority: .userInitiated) { try? data.write(to: url, options: .atomic) }
+    }
+}
+
+/// Where a picture's bytes are: in memory (a tool's capture, a picture waiting in the composer) or kept on disk (one a
+/// sent message carried). Read when an action needs them, never on the main thread.
+enum ImageSource: Hashable, Sendable {
+    case data(Data)
+    case file(URL)
+
+    func load() async -> Data? {
+        switch self {
+        case .data(let data): return data
+        case .file(let url): return await Task.detached(priority: .userInitiated) { try? Data(contentsOf: url) }.value
+        }
+    }
+}
+
+extension View {
+    /// Right-click on a picture: Copy Image, Save Image…, and Enlarge when `enlarge` is given.
+    func imageMenu(_ source: ImageSource, name: String, enlarge: ((Data) -> Void)? = nil) -> some View {
+        contextMenu {
+            Button("Copy Image") {
+                Task { @MainActor in if let data = await source.load() { ImageClipboard.copy(data) } }
+            }
+            Button("Save Image…") {
+                Task { @MainActor in if let data = await source.load() { ImageClipboard.save(data, suggestedName: name) } }
+            }
+            if let enlarge {
+                Divider()
+                Button("Enlarge") {
+                    Task { @MainActor in if let data = await source.load() { enlarge(data) } }
+                }
+            }
+        }
+    }
+}
+
+/// A picture at full size in a sheet, with Copy, Save… and Done.
+struct EnlargedImageSheet: View {
+    let item: EnlargedImage
+    let done: () -> Void
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if let image = NSImage(data: item.data) {
+                Image(nsImage: image).resizable().scaledToFit()
+                    .imageMenu(.data(item.data), name: item.name)
+            }
+            HStack {
+                Button("Copy") { ImageClipboard.copy(item.data) }
+                Button("Save…") { ImageClipboard.save(item.data, suggestedName: item.name) }
+                Spacer()
+                Button("Done", action: done).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(14)
+        .frame(minWidth: 640, idealWidth: 900, maxWidth: 1400, minHeight: 420, idealHeight: 640, maxHeight: 1000)
+    }
 }
 
 /// A row of screenshot thumbnails on a tool card.
@@ -56,29 +150,18 @@ struct ToolImageStrip: View {
                             .frame(height: 150)
                             .clipShape(RoundedRectangle(cornerRadius: 6))
                             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.hairline))
-                            .onTapGesture { enlarged = EnlargedImage(data: data) }
-                            .help("Frame \(index + 1) of \(images.count) — click to enlarge")
+                            .onTapGesture { enlarged = EnlargedImage(data: data, name: "Frame \(index + 1)") }
+                            .imageMenu(.data(data), name: "Frame \(index + 1)") {
+                                enlarged = EnlargedImage(data: $0, name: "Frame \(index + 1)")
+                            }
+                            .help("Frame \(index + 1) of \(images.count) — click to enlarge, right-click to copy or save")
                     }
                 }
             }
         }
         .padding(.top, 6)
         .sheet(item: $enlarged) { item in
-            VStack(spacing: 10) {
-                if let image = NSImage(data: item.data) {
-                    Image(nsImage: image).resizable().scaledToFit()
-                }
-                HStack {
-                    Button("Copy") {
-                        NSPasteboard.general.clearContents()
-                        if let image = NSImage(data: item.data) { NSPasteboard.general.writeObjects([image]) }
-                    }
-                    Spacer()
-                    Button("Done") { enlarged = nil }.keyboardShortcut(.defaultAction)
-                }
-            }
-            .padding(14)
-            .frame(minWidth: 640, idealWidth: 900, maxWidth: 1400, minHeight: 420, idealHeight: 640, maxHeight: 1000)
+            EnlargedImageSheet(item: item) { enlarged = nil }
         }
     }
 }
