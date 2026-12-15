@@ -129,7 +129,7 @@ struct PlanKeyPage: View {
             GuideIcon(systemName: "key")
             GuideHeading("Get your key")
             if let plan = guide.plan, let region = guide.region {
-                GuideLead("\(plan.name) — \(region.name).")
+                GuideLead(plan.regions.count > 1 ? "\(plan.name) — \(region.name)." : "\(plan.name).")
                 GuideSteps(items: plan.keySteps(region: region))
                 Button("Open \(region.keyPage.host ?? "the key page")") { guide.openKeyPage() }
                     .buttonStyle(.borderedProminent)

@@ -299,9 +299,11 @@ public struct ProviderProfile: Codable, Hashable, Sendable {
         "together.ai", "fireworks.ai", "mistral.ai", "deepseek.com", "x.ai",
         "googleapis.com", "azure.com", "cerebras.ai", "perplexity.ai",
         "amazonaws.com", "api.aws",
-        // The subscription plans (see `PlanCatalog`): Z.ai / BigModel, Kimi / Moonshot, Alibaba Cloud.
+        // The subscription and API plans (see `PlanCatalog`): Z.ai / BigModel, Kimi / Moonshot, Alibaba Cloud.
         "z.ai", "bigmodel.cn", "kimi.ai", "kimi.com", "moonshot.ai", "moonshot.cn",
         "aliyuncs.com", "alibabacloud.com",
+        // DigitalOcean's Gradient AI serverless inference (Fireworks AI is listed above).
+        "do-ai.run", "digitalocean.com",
     ]
 }
 

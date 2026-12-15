@@ -3,8 +3,10 @@ import Foundation
 // MARK: - Subscription and API plans
 //
 // The plans the "Connect a subscription plan" guide knows: Z.ai's GLM Coding Plan and API, Kimi Code and the
-// Moonshot API, OpenAI's API, and Alibaba Cloud's Qwen Coding Plan and Model Studio API — where each lives, where
-// its key comes from, which models it offers, and what its terms ask of Vision. (Researched October 2026.)
+// Moonshot API, OpenAI's API, Alibaba Cloud's Qwen Coding Plan and Model Studio API, and two hosts of open models
+// billed per token — Fireworks AI and DigitalOcean's Gradient AI serverless inference — where each lives, where its
+// key comes from, which models it offers, and what its terms ask of Vision. (Researched October 2026; Fireworks and
+// DigitalOcean December 2026.)
 
 /// One plan.
 public struct SubscriptionPlan: Sendable, Equatable, Identifiable {
@@ -197,6 +199,40 @@ public enum PlanCatalog {
             listsModels: true,
             terms: "Billed per token.",
             interactiveOnly: false),
+        SubscriptionPlan(
+            id: "fireworks", provider: "Fireworks AI", name: "Fireworks AI — pay-as-you-go API", routeName: "Fireworks AI",
+            summary: "Open models — GLM, Kimi, MiniMax, Qwen, gpt-oss — on Fireworks' fast serverless inference, billed per token.",
+            regions: [
+                .init(id: "international", name: "International", baseURL: "https://api.fireworks.ai/inference/v1",
+                      keyPage: url("https://app.fireworks.ai/settings/users/api-keys"), keyPlace: "API Keys"),
+            ],
+            isSubscription: false, subscribeURL: nil,
+            keyHint: "Usually starts with fw_.",
+            models: [.init("accounts/fireworks/models/glm-5p3", note: "GLM-5.3, 1M context", contextWindow: 1_048_576),
+                     .init("accounts/fireworks/models/kimi-k3", note: "Kimi K3, 1M context", contextWindow: 1_048_576),
+                     .init("accounts/fireworks/models/minimax-m3", note: "MiniMax M3", contextWindow: 512_000),
+                     .init("accounts/fireworks/models/qwen4-max", note: "Qwen4 Max", contextWindow: 262_144),
+                     .init("accounts/fireworks/models/gpt-oss-120b", note: "gpt-oss-120b", contextWindow: 131_072)],
+            listsModels: true,
+            terms: "Billed per token. Fireworks retires serverless models from time to time, so Vision offers what /models lists today.",
+            interactiveOnly: false),
+        SubscriptionPlan(
+            id: "digitalocean", provider: "DigitalOcean", name: "DigitalOcean — Gradient AI serverless inference", routeName: "DigitalOcean",
+            summary: "Open models and hosted OpenAI and Anthropic models through one DigitalOcean endpoint, billed per token.",
+            regions: [
+                .init(id: "international", name: "International", baseURL: "https://inference.do-ai.run/v1",
+                      keyPage: url("https://cloud.digitalocean.com/model-studio/manage-keys"), keyPlace: "Model Access Keys"),
+            ],
+            isSubscription: false, subscribeURL: nil,
+            keyHint: "A model access key (usually starts with sk-do-), made under Serverless Inference ▸ Model Access Keys.",
+            models: [.init("glm-5.3", note: "1M context", contextWindow: 1_000_000),
+                     .init("kimi-k3", note: "1M context", contextWindow: 1_048_576),
+                     .init("deepseek-v4.1-flash", note: "1M context", contextWindow: 1_048_576),
+                     .init("qwen3.8-max", note: "1M context", contextWindow: 1_000_000),
+                     .init("openai-gpt-oss-120b", note: "128K context", contextWindow: 128_000)],
+            listsModels: true,
+            terms: "Billed per token to your DigitalOcean account. A model access key can be limited to some models — /models lists the ones it may use.",
+            interactiveOnly: false),
     ]
 
     public static func plan(_ id: String) -> SubscriptionPlan? { plans.first { $0.id == id } }
@@ -262,7 +298,9 @@ public enum PlanCatalog {
         let regionName = region.name.components(separatedBy: " (").first ?? region.name
         switch status {
         case 401:
-            var text = "The key wasn't accepted — check it's a \(plan.name) key for the \(regionName) region."
+            var text = plan.regions.count > 1
+                ? "The key wasn't accepted — check it's a \(plan.name) key for the \(regionName) region."
+                : "The key wasn't accepted — check it's a \(plan.name) key."
             if plan.id == "zai-coding" { text += " (A Coding Plan key works only on the coding address.)" }
             return text
         case 403:
@@ -310,10 +348,22 @@ public enum PlanCatalog {
         if plan.id == "openai" {
             ids = listed.filter(isOpenAIChatModel)
             if let best = recommendedOpenAIModel(listed) { ids = [best] + ids.filter { $0 != best } }
-        } else if let recommended = plan.recommended?.id, let at = ids.firstIndex(of: recommended) {
-            ids.insert(ids.remove(at: at), at: 0)
+        } else {
+            if plan.id == "fireworks" || plan.id == "digitalocean" { ids = listed.filter(isChatModel) }
+            // The plan's own models that are served, in its order, then everything else as listed.
+            let known = plan.models.map(\.id).filter(ids.contains)
+            ids = known + ids.filter { !known.contains($0) }
         }
         return ids.map { id in plan.models.first { $0.id == id } ?? SubscriptionPlan.Model(id) }
+    }
+
+    /// Whether a model a host of many models lists (Fireworks, DigitalOcean) chats, as far as its id tells — not an
+    /// embedding, reranking, speech or image model.
+    static func isChatModel(_ id: String) -> Bool {
+        let lower = id.lowercased()
+        let excluded = ["embed", "rerank", "whisper", "transcri", "tts", "flux", "stable-diffusion", "sdxl",
+                        "playground-v", "image-gen", "moderation"]
+        return !excluded.contains { lower.contains($0) }
     }
 
     /// The newest `gpt-*` chat model OpenAI's list has ("gpt-5.2" over "gpt-5" over "gpt-4.1"; a full model over
