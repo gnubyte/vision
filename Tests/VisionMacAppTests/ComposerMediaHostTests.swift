@@ -101,6 +101,15 @@ final class ComposerMediaHostTests: XCTestCase {
         vm.setAttachments(id: "m2", [log])
         vm.markSteersRead(ids: ["m1", "m2"])
         XCTAssertEqual(vm.entries.first { $0.id == "m1" }?.message?.attachments, [shot, log])
+
+        // A copy that lands after its message was read with another goes to the bubble holding both.
+        let late = AttachmentReference(name: "late.png", kind: .image, bytes: 3, path: "/kept/late.png")
+        vm.appendSteer(id: "m3", text: "first")
+        vm.appendSteer(id: "m4", text: "second")
+        vm.markSteersRead(ids: ["m3", "m4"])
+        vm.setAttachments(id: "m4", [late])
+        vm.setAttachments(id: "m3", [shot])
+        XCTAssertEqual(vm.entries.first { $0.id == "m3" }?.message?.attachments, [late, shot])
     }
 
     // MARK: Copying a picture

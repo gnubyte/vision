@@ -99,6 +99,9 @@ struct ChatView: View {
             if recall.isBrowsing, text != recall.shown { recall.end() }
         }
         .onChange(of: session.returnedDraft) { _, _ in takeReturnedDraft() }
+        // A chip added or taken off changes what the kept draft spells out, even with nothing typed.
+        .onChange(of: folders) { _, _ in scheduleDraftSave(draft) }
+        .onChange(of: fileLinks) { _, _ in scheduleDraftSave(draft) }
         .onChange(of: model.pendingHistorySteps) { _, steps in
             // The screenshot mode walks the history the way the keys do.
             guard let steps else { return }
@@ -151,7 +154,7 @@ struct ChatView: View {
         draftSaveTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 700_000_000)
             guard !Task.isCancelled else { return }
-            transport.saveDraft(sessionID, ComposerLinks.compose(text, links: chipLinks))
+            transport.saveDraft(sessionID, forDisk(text))
             if !text.isEmpty { restoredDraft = false }
         }
     }
@@ -164,8 +167,13 @@ struct ChatView: View {
     /// The draft as it is kept on disk: its chips written out as their lines, so a chat opened after a relaunch
     /// brings the full paths back in the text (`ComposerLinks.restore` takes them off again while the chips are
     /// still in the box).
-    private var draftForDisk: String {
-        ComposerLinks.compose(draft, links: chipLinks)
+    private var draftForDisk: String { forDisk(draft) }
+
+    /// `text` with the chips written out. Without chips it is kept exactly as typed (`compose` trims the end, which
+    /// would eat a newline still being typed).
+    private func forDisk(_ text: String) -> String {
+        let links = chipLinks
+        return links.isEmpty ? text : ComposerLinks.compose(text, links: links)
     }
 
     // MARK: - Transcript

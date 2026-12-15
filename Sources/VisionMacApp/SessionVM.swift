@@ -399,19 +399,29 @@ public final class SessionVM: Identifiable {
         body.attachments = indices.flatMap { entries[$0].message?.attachments ?? [] }
         body.steer = .read
         entries[first].kind = .message(body)
+        // What those messages carried may still be on its way to the disk (`setAttachments` comes after the copy):
+        // it goes to the bubble that now holds them.
+        for index in indices.dropFirst() { steersMerged[entries[index].id] = entries[first].id }
         let rest = Set(ids.dropFirst())
         entries.removeAll { rest.contains($0.id) && $0.message?.steer == .waiting }
         updatedAt = .now
         return body.text
     }
 
-    /// Show what a message carried under its bubble (see `MessageBody.attachments`).
+    /// Show what a message carried under its bubble (see `MessageBody.attachments`). Adds to what it shows already:
+    /// a bubble holding several messages read as one gets each one's, in whatever order their copies land.
     public func setAttachments(id: String, _ attachments: [AttachmentReference]) {
-        guard let index = entries.lastIndex(where: { $0.id == id }),
-              case .message(var body) = entries[index].kind, body.attachments != attachments else { return }
-        body.attachments = attachments
+        let target = steersMerged[id] ?? id
+        guard let index = entries.lastIndex(where: { $0.id == target }),
+              case .message(var body) = entries[index].kind else { return }
+        let added = attachments.filter { !body.attachments.contains($0) }
+        guard !added.isEmpty else { return }
+        body.attachments += added
         entries[index].kind = .message(body)
     }
+
+    /// Messages read as one (`markSteersRead`): each one's id to the bubble that holds it now.
+    @ObservationIgnored private var steersMerged: [String: String] = [:]
 
     /// Take away the bubbles of messages that never reached the agent (they are sent again, or back in the box).
     public func removeSteers(ids: Set<String>) {
