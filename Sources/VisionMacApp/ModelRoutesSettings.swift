@@ -418,6 +418,7 @@ struct RouteRow: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .help("Duplicate or remove this model")
+                    .accessibilityLabel("More actions")
                 }
                 .frame(width: RosterColumn.actions, alignment: .trailing)
             }

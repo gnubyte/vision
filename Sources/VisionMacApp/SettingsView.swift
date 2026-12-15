@@ -77,6 +77,7 @@ private struct GeneralSettings: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(model.config.asPreset == preset ? .isSelected : [])
                     .padding(.vertical, 2)
                 }
             }

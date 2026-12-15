@@ -639,7 +639,6 @@ struct SetupWizard: View {
         detectedModel = info?.id
     }
 
-    /// A hint, not a guarantee — the families that reliably emit tool calls.
     /// The discovered models the filter lets through.
     private var shownModels: [String] {
         let words = modelFilter.lowercased().split(whereSeparator: \.isWhitespace)
@@ -650,6 +649,7 @@ struct SetupWizard: View {
         }
     }
 
+    /// A hint, not a guarantee — the families that reliably emit tool calls.
     private func isToolCapable(_ id: String) -> Bool {
         let lowered = id.lowercased()
         return ["qwen", "deepseek", "gpt-4", "gpt-5", "llama-3", "llama3", "mistral", "command-r"]

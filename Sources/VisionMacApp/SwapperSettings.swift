@@ -164,8 +164,12 @@ struct SwapperBoxRow: View {
                     if box.lastError != nil, box.untrustedFingerprint == nil {
                         // Not answering: say since when, and offer the one thing that can help from here.
                         HStack(spacing: 8) {
-                            if let since = box.lastAnsweredText() {
-                                Text(since).font(.caption).foregroundStyle(.secondary)
+                            // Ticks on its own: a box that keeps not answering changes nothing observed, so the
+                            // row isn't redrawn by the polls any more.
+                            TimelineView(.periodic(from: .now, by: 30)) { context in
+                                if let since = box.lastAnsweredText(now: context.date) {
+                                    Text(since).font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                             Button("Try Again") { Task { await spark.refresh(box) } }
                                 .controlSize(.small)
@@ -197,7 +201,10 @@ struct SwapperBoxRow: View {
                         }
                     }
                     if let line = box.progressLine {
-                        Label(line, systemImage: "hourglass").font(.caption)
+                        // The elapsed time ticks by itself; a poll that brings the same status no longer redraws.
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            Label(box.progressLine ?? line, systemImage: "hourglass").font(.caption)
+                        }
                     }
                     if let line = box.installProgressLine {
                         TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -230,6 +237,7 @@ struct SwapperBoxRow: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .help("Rename or remove this box")
+                    .accessibilityLabel("More actions for \(box.name)")
                 }
             }
             if let fp = box.untrustedFingerprint {

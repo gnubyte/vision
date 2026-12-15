@@ -107,6 +107,8 @@ public final class ChatArchive {
         let session = log.session(id)
         guard let source = log.releaseForArchive(id) else { return }
         let target = directory.appendingPathComponent(source.lastPathComponent)
+        // A chat archived before (and restored since) mustn't be searched by its old text.
+        Self.textCache.forget(target)
         let fm = FileManager.default
         do {
             try? fm.removeItem(at: target)
