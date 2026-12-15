@@ -157,6 +157,26 @@ final class ComposerLinksTests: XCTestCase {
                        "x\n\nAttached folder: /code\nAttached image: /kept/0123456789abcdef-shot.png")
     }
 
+    func testAPictureTypedByPathComesBackOnce() {
+        // "Attached image: /Users/pat/Desktop/shot 1.png" typed into a prompt went as a picture, kept as a copy.
+        let typed = "Look\n\nAttached image: /Users/pat/Desktop/shot 1.png"
+        let copy = AttachmentReference(name: "shot 1.png", kind: .image, bytes: 9,
+                                       path: "/kept/0123456789abcdef-shot-1.png")
+        XCTAssertTrue(ComposerLinks.covers(.image("/Users/pat/Desktop/shot 1.png"), copy))
+        XCTAssertEqual(ComposerLinks.recallText(typed, attachments: [copy]), typed, "not a second line for the copy")
+        // A HEIC named by path went re-encoded as PNG.
+        let heic = AttachmentReference(name: "IMG_1.png", kind: .image, bytes: 9, path: "/kept/fedcba9876543210-IMG_1.png")
+        XCTAssertTrue(ComposerLinks.covers(.image("/p/IMG_1.HEIC"), heic))
+        // A different picture that only shares the name with a kept file's line stays its own.
+        let other = AttachmentReference(name: "shot.png", kind: .image, bytes: 9, path: "/kept/1111111111111111-shot.png")
+        XCTAssertFalse(ComposerLinks.covers(.image("/kept/0123456789abcdef-shot.png"), other))
+        XCTAssertEqual(ComposerLinks.recallText("x\n\nAttached image: /kept/0123456789abcdef-shot.png", attachments: [other]),
+                       "x\n\nAttached image: /kept/0123456789abcdef-shot.png\nAttached image: /kept/1111111111111111-shot.png")
+        // A picture not kept by the store is only ever its own path.
+        XCTAssertFalse(ComposerLinks.covers(.image("/a/shot.png"),
+                                            AttachmentReference(name: "shot.png", kind: .image, bytes: 1, path: "/b/shot.png")))
+    }
+
     func testTakingALineOutOfThePrompt() {
         let text = "Look\n\nAttached image: /a.png\nAttached file: /b c.md"
         XCTAssertEqual(ComposerLinks.removing(.file("/b c.md"), from: text), "Look\n\nAttached image: /a.png")

@@ -137,12 +137,35 @@ public enum ComposerLinks {
     /// A prompt as it comes back into the box (⌃↑, Prompt History ▸ Reuse, a returned message): its words, then a
     /// line for every picture and file it carried that is kept on disk ("Attached image: /…", "Attached file: /…").
     /// A line the text already has isn't written twice, so a prompt that was sent with its lines comes back the same.
+    /// A picture named by a line outside the store (a path typed or pasted into the prompt) travels as a kept copy,
+    /// so the message carries both; that copy isn't written out again either.
     public static func recallText(_ text: String, attachments: [AttachmentReference]) -> String {
+        let named = links(in: text)
         let links = attachments.compactMap { file -> ComposerLink? in
-            guard let path = file.path, path.hasPrefix("/") else { return nil }
+            guard let path = file.path, path.hasPrefix("/"), !named.contains(where: { covers($0, file) }) else {
+                return nil
+            }
             return file.isImage ? .image(path) : .file(path)
         }
         return links.isEmpty ? text : compose(text, links: links)
+    }
+
+    /// Whether `file`, kept with a message, is what `link` names: the same path, or — for a picture line whose path is
+    /// outside the store — the copy sending it made (kept under the file's own name, or the name with ".png" when it
+    /// was re-encoded). A line that names a kept file ("…/0123456789abcdef-shot.png") matches by path only, so two
+    /// pictures that only share a name stay two.
+    public static func covers(_ link: ComposerLink, _ file: AttachmentReference) -> Bool {
+        guard let path = file.path else { return false }
+        if path == link.path { return true }
+        guard link.kind == .image, file.isImage else { return false }
+        let own = (link.path as NSString).lastPathComponent
+        guard AttachmentStore.attachedName(ofKeptFile: link.path) == own else { return false }
+        let names = [own, (own as NSString).deletingPathExtension + ".png"]
+        guard names.contains(file.name) else { return false }
+        // And it is the store's copy: a content prefix, then that name as the store writes it.
+        let kept = (path as NSString).lastPathComponent
+        return kept != AttachmentStore.attachedName(ofKeptFile: path)
+            && AttachmentStore.attachedName(ofKeptFile: path) == AttachmentStore.keptName(file.name)
     }
 
     /// `text` without the lines that name `link` (a card's × in the composer). When what's left ends in blank lines

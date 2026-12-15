@@ -618,9 +618,14 @@ struct ChatView: View {
         guard !pictures.isEmpty else { return deliver(typed) }
         guard !sendingPictures else { return }
         sendingPictures = true
+        let chat = session.id
+        let asTyped = draft
         Task { @MainActor in
             let loaded = await ReferencedPictures.load(pictures)
             sendingPictures = false
+            // Another chat came up, or the prompt was changed, while the pictures were read: nothing goes, and the
+            // box keeps what it has (Return sends it as it is now).
+            guard session.id == chat, draft == asTyped else { return }
             deliver(typed, pictures: loaded)
         }
     }
@@ -628,8 +633,10 @@ struct ChatView: View {
     private func deliver(_ typed: String, pictures: ReferencedPictures.Loaded = .init()) {
         // Linked files go as their lines (the transport writes the folders' under them, see `ChatFolders`).
         let text = ComposerLinks.compose(typed, links: fileLinks.map(ComposerLink.file))
-        let outgoing = attachments + pictures.attachments.filter { picture in
-            !attachments.contains { $0.data == picture.data }
+        // A picture already in the tray, or named twice by different paths, goes once.
+        var outgoing = attachments
+        for picture in pictures.attachments where !outgoing.contains(where: { $0.data == picture.data }) {
+            outgoing.append(picture)
         }
         guard !text.isEmpty || !outgoing.isEmpty || !folders.isEmpty else { return }
         SpeechReader.shared.stop()
@@ -933,8 +940,13 @@ private struct EntryRow: View {
                     } label: {
                         Label("Try Again", systemImage: "arrow.clockwise")
                     }
-                    .help("Send the same prompt again (attachments aren't sent again — use Edit and Resend to add them)")
-                    Button("Edit and Resend") { model.pendingComposerText = prompt.text }
+                    .help("Send the same prompt again (attachments aren't sent again — Edit and Resend brings them back)")
+                    Button("Edit and Resend") {
+                        // The pictures and files it carried come back as their lines (`ComposerLinks.recallText`).
+                        let sent = session.entries.last { $0.message?.role == .user && $0.message?.text == prompt.text }
+                        model.pendingComposerText = ComposerLinks.recallText(prompt.text,
+                                                                             attachments: sent?.message?.attachments ?? [])
+                    }
                         .help("Put the prompt back in the box to change it first")
                 }
                 .controlSize(.small)

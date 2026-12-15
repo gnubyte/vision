@@ -773,7 +773,10 @@ enum ReferencedPictures {
         await Task.detached(priority: .userInitiated) {
             var loaded = Loaded()
             for path in paths {
-                guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                // The type from the file's first bytes, so a big file that isn't a picture isn't read whole.
+                let url = URL(fileURLWithPath: path)
+                guard let header = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetType(header) != nil,
+                      let data = try? Data(contentsOf: url),
                       let type = ImageClipboard.type(of: data) else {
                     loaded.missing.append(path)
                     continue
@@ -805,7 +808,9 @@ struct SentMedia: View {
     @State private var enlarged: EnlargedImage?
 
     var body: some View {
-        let keptPaths = Set(attachments.compactMap(\.path))
+        // A line whose picture or file also travelled kept (the same path, or the copy a typed path was sent as)
+        // shows once, as the kept one.
+        let lines = links.filter { link in !attachments.contains { ComposerLinks.covers(link, $0) } }
         TrailingFlow(spacing: 6) {
             ForEach(attachments.filter(\.isImage)) { file in
                 if let path = file.path {
@@ -815,7 +820,7 @@ struct SentMedia: View {
                     FileCard(name: file.name, bytes: file.bytes, compact: true, note: "sent with this message")
                 }
             }
-            ForEach(links.filter { $0.kind == .image && !keptPaths.contains($0.path) }, id: \.self) { link in
+            ForEach(lines.filter { $0.kind == .image }, id: \.self) { link in
                 ImageCard(source: .file(URL(fileURLWithPath: link.path)),
                           name: AttachmentStore.attachedName(ofKeptFile: link.path),
                           onEnlarge: { enlarged = EnlargedImage(data: $0, name: link.name) })
@@ -824,7 +829,7 @@ struct SentMedia: View {
                 FileCard(name: file.name, path: file.path, bytes: file.bytes, compact: true,
                          note: "sent with this message")
             }
-            ForEach(links.filter { $0.kind != .image && !keptPaths.contains($0.path) }, id: \.self) { link in
+            ForEach(lines.filter { $0.kind != .image }, id: \.self) { link in
                 FileCard(name: link.kind == .folder ? link.name : AttachmentStore.attachedName(ofKeptFile: link.path),
                          path: link.path, isFolder: link.kind == .folder, compact: true)
             }
