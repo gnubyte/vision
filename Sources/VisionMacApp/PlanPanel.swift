@@ -44,7 +44,7 @@ struct PlanPanel: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "checklist")
                     .font(.system(size: 14))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(Theme.accent)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Plan").font(.headline)
                     Text(session?.title ?? "No chat open")
@@ -218,8 +218,11 @@ struct PlanPanel: View {
 struct PlanPanelColumn: View {
     @Environment(AppModel.self) private var model
     @State private var dragStart: Double?
+    /// The width while the handle is dragged. It goes to the settings once, when the drag ends: writing them on every
+    /// mouse move saved every setting each time and redrew the window's whole layout, and the drag stuttered.
+    @State private var liveWidth: Double?
 
-    static let widths: ClosedRange<Double> = 240...560
+    nonisolated static let widths: ClosedRange<Double> = 240...560
 
     var body: some View {
         HStack(spacing: 0) {
@@ -237,14 +240,24 @@ struct PlanPanelColumn: View {
                             .onChanged { value in
                                 let start = dragStart ?? model.config.planPanelWidth
                                 if dragStart == nil { dragStart = start }
-                                let width = start - Double(value.translation.width)
-                                model.config.planPanelWidth = min(max(width, Self.widths.lowerBound), Self.widths.upperBound)
+                                liveWidth = Self.clamped(start - Double(value.translation.width))
                             }
-                            .onEnded { _ in dragStart = nil })
+                            .onEnded { _ in
+                                if let liveWidth, liveWidth != model.config.planPanelWidth {
+                                    model.config.planPanelWidth = liveWidth
+                                }
+                                liveWidth = nil
+                                dragStart = nil
+                            })
                 )
                 .help("Drag to resize the plan")
             PlanPanel()
-                .frame(width: CGFloat(model.config.planPanelWidth))
+                .frame(width: CGFloat(liveWidth ?? model.config.planPanelWidth))
         }
+    }
+
+    /// A width the panel may take.
+    nonisolated static func clamped(_ width: Double) -> Double {
+        min(max(width, widths.lowerBound), widths.upperBound)
     }
 }

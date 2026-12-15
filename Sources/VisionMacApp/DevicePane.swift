@@ -14,9 +14,9 @@ struct DevicePane: View {
     @State private var shownID: String?
     /// The user chose the device: the pane stops following the agent's.
     @State private var pinned = false
-    @State private var screen: NSImage?
-    /// The screen's size in device pixels (the picture's size).
-    @State private var screenPixels = CGSize.zero
+    /// The latest picture of the screen. A reference read only by the screen area, so a new frame each second
+    /// redraws the picture and not the picker, the buttons and the log.
+    @State private var picture = DevicePicture()
     @State private var status: String?
     @State private var working = false
     @State private var crashes: [DeviceCrash] = []
@@ -63,7 +63,7 @@ struct DevicePane: View {
                 set: { id in
                     shownID = id.isEmpty ? nil : id
                     pinned = true
-                    screen = nil
+                    picture.clear()
                     status = nil
                 })) {
                 if devices.isEmpty { Text("No devices").tag("") }
@@ -130,28 +130,7 @@ struct DevicePane: View {
     }
 
     private var screenArea: some View {
-        GeometryReader { proxy in
-            let frame = Self.fitted(screenPixels, in: proxy.size)
-            ZStack {
-                if let screen {
-                    Image(nsImage: screen)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: frame.width, height: frame.height)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .position(x: frame.midX, y: frame.midY)
-                } else {
-                    placeholder
-                        .frame(width: proxy.size.width, height: proxy.size.height)
-                }
-            }
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onEnded { value in
-                touch(from: value.startLocation, to: value.location, in: frame)
-            })
-        }
-        .frame(minHeight: 260)
-        .padding(10)
+        DeviceScreenArea(picture: picture, touch: touch) { placeholder }
     }
 
     @ViewBuilder
@@ -260,21 +239,24 @@ struct DevicePane: View {
             // Follow the device the agent uses, until the user picks one.
             if !pinned, let active = await hub.activeDeviceID(), active != shownID, devices.contains(where: { $0.id == active }) {
                 shownID = active
-                screen = nil
+                picture.clear()
             }
             if shownID == nil || !devices.contains(where: { $0.id == shownID }) {
                 shownID = devices.first(where: { $0.isRunning })?.id ?? devices.first?.id
             }
             if let device = shown, device.isRunning {
                 failures = await capture(device) ? 0 : min(failures + 1, 4)
-                tapsMoveMouse = await hub.usesSimulatorWindow(device)
+                // (Each written only when it changed: an equal write still redraws the pane, every second.)
+                let movesMouse = await hub.usesSimulatorWindow(device)
+                if movesMouse != tapsMoveMouse { tapsMoveMouse = movesMouse }
                 if now.timeIntervalSince(lastCrashCheck) > 4 {
                     lastCrashCheck = now
-                    crashes = await hub.recentCrashes(device.id)
+                    let found = await hub.recentCrashes(device.id)
+                    if found != crashes { crashes = found }
                 }
             } else {
-                screen = nil
-                crashes = []
+                picture.clear()
+                if !crashes.isEmpty { crashes = [] }
                 failures = 0
             }
             let seconds = UInt64(1) << UInt64(failures)
@@ -284,7 +266,8 @@ struct DevicePane: View {
 
     private func reloadDevices() async {
         lastListed = Date()
-        devices = await hub.list()
+        let found = await hub.list()
+        if found != devices { devices = found }
     }
 
     /// A fresh picture of the screen, decoded at the pane's size (a phone's full screenshot is several times larger);
@@ -294,8 +277,15 @@ struct DevicePane: View {
         switch await hub.look(device) {
         case .success(let shot):
             guard shownID == device.id else { return true }
-            screen = ImageThumbnails.image(from: shot.png, maxEdge: Self.pictureEdge) ?? NSImage(data: shot.png)
-            screenPixels = CGSize(width: shot.width, height: shot.height)
+            // Decoded off the main thread: a phone's full screenshot took tens of milliseconds each second, a hitch
+            // in whatever chat was streaming or being typed in.
+            let png = shot.png
+            let edge = Self.pictureEdge
+            let image = await Task.detached(priority: .utility) {
+                ImageThumbnails.image(from: png, maxEdge: edge) ?? NSImage(data: png)
+            }.value
+            guard shownID == device.id else { return true }
+            picture.show(image, pixels: CGSize(width: shot.width, height: shot.height))
             return true
         case .failure(let error):
             if shownID == device.id { status = error.message }
@@ -310,9 +300,10 @@ struct DevicePane: View {
 
     /// A click (or a drag) on the picture: a tap (or a swipe) at the same place on the device.
     private func touch(from start: CGPoint, to end: CGPoint, in frame: CGRect) {
-        guard let device = shown, device.isRunning, !working, screen != nil,
-              let a = Self.devicePoint(start, in: frame, pixels: screenPixels),
-              let b = Self.devicePoint(end, in: frame, pixels: screenPixels, clamped: true) else { return }
+        let pixels = picture.pixels
+        guard let device = shown, device.isRunning, !working, picture.image != nil,
+              let a = Self.devicePoint(start, in: frame, pixels: pixels),
+              let b = Self.devicePoint(end, in: frame, pixels: pixels, clamped: true) else { return }
         let dx = Double(end.x - start.x), dy = Double(end.y - start.y)
         let moved = (dx * dx + dy * dy).squareRoot() > 6
         working = true
@@ -362,7 +353,7 @@ struct DevicePane: View {
             case .success(let text): status = text
             case .failure(let error): status = error.message
             }
-            screen = nil
+            picture.clear()
             await reloadDevices()
         }
     }
@@ -419,5 +410,55 @@ struct DevicePane: View {
         let x = min(Double(fx * pixels.width), Double(pixels.width) - 1)
         let y = min(Double(fy * pixels.height), Double(pixels.height) - 1)
         return (x.rounded(.down), y.rounded(.down))
+    }
+}
+
+/// The Device pane's latest picture of the screen and its size in device pixels.
+@MainActor @Observable
+final class DevicePicture {
+    private(set) var image: NSImage?
+    /// The screen's size in device pixels (the picture's size).
+    private(set) var pixels = CGSize.zero
+
+    func show(_ image: NSImage?, pixels: CGSize) {
+        self.image = image
+        self.pixels = pixels
+    }
+
+    func clear() {
+        if image != nil { image = nil }
+    }
+}
+
+/// The screen in the Device pane: the picture fitted and centred, or the placeholder; a click taps it, a drag
+/// swipes. A view of its own, so a new picture redraws this and nothing else in the pane.
+private struct DeviceScreenArea<Placeholder: View>: View {
+    let picture: DevicePicture
+    let touch: (CGPoint, CGPoint, CGRect) -> Void
+    @ViewBuilder let placeholder: () -> Placeholder
+
+    var body: some View {
+        GeometryReader { proxy in
+            let frame = DevicePane.fitted(picture.pixels, in: proxy.size)
+            ZStack {
+                if let screen = picture.image {
+                    Image(nsImage: screen)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: frame.width, height: frame.height)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.corner))
+                        .position(x: frame.midX, y: frame.midY)
+                } else {
+                    placeholder()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onEnded { value in
+                touch(value.startLocation, value.location, frame)
+            })
+        }
+        .frame(minHeight: 260)
+        .padding(10)
     }
 }

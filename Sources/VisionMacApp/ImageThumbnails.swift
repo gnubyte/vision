@@ -143,19 +143,14 @@ struct ToolImageStrip: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(Array(images.enumerated()), id: \.offset) { index, data in
-                    if let image = NSImage(data: data) {
-                        Image(nsImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(height: 150)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.hairline))
-                            .onTapGesture { enlarged = EnlargedImage(data: data, name: "Frame \(index + 1)") }
-                            .imageMenu(.data(data), name: "Frame \(index + 1)") {
-                                enlarged = EnlargedImage(data: $0, name: "Frame \(index + 1)")
-                            }
-                            .help("Frame \(index + 1) of \(images.count) — click to enlarge, right-click to copy or save")
-                    }
+                    ToolFrameThumbnail(data: data)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.corner))
+                        .overlay(RoundedRectangle(cornerRadius: Theme.corner).strokeBorder(Theme.hairline))
+                        .onTapGesture { enlarged = EnlargedImage(data: data, name: "Frame \(index + 1)") }
+                        .imageMenu(.data(data), name: "Frame \(index + 1)") {
+                            enlarged = EnlargedImage(data: $0, name: "Frame \(index + 1)")
+                        }
+                        .help("Frame \(index + 1) of \(images.count) — click to enlarge, right-click to copy or save")
                 }
             }
         }
@@ -164,4 +159,66 @@ struct ToolImageStrip: View {
             EnlargedImageSheet(item: item) { enlarged = nil }
         }
     }
+}
+
+/// One captured frame, 150 points tall. Decoded off the main thread at the size it is shown, once (kept in a small
+/// cache, so a card scrolled away and back doesn't decode it again); a quiet placeholder of the same height until
+/// then. Decoding in `body` ran a JPEG decode on the main thread every time the card redrew.
+private struct ToolFrameThumbnail: View {
+    let data: Data
+    @State private var image: NSImage?
+
+    static let height: CGFloat = 150
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Rectangle()
+                    .fill(Theme.surface)
+                    .aspectRatio(16 / 10, contentMode: .fit)
+            }
+        }
+        .frame(height: Self.height)
+        .task(id: ToolThumbnailCache.key(data)) {
+            let key = ToolThumbnailCache.key(data)
+            if let hit = ToolThumbnailCache.image(for: key) {
+                image = hit
+                return
+            }
+            let data = data
+            // Enough pixels for the height on a Retina screen, and for a wide frame's width.
+            let decoded = await Task.detached(priority: .utility) {
+                ImageThumbnails.image(from: data, maxEdge: 600)
+            }.value
+            guard !Task.isCancelled, let decoded else { return }
+            ToolThumbnailCache.insert(decoded, for: key)
+            image = decoded
+        }
+    }
+}
+
+/// Decoded tool-card thumbnails, by a cheap fingerprint of their bytes (the length, and the first and last bytes).
+@MainActor
+enum ToolThumbnailCache {
+    private static let cache: NSCache<NSNumber, NSImage> = {
+        let cache = NSCache<NSNumber, NSImage>()
+        cache.countLimit = 120
+        return cache
+    }()
+
+    nonisolated static func key(_ data: Data) -> Int {
+        var hasher = Hasher()
+        hasher.combine(data.count)
+        hasher.combine(data.prefix(64))
+        hasher.combine(data.suffix(256))
+        return hasher.finalize()
+    }
+
+    static func image(for key: Int) -> NSImage? { cache.object(forKey: NSNumber(value: key)) }
+
+    static func insert(_ image: NSImage, for key: Int) { cache.setObject(image, forKey: NSNumber(value: key)) }
 }
