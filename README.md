@@ -482,6 +482,19 @@ see on the screen. The separate look at a picture and several of the rules below
   right, and a status bar with the folder, the branch (the chat's worktree branch, or the project's), the
   caret's line and column, the file's language, the model and the context meter. The choice is remembered;
   the same keys switch back to the chat-first layout.
+- **Keeper import and one-time codes in the vault** (0.21). In the Credentials Vault (**⌘⇧K**) the ⤓ menu
+  has **Import from Keeper…**: choose the `.json` Keeper's Export made (its CSV
+  works too) and a preview shows how many records there are, how many carry a scanned two-factor code, which
+  are already in the vault (same password and login — left out), which were skipped (nothing to store) and
+  which would take the name of a different credential — keep both, replace the existing one, or skip them.
+  Pick the agent access for the lot (**Ask first** by default) and import; it is one Keychain write, and each
+  credential keeps its login, URL, folder and notes (extra Keeper fields become "Label: value" lines in the
+  notes). Both export shapes are read: the classic `custom_fields` (`$oneTimeCode`, `TFC:Keeper`) and the
+  newer `fields` / `custom` arrays with a `oneTimeCode` field. Any credential can hold a one-time code — an
+  `otpauth://totp/…` link or a setup key, SHA-1, SHA-256 or SHA-512, any digits and period — and once the
+  vault window is unlocked it shows the current code with a ring counting down to the next one and a copy
+  button. Codes and notes sit in the Keychain beside the passwords, never in `vault.json`, and never reach the
+  agent. Delete the export file afterwards: it holds every password in plain text.
 
 ### Since 0.20
 

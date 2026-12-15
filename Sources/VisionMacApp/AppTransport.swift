@@ -1535,7 +1535,8 @@ public final class AppTransport {
             ask them to add it in the Credentials Vault (⌘⇧K) — never ask them to paste a secret into the chat.
             """
         }
-        let usable = entries.filter { $0.access != .never }
+        // An authenticator-only entry (a one-time code, no password) has nothing to substitute.
+        let usable = entries.filter { $0.access != .never && !$0.fingerprint.isEmpty }
         let listed = usable.prefix(30).map { e -> String in
             var s = "- \(e.placeholder) (\(e.kind.label)"
             if !e.description.isEmpty { s += ": \(String(e.description.prefix(80)))" }

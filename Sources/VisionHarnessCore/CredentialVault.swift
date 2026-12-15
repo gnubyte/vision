@@ -20,6 +20,10 @@ import Security
 //   (once per chat), or may never use it.
 // - The user opens the vault to browse, search, reveal ("show the value
 //   behind the fingerprint"), copy, edit and delete.
+// - A credential can also carry a one-time code setup (an `otpauth://` URI,
+//   for two-factor sign-in) and private notes. Both are secrets: they live in
+//   the same Keychain item as the values, under their own keys, and the
+//   metadata only records that they exist. Neither ever reaches the agent.
 
 public struct VaultEntry: Codable, Identifiable, Hashable, Sendable {
     public enum Kind: String, Codable, CaseIterable, Sendable {
@@ -61,7 +65,14 @@ public struct VaultEntry: Codable, Identifiable, Hashable, Sendable {
     public var username: String?
     /// Where it's used ("https://api.openai.com").
     public var url: String?
-    /// "sha256:1a2b3c4d5e6f" — identifies the value without revealing it.
+    /// The folder it was filed under ("Work/Cloud"), e.g. by an imported password manager.
+    public var folder: String?
+    /// A one-time code setup is stored with it (the secret is in the Keychain).
+    public var hasOneTimeCode: Bool
+    /// Private notes are stored with it (the text is in the Keychain).
+    public var hasNotes: Bool
+    /// "sha256:1a2b3c4d5e6f" — identifies the value without revealing it. Empty when the
+    /// credential holds only a one-time code and no password.
     public var fingerprint: String
     public var access: AgentAccess
     public var createdAt: Date
@@ -70,7 +81,8 @@ public struct VaultEntry: Codable, Identifiable, Hashable, Sendable {
     public var useCount: Int
 
     public init(id: String = UUID().uuidString, name: String, kind: Kind = .apiKey, description: String = "",
-                tags: [String] = [], username: String? = nil, url: String? = nil, fingerprint: String,
+                tags: [String] = [], username: String? = nil, url: String? = nil, folder: String? = nil,
+                hasOneTimeCode: Bool = false, hasNotes: Bool = false, fingerprint: String,
                 access: AgentAccess = .allowed, createdAt: Date = .now, updatedAt: Date = .now,
                 lastUsedAt: Date? = nil, useCount: Int = 0) {
         self.id = id
@@ -80,6 +92,9 @@ public struct VaultEntry: Codable, Identifiable, Hashable, Sendable {
         self.tags = tags
         self.username = username
         self.url = url
+        self.folder = folder
+        self.hasOneTimeCode = hasOneTimeCode
+        self.hasNotes = hasNotes
         self.fingerprint = fingerprint
         self.access = access
         self.createdAt = createdAt
@@ -88,12 +103,34 @@ public struct VaultEntry: Codable, Identifiable, Hashable, Sendable {
         self.useCount = useCount
     }
 
+    /// Reads a `vault.json` written before folders, one-time codes and notes
+    /// existed: those fields are simply absent there.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        description = try c.decode(String.self, forKey: .description)
+        tags = try c.decode([String].self, forKey: .tags)
+        username = try c.decodeIfPresent(String.self, forKey: .username)
+        url = try c.decodeIfPresent(String.self, forKey: .url)
+        folder = try c.decodeIfPresent(String.self, forKey: .folder)
+        hasOneTimeCode = try c.decodeIfPresent(Bool.self, forKey: .hasOneTimeCode) ?? false
+        hasNotes = try c.decodeIfPresent(Bool.self, forKey: .hasNotes) ?? false
+        fingerprint = try c.decode(String.self, forKey: .fingerprint)
+        access = try c.decode(AgentAccess.self, forKey: .access)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        lastUsedAt = try c.decodeIfPresent(Date.self, forKey: .lastUsedAt)
+        useCount = try c.decode(Int.self, forKey: .useCount)
+    }
+
     /// The placeholder the agent writes to use this credential.
     public var placeholder: String { "{{vault:\(name)}}" }
 
     /// Every word a search can match.
     var haystack: String {
-        ([name, kind.label, description, username ?? "", url ?? "", fingerprint] + tags)
+        ([name, kind.label, description, username ?? "", url ?? "", folder ?? "", fingerprint] + tags)
             .joined(separator: " ").lowercased()
     }
 }
@@ -248,27 +285,72 @@ public final class CredentialVault: @unchecked Sendable {
 
     // MARK: Writing
 
+    /// Add a credential. `value` may be empty only when a one-time code comes with it
+    /// (an authenticator-only entry).
     @discardableResult
     public func add(name: String, value: String, kind: VaultEntry.Kind = .apiKey, description: String = "",
-                    tags: [String] = [], username: String? = nil, url: String? = nil,
+                    tags: [String] = [], username: String? = nil, url: String? = nil, folder: String? = nil,
+                    notes: String? = nil, oneTimeCode: OneTimeCode? = nil,
                     access: VaultEntry.AgentAccess = .allowed) throws -> VaultEntry {
-        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Self.isValidName(name) else { throw VaultError.invalidName(name) }
-        guard !value.isEmpty else { throw VaultError.emptyValue }
-        return try lock.withLock {
-            guard !entries.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
-                throw VaultError.duplicateName(name)
+        let draft = VaultDraft(name: name, value: value, kind: kind, description: description, tags: tags,
+                               username: username, url: url, folder: folder, notes: notes,
+                               oneTimeCode: oneTimeCode, access: access)
+        return try addAll([draft])[0]
+    }
+
+    /// Add (or, for a draft with `replacing`, overwrite) many credentials with one
+    /// Keychain write — an import of hundreds of records asks the Keychain once.
+    /// Every draft is checked before anything is written: one bad name or a name
+    /// already taken stops the whole batch.
+    @discardableResult
+    public func addAll(_ drafts: [VaultDraft]) throws -> [VaultEntry] {
+        try lock.withLock {
+            var taken = Set(entries.map { $0.name.lowercased() })
+            for draft in drafts {
+                if let id = draft.replacing, let old = entries.first(where: { $0.id == id }) {
+                    taken.remove(old.name.lowercased())
+                }
+            }
+            var prepared: [(draft: VaultDraft, name: String)] = []
+            for draft in drafts {
+                let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard Self.isValidName(name) else { throw VaultError.invalidName(name) }
+                guard !draft.value.isEmpty || draft.oneTimeCode != nil else { throw VaultError.emptyValue }
+                guard taken.insert(name.lowercased()).inserted else { throw VaultError.duplicateName(name) }
+                prepared.append((draft, name))
             }
             try loadValuesLocked()
-            let entry = VaultEntry(name: name, kind: kind, description: description, tags: Self.clean(tags),
-                                   username: username?.nilIfBlank, url: url?.nilIfBlank,
-                                   fingerprint: Self.fingerprint(value), access: access)
             var newValues = values ?? [:]
-            newValues[entry.id] = value
+            var newEntries = entries
+            var result: [VaultEntry] = []
+            for (draft, name) in prepared {
+                let notes = draft.notes?.nilIfBlank
+                var entry = VaultEntry(name: name, kind: draft.kind, description: draft.description,
+                                       tags: Self.clean(draft.tags), username: draft.username?.nilIfBlank,
+                                       url: draft.url?.nilIfBlank, folder: draft.folder?.nilIfBlank,
+                                       hasOneTimeCode: draft.oneTimeCode != nil, hasNotes: notes != nil,
+                                       fingerprint: draft.value.isEmpty ? "" : Self.fingerprint(draft.value),
+                                       access: draft.access)
+                if let id = draft.replacing, let i = newEntries.firstIndex(where: { $0.id == id }) {
+                    // Keep the identity and the usage history of the entry being replaced.
+                    let old = newEntries[i]
+                    entry.id = old.id
+                    entry.createdAt = old.createdAt
+                    entry.lastUsedAt = old.lastUsedAt
+                    entry.useCount = old.useCount
+                    newEntries[i] = entry
+                } else {
+                    newEntries.append(entry)
+                }
+                newValues[entry.id] = draft.value
+                newValues[Self.oneTimeCodeKey(entry.id)] = draft.oneTimeCode?.uri
+                newValues[Self.notesKey(entry.id)] = notes
+                result.append(entry)
+            }
             try saveValuesLocked(newValues)
-            entries.append(entry)
+            entries = newEntries
             try persistLocked()
-            return entry
+            return result
         }
     }
 
@@ -287,6 +369,10 @@ public final class CredentialVault: @unchecked Sendable {
             e.tags = Self.clean(e.tags)
             e.username = e.username?.nilIfBlank
             e.url = e.url?.nilIfBlank
+            e.folder = e.folder?.nilIfBlank
+            // Only setOneTimeCode / setNotes change these (they follow the Keychain).
+            e.hasOneTimeCode = entries[i].hasOneTimeCode
+            e.hasNotes = entries[i].hasNotes
             e.updatedAt = .now
             if let value {
                 try loadValuesLocked()
@@ -306,8 +392,55 @@ public final class CredentialVault: @unchecked Sendable {
             try loadValuesLocked()
             var newValues = values ?? [:]
             newValues[id] = nil
+            newValues[Self.oneTimeCodeKey(id)] = nil
+            newValues[Self.notesKey(id)] = nil
             try saveValuesLocked(newValues)
             entries.remove(at: i)
+            try persistLocked()
+        }
+    }
+
+    // MARK: One-time codes and notes
+
+    /// The one-time code setup stored with a credential, if any (UI only — never the agent).
+    public func oneTimeCode(for id: String) throws -> OneTimeCode? {
+        try lock.withLock {
+            try loadValuesLocked()
+            return values?[Self.oneTimeCodeKey(id)].flatMap(OneTimeCode.init)
+        }
+    }
+
+    /// The private notes stored with a credential, if any (UI only — never the agent).
+    public func notes(for id: String) throws -> String? {
+        try lock.withLock {
+            try loadValuesLocked()
+            return values?[Self.notesKey(id)]
+        }
+    }
+
+    /// Store, replace or (with nil) remove a credential's one-time code setup.
+    public func setOneTimeCode(_ code: OneTimeCode?, for id: String) throws {
+        try setExtra(Self.oneTimeCodeKey(id), to: code?.uri, for: id) { $0.hasOneTimeCode = code != nil }
+    }
+
+    /// Store, replace or (with nil or blank text) remove a credential's notes.
+    public func setNotes(_ notes: String?, for id: String) throws {
+        let text = notes?.nilIfBlank == nil ? nil : notes
+        try setExtra(Self.notesKey(id), to: text, for: id) { $0.hasNotes = text != nil }
+    }
+
+    private func setExtra(_ key: String, to value: String?, for id: String, mark: (inout VaultEntry) -> Void) throws {
+        try lock.withLock {
+            guard let i = entries.firstIndex(where: { $0.id == id }) else { throw VaultError.notFound(id) }
+            var e = entries[i]
+            mark(&e)
+            if value == nil, e.fingerprint.isEmpty, !e.hasOneTimeCode { throw VaultError.emptyValue }
+            try loadValuesLocked()
+            var newValues = values ?? [:]
+            newValues[key] = value
+            try saveValuesLocked(newValues)
+            e.updatedAt = .now
+            entries[i] = e
             try persistLocked()
         }
     }
@@ -332,8 +465,44 @@ public final class CredentialVault: @unchecked Sendable {
 
     public static func isValidName(_ name: String) -> Bool {
         guard !name.isEmpty, name.count <= 80 else { return false }
-        return name.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || "_-.".unicodeScalars.contains($0) }
+        return name.unicodeScalars.allSatisfy(isNameScalar)
     }
+
+    private static func isNameScalar(_ s: Unicode.Scalar) -> Bool {
+        CharacterSet.alphanumerics.contains(s) || "_-.".unicodeScalars.contains(s)
+    }
+
+    /// A usable vault name made from free text ("GitHub (work)" → "GitHub_work"),
+    /// not in `taken` (lower-cased names): "_2", "_3"… is added when it is.
+    /// Only ASCII letters and digits are kept (accents and other scripts are transliterated
+    /// first, "Café" → "Cafe"): the agent's `{{vault:NAME}}` placeholder matches no others.
+    public static func usableName(from text: String, taken: Set<String>, fallback: String = "CREDENTIAL") -> String {
+        let latin = text.applyingTransform(.toLatin, reverse: false)?
+            .applyingTransform(.stripDiacritics, reverse: false) ?? text
+        var base = ""
+        for scalar in latin.unicodeScalars {
+            if scalar.isASCII, isNameScalar(scalar) {
+                base.unicodeScalars.append(scalar)
+            } else if !base.hasSuffix("_") {
+                base += "_"
+            }
+        }
+        base = base.trimmingCharacters(in: CharacterSet(charactersIn: "_-."))
+        if base.isEmpty { base = fallback }
+        base = String(base.prefix(72))
+        var candidate = base
+        var n = 2
+        while taken.contains(candidate.lowercased()) {
+            candidate = "\(base)_\(n)"
+            n += 1
+        }
+        return candidate
+    }
+
+    /// Where a credential's one-time code setup and notes sit in the Keychain item,
+    /// beside the values (which are keyed by the bare entry id).
+    static func oneTimeCodeKey(_ id: String) -> String { "totp:" + id }
+    static func notesKey(_ id: String) -> String { "notes:" + id }
 
     private static func clean(_ tags: [String]) -> [String] {
         var seen = Set<String>()
@@ -361,6 +530,43 @@ public final class CredentialVault: @unchecked Sendable {
         try FileManager.default.createDirectory(at: metadataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(entries)
         try data.write(to: metadataURL, options: .atomic)
+    }
+}
+
+// MARK: - Drafts
+
+/// A credential about to be added — by an import, or by `CredentialVault.add`.
+public struct VaultDraft: Sendable {
+    public var name: String
+    public var value: String
+    public var kind: VaultEntry.Kind
+    public var description: String
+    public var tags: [String]
+    public var username: String?
+    public var url: String?
+    public var folder: String?
+    public var notes: String?
+    public var oneTimeCode: OneTimeCode?
+    public var access: VaultEntry.AgentAccess
+    /// The id of an existing entry this draft overwrites (keeping its id and history).
+    public var replacing: String?
+
+    public init(name: String, value: String, kind: VaultEntry.Kind = .apiKey, description: String = "",
+                tags: [String] = [], username: String? = nil, url: String? = nil, folder: String? = nil,
+                notes: String? = nil, oneTimeCode: OneTimeCode? = nil, access: VaultEntry.AgentAccess = .allowed,
+                replacing: String? = nil) {
+        self.name = name
+        self.value = value
+        self.kind = kind
+        self.description = description
+        self.tags = tags
+        self.username = username
+        self.url = url
+        self.folder = folder
+        self.notes = notes
+        self.oneTimeCode = oneTimeCode
+        self.access = access
+        self.replacing = replacing
     }
 }
 
@@ -442,8 +648,9 @@ public struct VaultSearchTool: ToolExecutor {
             var details: [String] = []
             if let u = e.username { details.append("user \(u)") }
             if let url = e.url { details.append(url) }
+            if let folder = e.folder { details.append("folder \(folder)") }
             if !e.tags.isEmpty { details.append("tags " + e.tags.joined(separator: ", ")) }
-            details.append(e.fingerprint)
+            details.append(e.fingerprint.isEmpty ? "no password stored" : e.fingerprint)
             switch e.access {
             case .allowed: break
             case .ask: details.append("asks the user before first use")

@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import LocalAuthentication
+import UniformTypeIdentifiers
 import VisionHarnessCore
 
 /// The credential vault: browse and search the API keys, tokens and
@@ -18,6 +19,8 @@ struct VaultView: View {
     @State private var adding = false
     @State private var unlocked = false
     @State private var error: String?
+    @State private var choosingKeeperFile = false
+    @State private var keeperFile: KeeperImportFile?
 
     private var vault: CredentialVault { model.transport.vault }
     private var revision: Int { model.transport.vaultRevision }
@@ -37,6 +40,7 @@ struct VaultView: View {
         VStack(spacing: 0) {
             VaultHeader(count: vault.all.count, unlocked: unlocked, query: $query,
                         onAdd: { adding = true; selectedID = nil },
+                        onImport: { choosingKeeperFile = true },
                         onLock: { unlocked = false })
             Divider()
             HStack(spacing: 0) {
@@ -54,7 +58,8 @@ struct VaultView: View {
                     } else if let entry = selected {
                         VaultEditor(vault: vault, entry: entry, unlocked: $unlocked, error: $error,
                                     onSave: { edited, value in save(edited: edited, value: value) },
-                                    onDelete: { delete(entry) })
+                                    onDelete: { delete(entry) },
+                                    onExtrasChange: { model.transport.vaultDidChange() })
                             .id(entry.id)
                     } else {
                         VaultEmptyDetail(isEmpty: vault.all.isEmpty) { adding = true }
@@ -77,12 +82,23 @@ struct VaultView: View {
             .padding(12)
         }
         .frame(width: 820, height: 560)
+        .fileImporter(isPresented: $choosingKeeperFile, allowedContentTypes: [.json, .commaSeparatedText]) { result in
+            if case .success(let url) = result { keeperFile = KeeperImportFile(url: url) }
+        }
+        .sheet(item: $keeperFile) { file in
+            KeeperImportSheet(file: file, vault: vault) { _ in
+                selectedID = nil
+                adding = false
+                model.transport.vaultDidChange()
+            }
+        }
     }
 
     private func save(new entry: VaultEntry, value: String) {
         do {
             let added = try vault.add(name: entry.name, value: value, kind: entry.kind, description: entry.description,
-                                      tags: entry.tags, username: entry.username, url: entry.url, access: entry.access)
+                                      tags: entry.tags, username: entry.username, url: entry.url, folder: entry.folder,
+                                      access: entry.access)
             error = nil
             adding = false
             selectedID = added.id
@@ -143,6 +159,7 @@ private struct VaultHeader: View {
     let unlocked: Bool
     @Binding var query: String
     let onAdd: () -> Void
+    let onImport: () -> Void
     let onLock: () -> Void
 
     var body: some View {
@@ -157,6 +174,14 @@ private struct VaultHeader: View {
                 Button(action: onLock) { Image(systemName: "lock.open") }
                     .help("Values are unlocked for this window — lock them again")
             }
+            Menu {
+                Button("Import from Keeper…", action: onImport)
+            } label: {
+                Image(systemName: "square.and.arrow.down")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Import passwords and one-time codes from another password manager")
             Button(action: onAdd) { Label("Add", systemImage: "plus") }
                 .help("Add a credential")
         }
@@ -203,6 +228,11 @@ private struct VaultRow: View {
                 Text(subtitle).font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1)
             }
             Spacer()
+            if entry.hasOneTimeCode {
+                Image(systemName: "clock.badge.checkmark")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .help("Has a one-time code")
+            }
             if entry.access != .allowed {
                 Image(systemName: entry.access == .never ? "hand.raised.fill" : "questionmark.circle")
                     .font(.system(size: 10)).foregroundStyle(.orange)
@@ -215,7 +245,8 @@ private struct VaultRow: View {
     }
 
     private var subtitle: String {
-        [entry.kind.label, entry.tags.isEmpty ? nil : entry.tags.joined(separator: ", "), entry.fingerprint]
+        [entry.kind.label, entry.folder, entry.tags.isEmpty ? nil : entry.tags.joined(separator: ", "),
+         entry.fingerprint.isEmpty ? nil : entry.fingerprint]
             .compactMap { $0 }.joined(separator: " · ")
     }
 
@@ -258,12 +289,14 @@ private struct VaultEditor: View {
     let onSave: (VaultEntry, String?) -> Void
     var onDelete: (() -> Void)? = nil
     var onCancel: (() -> Void)? = nil
+    var onExtrasChange: () -> Void = {}
 
     @State private var name = ""
     @State private var kind: VaultEntry.Kind = .apiKey
     @State private var details = ""
     @State private var username = ""
     @State private var url = ""
+    @State private var folder = ""
     @State private var tags = ""
     @State private var access: VaultEntry.AgentAccess = .allowed
     /// The value field: empty = unchanged (when editing).
@@ -286,6 +319,7 @@ private struct VaultEditor: View {
                     TextField("Description", text: $details, prompt: Text("What it's for"))
                     TextField("Username", text: $username, prompt: Text("optional"))
                     TextField("URL", text: $url, prompt: Text("https://… (optional)"))
+                    TextField("Folder", text: $folder, prompt: Text("optional"))
                     TextField("Tags", text: $tags, prompt: Text("comma, separated"))
                     Picker("Agent access", selection: $access) {
                         ForEach(VaultEntry.AgentAccess.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -293,7 +327,11 @@ private struct VaultEditor: View {
                     .pickerStyle(.segmented)
                 }
                 valueSection
-                if let entry { usage(entry) }
+                if let entry {
+                    VaultExtrasSection(vault: vault, entry: entry, unlocked: $unlocked, error: $error,
+                                       onChange: onExtrasChange)
+                    usage(entry)
+                }
                 buttons
             }
             .padding(16)
@@ -307,7 +345,7 @@ private struct VaultEditor: View {
             Text("Value").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
             if let entry {
                 HStack(spacing: 6) {
-                    Text(revealed ?? entry.fingerprint)
+                    Text(revealed ?? (entry.fingerprint.isEmpty ? "No password stored — one-time code only" : entry.fingerprint))
                         .font(Theme.mono(12))
                         .textSelection(.enabled)
                         .lineLimit(3)
@@ -373,6 +411,7 @@ private struct VaultEditor: View {
         details = entry.description
         username = entry.username ?? ""
         url = entry.url ?? ""
+        folder = entry.folder ?? ""
         tags = entry.tags.joined(separator: ", ")
         access = entry.access
     }
@@ -384,6 +423,7 @@ private struct VaultEditor: View {
         e.description = details.trimmingCharacters(in: .whitespacesAndNewlines)
         e.username = username
         e.url = url
+        e.folder = folder
         e.tags = tags.split(separator: ",").map(String.init)
         e.access = access
         onSave(e, newValue.isEmpty ? nil : newValue)
