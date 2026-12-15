@@ -1,0 +1,359 @@
+import SwiftUI
+import AppKit
+
+/// Drives the transcript's `NSScrollView` (the one behind SwiftUI's `ScrollView`) by the rules of `TranscriptFollow`.
+///
+/// It tells the person's own scrolling apart from everything else by where it comes from, not by where the
+/// transcript ends up: live-scroll notifications (trackpad gestures with their momentum, dragging the scroller),
+/// mouse-wheel events over the transcript (a plain wheel posts no live-scroll notifications), and the scrolling keys
+/// while the focus is inside it. Everything else that moves the content — a reply growing, a row folding, SwiftUI
+/// laying out estimated heights, our own scrolls — is never read as the person scrolling away.
+///
+/// While following, it pins the end in view whenever the content or the visible area changes size, at most once per
+/// turn of the run loop, without animation (a reply streams about thirty chunks a second). A pin that finds the
+/// transcript already at the end does nothing, so pinning settles instead of feeding itself.
+@MainActor
+final class TranscriptScrollDriver {
+    /// Tells the observed side (the jump button) when following turns on or off.
+    var onFollowingChanged: ((Bool) -> Void)?
+    /// Used only if the scroll view behind the transcript couldn't be found: SwiftUI's own scroll to the end.
+    var fallbackScrollToEnd: ((_ animated: Bool) -> Void)?
+
+    private(set) var state = TranscriptFollow()
+    private(set) weak var scrollView: NSScrollView?
+    private weak var documentView: NSView?
+    private weak var probe: NSView?
+
+    var isAttached: Bool { scrollView != nil }
+
+    // Observers are removed in `detach()`; kept nonisolated so a driver dropped without one still cleans up.
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var eventMonitor: Any?
+
+    /// Set while we move the clip view ourselves: the bounds changes that follow are ours, not the person's.
+    private var scrollingProgrammatically = false
+    private var pinScheduled = false
+    private var pinAnimatedRequested = false
+    private var animating = false
+    private var searching = false
+    private var searchAttempts = 0
+    /// Ends a wheel or key scroll once its events stop (they have no "ended" of their own).
+    private var quietGeneration = 0
+    private var liveScrolling = false
+    /// Recent pin times: a guard against a layout that never settles (each pin changing the height again).
+    private var recentPins: [CFTimeInterval] = []
+
+    /// How long after the last wheel event or scrolling key the person counts as done scrolling.
+    static let quietInterval: TimeInterval = 0.25
+    /// The animated scroll's length (a message you sent, the jump button).
+    static let animationDuration: TimeInterval = 0.2
+    /// More pins than this in one second means the layout is feeding itself: stop until the next change.
+    static let maxPinsPerSecond = 90
+
+    nonisolated deinit {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
+    }
+
+    // MARK: Events from the transcript
+
+    /// Applies an event and pins if the rules say so: animated for a message you sent and the jump button.
+    func send(_ event: TranscriptFollow.Event) {
+        let wasFollowing = state.following
+        let pin = state.handle(event)
+        if state.following != wasFollowing { onFollowingChanged?(state.following) }
+        guard pin else { return }
+        switch event {
+        case .userSent, .jumpRequested: schedulePin(animated: true)
+        default: schedulePin(animated: false)
+        }
+    }
+
+    // MARK: Finding the scroll view
+
+    /// The probe inside the transcript's content moved to a window (or out of one).
+    func probeMoved(_ view: NSView) {
+        probe = view
+        guard view.window != nil else {
+            detach()
+            return
+        }
+        searchAttempts = 0
+        findScrollView()
+    }
+
+    /// Looks for the scroll view around the probe once; if the view isn't in place yet, again on the next turns.
+    private func findScrollView() {
+        guard !searching else { return }
+        guard let probe, probe.window != nil else { return }
+        if let found = probe.enclosingScrollView {
+            if found !== scrollView || found.documentView !== documentView { attach(found) }
+            return
+        }
+        searchAttempts += 1
+        guard searchAttempts <= 10 else { return }
+        searching = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.searching = false
+                self.findScrollView()
+            }
+        }
+    }
+
+    /// Shows a chat afresh: the old observers go, the scroll view is found again, and following resumes at the end.
+    func chatSwitched() {
+        detach()
+        searchAttempts = 0
+        findScrollView()
+        send(.chatSwitched)
+    }
+
+    private func attach(_ scroll: NSScrollView) {
+        detach()
+        scrollView = scroll
+        let clip = scroll.contentView
+        clip.postsBoundsChangedNotifications = true
+        clip.postsFrameChangedNotifications = true
+        let center = NotificationCenter.default
+        func observe(_ name: Notification.Name, _ object: AnyObject?,
+                     _ handler: @escaping @MainActor (TranscriptScrollDriver) -> Void) {
+            observers.append(center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    handler(self)
+                }
+            })
+        }
+        observe(NSScrollView.willStartLiveScrollNotification, scroll) { $0.liveScrollBegan() }
+        observe(NSScrollView.didLiveScrollNotification, scroll) { $0.userMoved() }
+        observe(NSScrollView.didEndLiveScrollNotification, scroll) { $0.liveScrollEnded() }
+        observe(NSView.boundsDidChangeNotification, clip) { $0.clipBoundsChanged() }
+        observe(NSView.frameDidChangeNotification, clip) { $0.sizeChanged() }
+        if let doc = scroll.documentView {
+            documentView = doc
+            doc.postsFrameChangedNotifications = true
+            observe(NSView.frameDidChangeNotification, doc) { $0.sizeChanged() }
+        }
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
+            MainActor.assumeIsolated { self?.monitored(event) }
+            return event
+        }
+        if state.following { schedulePin(animated: false) }
+    }
+
+    /// Stops watching the scroll view (the transcript went away, or shows another chat).
+    func detach() {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+        if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
+        eventMonitor = nil
+        scrollView = nil
+        documentView = nil
+        liveScrolling = false
+        quietGeneration += 1
+    }
+
+    // MARK: The person scrolling
+
+    private func liveScrollBegan() {
+        liveScrolling = true
+        beginUserScroll()
+    }
+
+    private func liveScrollEnded() {
+        liveScrolling = false
+        endUserScroll()
+    }
+
+    private func beginUserScroll() {
+        guard let position = position() else { return }
+        send(.userScrollBegan(position))
+    }
+
+    private func userMoved() {
+        guard let position = position() else { return }
+        send(.userScrolled(position))
+    }
+
+    private func endUserScroll() {
+        quietGeneration += 1
+        guard let position = position() else { return }
+        send(.userScrollEnded(position))
+    }
+
+    /// Wheel events over the transcript and scrolling keys inside it: the person scrolling, by means that post no
+    /// live-scroll notifications. Seen before the event is handled, so the gesture starts where the transcript was.
+    private func monitored(_ event: NSEvent) {
+        guard let scroll = scrollView, let window = scroll.window, event.window === window else { return }
+        switch event.type {
+        case .scrollWheel:
+            let point = scroll.convert(event.locationInWindow, from: nil)
+            guard scroll.visibleRect.contains(point) else { return }
+        case .keyDown:
+            guard Self.scrollingKeys.contains(event.keyCode),
+                  let responder = window.firstResponder as? NSView, responder.isDescendant(of: scroll) else { return }
+            // Arrow keys in something you're typing into move the caret, not the transcript.
+            if let text = responder as? NSTextView, text.isEditable { return }
+        default:
+            return
+        }
+        beginUserScroll()
+        // Where the event took the transcript, once it has been handled.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.userMoved() }
+        }
+        scheduleQuietEnd()
+    }
+
+    /// Page Up, Page Down, Home, End, and the up and down arrows.
+    static let scrollingKeys: Set<UInt16> = [0x74, 0x79, 0x73, 0x77, 0x7E, 0x7D]
+
+    private func scheduleQuietEnd() {
+        quietGeneration += 1
+        let generation = quietGeneration
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.quietInterval * 1_000_000_000))
+            guard let self, self.quietGeneration == generation, !self.liveScrolling else { return }
+            self.endUserScroll()
+        }
+    }
+
+    private func clipBoundsChanged() {
+        if scrollingProgrammatically {
+            send(.programmaticScroll)
+            return
+        }
+        if state.isUserScrolling {
+            // The person's scroll moving the transcript (a wheel's smooth scroll, a key's animated page).
+            userMoved()
+        } else if state.following, !animating, let position = position(), position.distanceFromBottom > 0.5 {
+            // Something else moved us off the end (SwiftUI settling its layout): back to it.
+            schedulePin(animated: false)
+        }
+    }
+
+    private func sizeChanged() {
+        if let scroll = scrollView, scroll.documentView !== documentView {
+            // SwiftUI put a new document view in: watch that one instead.
+            attach(scroll)
+            return
+        }
+        send(.contentChanged)
+    }
+
+    // MARK: Pinning
+
+    /// Where the transcript is scrolled: the visible top below the content's top, and the visible bottom above its end.
+    func position() -> TranscriptFollow.Position? {
+        guard let scroll = scrollView, let doc = scroll.documentView else { return nil }
+        let clip = scroll.contentView
+        let bounds = clip.bounds
+        let bottom = bottomOrigin(clip: clip, doc: doc)
+        if doc.isFlipped {
+            return .init(offsetFromTop: bounds.minY - doc.frame.minY, distanceFromBottom: bottom.y - bounds.minY)
+        }
+        return .init(offsetFromTop: doc.frame.maxY - bounds.maxY, distanceFromBottom: bounds.minY - bottom.y)
+    }
+
+    /// The clip view's origin with the end of the content at the bottom of the visible area (insets included).
+    private func bottomOrigin(clip: NSClipView, doc: NSView) -> NSPoint {
+        var proposed = clip.bounds
+        // Past the end, then let the clip view clamp it to the furthest it can go.
+        proposed.origin.y = doc.isFlipped ? doc.frame.maxY : doc.frame.minY - proposed.height
+        return clip.constrainBoundsRect(proposed).origin
+    }
+
+    /// Pins on the next turn of the run loop: however many changes come in one turn, one pin.
+    private func schedulePin(animated: Bool) {
+        if animated { pinAnimatedRequested = true }
+        guard !pinScheduled else { return }
+        pinScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pinScheduled = false
+                let animated = self.pinAnimatedRequested
+                self.pinAnimatedRequested = false
+                self.pin(animated: animated)
+            }
+        }
+    }
+
+    private func pin(animated: Bool) {
+        // Following may have stopped since (the person started scrolling): a pin then would snatch it back.
+        guard state.following, !state.isUserScrolling else { return }
+        guard let scroll = scrollView, let doc = scroll.documentView else {
+            fallbackScrollToEnd?(animated)
+            return
+        }
+        // An animated scroll in flight is followed by a pin when it lands.
+        guard !animating else { return }
+        let clip = scroll.contentView
+        let target = bottomOrigin(clip: clip, doc: doc)
+        guard abs(target.y - clip.bounds.origin.y) > 0.5 else { return }
+        let now = CACurrentMediaTime()
+        recentPins.removeAll { now - $0 > 1 }
+        guard recentPins.count < Self.maxPinsPerSecond else { return }
+        recentPins.append(now)
+        if animated {
+            animating = true
+            scrollingProgrammatically = true
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = Self.animationDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                clip.animator().setBoundsOrigin(target)
+            }, completionHandler: { [weak self, weak scroll] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.scrollingProgrammatically = false
+                    self.animating = false
+                    if let scroll { scroll.reflectScrolledClipView(scroll.contentView) }
+                    // The end may have moved while we were on the way (rows laid out, the reply grew).
+                    self.schedulePin(animated: false)
+                }
+            })
+        } else {
+            scrollingProgrammatically = true
+            clip.scroll(to: target)
+            scroll.reflectScrolledClipView(clip)
+            scrollingProgrammatically = false
+        }
+    }
+}
+
+/// A tiny view inside the transcript's content that finds the `NSScrollView` around it for the driver.
+struct TranscriptScrollProbe: NSViewRepresentable {
+    let driver: TranscriptScrollDriver
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.driver = driver
+        return view
+    }
+
+    func updateNSView(_ view: ProbeView, context: Context) {
+        guard view.driver !== driver else { return }
+        view.driver?.detach()
+        view.driver = driver
+        driver.probeMoved(view)
+    }
+
+    static func dismantleNSView(_ view: ProbeView, coordinator: ()) {
+        view.driver?.detach()
+        view.driver = nil
+    }
+
+    final class ProbeView: NSView {
+        weak var driver: TranscriptScrollDriver?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            driver?.probeMoved(self)
+        }
+
+        // Never in the way of a click or a text selection.
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}

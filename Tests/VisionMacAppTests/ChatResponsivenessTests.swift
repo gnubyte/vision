@@ -2,9 +2,9 @@ import XCTest
 @testable import VisionMacApp
 @testable import VisionHarnessCore
 
-/// The pieces that keep the chat smooth while agents run: how the transcript folds its rows, how often it follows a
-/// streaming reply, how often a streaming reply re-parses, how much of a huge tool result opens at once, and the
-/// small caches the rows draw from.
+/// The pieces that keep the chat smooth while agents run: how the transcript folds its rows, how often a streaming
+/// reply re-parses, how much of a huge tool result opens at once, and the small caches the rows draw from. (Following
+/// the bottom of the transcript is `TranscriptFollowTests`.)
 @MainActor
 final class ChatResponsivenessTests: XCTestCase {
 
@@ -73,26 +73,6 @@ final class ChatResponsivenessTests: XCTestCase {
         entries.append(message("after", .user))
         XCTAssertEqual(TranscriptLayout.runningTool(in: entries)?.name, "grep")
         XCTAssertNil(TranscriptLayout.runningTool(in: [message("a"), tool("done")]))
-    }
-
-    // MARK: Following a streaming reply
-
-    func testFollowingTheBottomIsPacedAndAlwaysCatchesTheLastChunk() {
-        let follower = ScrollFollower()
-        let start = Date(timeIntervalSinceReferenceDate: 1_000)
-        XCTAssertEqual(follower.request(at: start), .now)
-        follower.didScroll(at: start)
-        // A chunk 50 ms later waits for the rest of the interval; more chunks meanwhile don't pile up.
-        guard case .after(let delay) = follower.request(at: start.addingTimeInterval(0.05)) else {
-            return XCTFail("expected a scheduled follow")
-        }
-        XCTAssertEqual(delay, ScrollFollower.interval - 0.05, accuracy: 0.0001)
-        XCTAssertEqual(follower.request(at: start.addingTimeInterval(0.08)), .alreadyScheduled)
-        follower.scheduledFired()
-        follower.didScroll(at: start.addingTimeInterval(0.15))
-        XCTAssertEqual(follower.request(at: start.addingTimeInterval(0.40)), .now)
-        follower.reset()
-        XCTAssertEqual(follower.request(at: start.addingTimeInterval(0.41)), .now)
     }
 
     // MARK: Streaming markdown

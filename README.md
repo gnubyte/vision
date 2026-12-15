@@ -432,7 +432,9 @@ see on the screen. The separate look at a picture and several of the rules below
   written raises the banner with the reason, and chat files that couldn't be read at launch are named
   instead of silently missing.
 - **Deleting a chat asks first** (and offers Archive); a chat waiting for permission shows a shield in the
-  sidebar; the transcript follows new output only while you are at the bottom.
+  sidebar; the transcript follows new output until you scroll up yourself (a reply growing faster than the
+  screen keeps up never stops it), and follows again once you scroll back to the end, send, switch chats or click
+  **Jump to Latest**.
 - **No stall when a chat starts, or while it streams.** The work a turn does before the first request — counting
   the project's files for the estimate (which walked all of `node_modules`), reading every skill and agent file,
   keeping the prompt's attachments, writing the prompt history — happens off the main thread, and the project

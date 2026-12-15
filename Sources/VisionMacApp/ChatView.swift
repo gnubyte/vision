@@ -51,11 +51,31 @@ struct ChatView: View {
     }
 }
 
-/// Whether the end of the transcript is on screen. New output follows the bottom only then: someone who scrolled up
-/// to read is left where they are. Observed, but read only by the jump button, so scrolling redraws nothing else.
+/// Whether the transcript follows its newest output. It does until the person scrolls away from the end themselves
+/// (then they are left where they are, reading), and again once they scroll back down, send, jump to the end or
+/// switch chats. `following` is observed, but read only by the jump button, so scrolling redraws nothing else; the
+/// rules are `TranscriptFollow`'s, and the driver applies them to the scroll view behind the transcript.
 @MainActor @Observable
 final class TranscriptScroll {
-    var atBottom = true
+    private(set) var following = true
+    @ObservationIgnored let driver = TranscriptScrollDriver()
+
+    init() {
+        driver.onFollowingChanged = { [weak self] following in
+            guard let self, self.following != following else { return }
+            self.following = following
+        }
+    }
+
+    /// The person's own message: the end comes into view (animated) and following resumes.
+    func userSent() { driver.send(.userSent) }
+    /// "Jump to Latest": back to the end (animated), following again.
+    func jumpToEnd() { driver.send(.jumpRequested) }
+    /// The transcript's content changed: pinned to the end while following.
+    func contentChanged() { driver.send(.contentChanged) }
+    /// Another chat is shown, or the shown one finished loading: its end, following.
+    func chatSwitched() { driver.chatSwitched() }
+    func appeared() { driver.send(.appeared) }
 }
 
 /// The newest permission question, answered inline above the composer.
@@ -85,8 +105,6 @@ private struct TranscriptView: View {
     @Environment(AppModel.self) private var model
     let session: SessionVM
     let scroll: TranscriptScroll
-    /// Paces following the bottom while a reply streams (a reference, never observed).
-    @State private var follower = ScrollFollower()
 
     private let bottomAnchor = "transcript-bottom"
 
@@ -148,47 +166,52 @@ private struct TranscriptView: View {
                     if !running {
                         TurnFooter(session: session)
                     }
-                    // In the lazy stack this exists only while the end of the transcript is on screen, which is
-                    // exactly what `atBottom` needs to know.
+                    // The end of the transcript, for SwiftUI's own scroll if the scroll view behind it can't be
+                    // reached (following is otherwise the driver's).
                     Color.clear.frame(height: 1).id(bottomAnchor)
                         .padding(.top, Theme.rowSpacing)
-                        .onAppear { scroll.atBottom = true }
-                        .onDisappear { scroll.atBottom = false }
                 }
                 .padding(.horizontal, Theme.contentPadding)
                 .padding(.vertical, 20)
                 .frame(maxWidth: Theme.maxTranscriptWidth, alignment: .leading)
                 .frame(maxWidth: .infinity)
+                // Finds the NSScrollView this content sits in, so the driver can tell the person's scrolling from the
+                // content growing, and pin the end while following.
+                .background(alignment: .topLeading) {
+                    TranscriptScrollProbe(driver: scroll.driver).frame(width: 1, height: 1)
+                }
             }
             .overlay(alignment: .bottom) {
-                JumpToEndButton(session: session, scroll: scroll) {
-                    scroll.atBottom = true
-                    scrollToEnd(proxy, animated: true)
-                }
+                JumpToEndButton(session: session, scroll: scroll) { scroll.jumpToEnd() }
             }
-            .onChange(of: entries.count) { _, _ in
-                // Your own message always comes into view; the agent's output only follows the bottom.
-                if session.entries.last?.message?.role == .user { scroll.atBottom = true }
-                if scroll.atBottom { scrollToEnd(proxy, animated: true) }
+            .onChange(of: entries.count) { _, _ in scroll.contentChanged() }
+            .onChange(of: lastID) { previous, _ in
+                // Your own message (sent, or steered into the running turn) always comes into view and resumes
+                // following. Only one just added under the previous end: rows the agent adds go above messages still
+                // waiting for it, and a chat loading or switching isn't you sending.
+                let rows = session.entries
+                guard let previous, rows.last?.message?.role == .user,
+                      rows.dropLast().last?.id == previous else { return }
+                scroll.userSent()
             }
-            .onChange(of: Self.lastEntryLength(entries)) { _, _ in follow(proxy) }
-            // The end of a reply (its last text parsed, its footer) and of a turn (the working row going, the
-            // footer coming) grow the bottom without a new chunk: follow that too.
-            .onChange(of: streamingID) { _, _ in follow(proxy) }
-            .onChange(of: running) { _, _ in follow(proxy) }
-            .onChange(of: session.id) { _, _ in
-                scroll.atBottom = true
-                follower.reset()
-                proxy.scrollTo(bottomAnchor, anchor: .bottom)
-            }
+            // A streamed chunk, the end of a reply (its last text parsed, its footer) and of a turn (the working row
+            // going, the footer coming) grow the bottom without a new entry. The driver also sees the content's
+            // height change itself; these make sure nothing is missed.
+            .onChange(of: Self.lastEntryLength(entries)) { _, _ in scroll.contentChanged() }
+            .onChange(of: streamingID) { _, _ in scroll.contentChanged() }
+            .onChange(of: running) { _, _ in scroll.contentChanged() }
+            .onChange(of: session.id) { _, _ in scroll.chatSwitched() }
+            // Chats load their rows after they're shown: pin to the end of what arrived.
+            .onChange(of: session.loaded) { _, loaded in if loaded { scroll.chatSwitched() } }
             .onAppear {
-                proxy.scrollTo(bottomAnchor, anchor: .bottom)
-                // The first pass runs before the transcript has laid out, so
-                // repeat once the run loop has caught up.
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                    proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                scroll.driver.fallbackScrollToEnd = { animated in
+                    if animated {
+                        withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(bottomAnchor, anchor: .bottom) }
+                    } else {
+                        proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                    }
                 }
+                scroll.appeared()
             }
         }
     }
@@ -199,78 +222,18 @@ private struct TranscriptView: View {
         // waiting for the agent to read it stays at the bottom; the reply streaming above it is the one that grows.
         entries.last(where: { $0.message?.steer != .waiting })?.message?.text.utf8.count ?? 0
     }
-
-    private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool) {
-        follower.didScroll(at: Date())
-        if animated {
-            withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(bottomAnchor, anchor: .bottom) }
-        } else {
-            proxy.scrollTo(bottomAnchor, anchor: .bottom)
-        }
-    }
-
-    /// A streamed chunk grew the reply: keep the end in view, without animation and a few times a second at most.
-    /// (Chunks come about thirty times a second; an animated scroll for each never settled, and the text jittered.)
-    private func follow(_ proxy: ScrollViewProxy) {
-        guard scroll.atBottom else { return }
-        switch follower.request(at: Date()) {
-        case .now:
-            scrollToEnd(proxy, animated: false)
-        case .after(let delay):
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                follower.scheduledFired()
-                if scroll.atBottom { scrollToEnd(proxy, animated: false) }
-            }
-        case .alreadyScheduled:
-            break
-        }
-    }
 }
 
-/// Paces following the bottom of a streaming reply: a scroll at once when the last was long enough ago, otherwise
-/// one more after the interval (so the last chunk is always followed), never several waiting at once.
-@MainActor
-final class ScrollFollower {
-    enum Decision: Equatable {
-        case now
-        case after(TimeInterval)
-        case alreadyScheduled
-    }
-
-    /// The fewest seconds between two follows: about seven a second.
-    static let interval: TimeInterval = 0.15
-
-    private(set) var lastScroll = Date.distantPast
-    private(set) var scheduled = false
-
-    func request(at now: Date) -> Decision {
-        if scheduled { return .alreadyScheduled }
-        let elapsed = now.timeIntervalSince(lastScroll)
-        if elapsed >= Self.interval { return .now }
-        scheduled = true
-        return .after(Self.interval - elapsed)
-    }
-
-    func didScroll(at now: Date) { lastScroll = now }
-
-    func scheduledFired() { scheduled = false }
-
-    func reset() {
-        lastScroll = .distantPast
-        scheduled = false
-    }
-}
-
-/// "Jump to Latest · Run swift test" over the bottom of the transcript while its end is out of view. A view of its
-/// own: it is the only one that reads `atBottom`, so scrolling up or down redraws this button and nothing else.
+/// "Jump to Latest · Run swift test" over the bottom of the transcript while it isn't following (the person scrolled
+/// away from the end). A view of its own: it is the only one that reads `following`, so scrolling up or down redraws
+/// this button and nothing else.
 private struct JumpToEndButton: View {
     let session: SessionVM
     let scroll: TranscriptScroll
     let action: () -> Void
 
     var body: some View {
-        if !scroll.atBottom, !session.entries.isEmpty {
+        if !scroll.following, !session.entries.isEmpty {
             Button(action: action) {
                 Label(title, systemImage: "arrow.down")
                     .font(.caption.weight(.medium))
@@ -906,7 +869,7 @@ private struct ChatComposer: View {
         fileLinks = []
         transport.clearDraft(session.id)
         restoredDraft = false
-        scroll.atBottom = true
+        scroll.userSent()
     }
 
     /// Pick an image from disk and stage it as an attachment.
