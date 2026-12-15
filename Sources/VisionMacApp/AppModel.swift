@@ -574,8 +574,10 @@ final class AppModel {
     func select(_ id: String?) {
         transport.selectedID = id
         if let session = transport.selected {
-            // A long chat's timeline loads off the main thread and arrives when ready.
+            // A long chat's timeline loads off the main thread and arrives when ready; chats opened long ago let
+            // theirs go.
             transport.hydrateAsync(session)
+            transport.noteOpened(session)
             // Make sure the context gauge has a number before the user asks.
             transport.ensureContextProbe()
             // Following a chat into its project keeps both modes in step.

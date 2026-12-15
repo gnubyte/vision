@@ -1216,6 +1216,45 @@ public final class AppTransport {
         }
     }
 
+    // MARK: Keeping memory in check
+
+    /// Chats the user opened, most recent first, whose timelines are in memory because of it.
+    @ObservationIgnored private var recentlyOpened: [String] = []
+    /// How many opened chats keep their timelines in memory. Clicking through fifty long chats used to keep all
+    /// fifty — every tool output twice (the transcript and the log) — for the life of the app.
+    static let openedChatsKept = 8
+
+    /// The user opened `vm`: it stays in memory, and the timeline of a chat opened long ago that nothing needs any
+    /// more is let go (it is read back from disk if opened again).
+    public func noteOpened(_ vm: SessionVM) {
+        recentlyOpened.removeAll { $0 == vm.id }
+        recentlyOpened.insert(vm.id, at: 0)
+        guard recentlyOpened.count > Self.openedChatsKept else { return }
+        var kept = Array(recentlyOpened.prefix(Self.openedChatsKept))
+        for id in recentlyOpened.dropFirst(Self.openedChatsKept) {
+            guard let old = sessions.first(where: { $0.id == id }) else { continue }
+            // One that can't go yet (working, waiting on the user) is tried again next time.
+            if !releaseTimeline(old) { kept.append(id) }
+        }
+        recentlyOpened = kept
+    }
+
+    /// Let a chat's displayed timeline go, if nothing needs it: not open, not working, not waiting on anyone, and
+    /// holding nothing the file doesn't (pictures a tool captured, the shield's chips are kept in memory only). The
+    /// model's transcript stays, so carrying on in the chat later is exactly as before. Returns whether it went.
+    @discardableResult
+    func releaseTimeline(_ vm: SessionVM) -> Bool {
+        guard vm.loaded, vm.id != selectedID, !vm.running, vm.pendingGates.isEmpty,
+              vm.runningBackgroundJobs.isEmpty, runTasks[vm.id] == nil, queueSessions[vm.id] == nil,
+              vm.streamingID == nil, vm.masked.isEmpty, vm.pendingMask == nil,
+              !vm.entries.contains(where: { !($0.tool?.images.isEmpty ?? true) || $0.message?.steer == .waiting })
+        else { return false }
+        log.release(vm.id)
+        vm.entries = []
+        vm.loaded = false
+        return true
+    }
+
     /// Put a replayed timeline in place: as one change, then anything added while the chat was unloaded (a notice)
     /// after it.
     private func finishLoading(_ vm: SessionVM, replayed: [ChatEntry]) {

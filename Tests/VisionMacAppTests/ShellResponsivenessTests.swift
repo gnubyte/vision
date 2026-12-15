@@ -263,6 +263,31 @@ final class ShellResponsivenessTests: XCTestCase {
         XCTAssertEqual(AutomationFormat.weekdaySymbols(mondayFirst), ["M", "T", "W", "T", "F", "S", "S"])
     }
 
+    // MARK: Memory
+
+    func testChatsOpenedLongAgoLetTheirTimelinesGo() throws {
+        let count = AppTransport.openedChatsKept + 3
+        let chats = (0..<count).map { (id: "c\($0)", updatedAt: Double(1000 + $0), items: Self.twoRows) }
+        let transport = try transport(chats: chats)
+        let ordered = (0..<count).map { i in transport.sessions.first { $0.id == "c\(i)" }! }
+        let busy = ordered[1]
+        for vm in ordered {
+            transport.selectedID = vm.id
+            transport.hydrate(vm)
+            transport.noteOpened(vm)
+            if vm === busy { vm.running = true }
+        }
+        XCTAssertFalse(ordered[0].loaded, "opened long ago: its timeline went")
+        XCTAssertTrue(ordered[0].entries.isEmpty)
+        XCTAssertTrue(busy.loaded, "a working chat keeps its timeline")
+        XCTAssertTrue(ordered[count - 1].loaded)
+        XCTAssertTrue(ordered[count - AppTransport.openedChatsKept].loaded)
+        // Opened again, it reads back as it was.
+        transport.hydrate(ordered[0])
+        XCTAssertEqual(ordered[0].entries.compactMap { $0.message?.text }, ["hi", "hello"])
+        busy.running = false
+    }
+
     private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() {
