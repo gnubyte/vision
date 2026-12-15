@@ -102,7 +102,9 @@ struct ChatView: View {
         }
         .onChange(of: session.returnedDraft) { _, _ in takeReturnedDraft() }
         // "Read replies aloud" (ReadAloud.swift): the chat on screen finished a turn.
-        .onChange(of: session.running) { was, now in if was, !now { SpeechReader.shared.turnEnded(in: session) } }
+        .onChange(of: SpeechReader.Turn(session: session.id, running: session.running)) { was, now in
+            if was.session == now.session, was.running, !now.running { SpeechReader.shared.turnEnded(in: session) }
+        }
         // A chip added or taken off changes what the kept draft spells out, even with nothing typed.
         .onChange(of: folders) { _, _ in scheduleDraftSave(draft) }
         .onChange(of: fileLinks) { _, _ in scheduleDraftSave(draft) }
@@ -486,7 +488,7 @@ struct ChatView: View {
             }
             RoundButton(symbol: session.stopping ? "hourglass" : "stop.fill", fill: .primary, glyph: Theme.canvas) {
                 transport.stopSession(session.id)
-                SpeechReader.shared.stop()
+                SpeechReader.shared.stop(hushing: session.id)
             }
             .disabled(session.stopping)
             .help(session.stopping ? "Stopping…" : "Stop the agent (⌘.)")

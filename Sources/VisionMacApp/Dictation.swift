@@ -98,6 +98,10 @@ final class DictationController {
     @ObservationIgnored private var escapeMonitor: Any?
     @ObservationIgnored private var configurationObserver: NSObjectProtocol?
     @ObservationIgnored private var sendPending = false
+    /// Counts starts, so a start that is still asking for permission when it's stopped and started again gives up
+    /// rather than running alongside the new one.
+    @ObservationIgnored private var attempt = 0
+    @ObservationIgnored private var lastInputRestart = Date.distantPast
 
     private init() {}
 
@@ -108,15 +112,29 @@ final class DictationController {
         if isActive { stop() } else { start(target: .focusedComposer) }
     }
 
+    /// The microphone beside the prompt: start listening into the prompt itself (not into whatever text view has the
+    /// focus, such as the code editor beside the chat), or stop.
+    func togglePrompt() {
+        if isActive { stop(); return }
+        let window = NSApp.keyWindow ?? NSApp.mainWindow
+        let prompt = ComposerTextView.lastFocused.flatMap { $0.window != nil && $0.isEditable ? $0 : nil }
+            ?? Self.composer(in: window)
+        guard let prompt else { start(target: .focusedComposer); return }
+        prompt.window?.makeFirstResponder(prompt)
+        start(target: .textView(prompt))
+    }
+
     /// Start listening into `target`. Does nothing while already listening (call `stop` first).
     func start(target: DictationTarget = .focusedComposer) {
         guard phase == .idle else { return }
         errorMessage = nil
         errorPermission = nil
         phase = .starting
+        attempt += 1
+        let attempt = attempt
         // A reply being read aloud would be heard as speech.
         SpeechReader.shared.stop()
-        Task { await begin(target) }
+        Task { await begin(target, attempt: attempt) }
     }
 
     /// Stop listening. With `send`, the prompt goes once the last words are in (a composer target only).
@@ -127,12 +145,15 @@ final class DictationController {
         Task { await finish() }
     }
 
-    private func begin(_ requested: DictationTarget) async {
+    private func begin(_ requested: DictationTarget, attempt: Int) async {
+        // Still this start, not stopped (or stopped and started again) while it waited.
+        var current: Bool { phase == .starting && self.attempt == attempt }
         // The permissions first: each asks once, then answers from System Settings.
         if let problem = await Self.authorize() {
-            fail(problem.message, permission: problem.permission)
+            if current { fail(problem.message, permission: problem.permission) }
             return
         }
+        guard current else { return }
         guard let recognizer = Self.makeRecognizer() else {
             fail("Voice input doesn't support \(Self.languageName(DictationSettings.locale)). Pick another language in Settings ▸ General ▸ Voice.")
             return
@@ -142,10 +163,10 @@ final class DictationController {
             return
         }
         guard let sink = await resolve(requested) else {
-            fail("Click in the prompt first: there's nowhere to type what you say.")
+            if current { fail("Click in the prompt first: there's nowhere to type what you say.") }
             return
         }
-        guard phase == .starting else { return }   // stopped while asking
+        guard current else { return }   // stopped while finding the prompt
         self.recognizer = recognizer
         onDevice = recognizer.supportsOnDeviceRecognition && DictationSettings.preferOnDevice
         target = sink
@@ -160,12 +181,14 @@ final class DictationController {
                 Task { @MainActor in self?.meter(level) }
             }
         } catch {
+            guard current else { return }
             target = nil
             fail((error as? DictationAudio.Failure)?.message ?? "The microphone couldn't start: \(error.localizedDescription)")
             return
         }
-        guard phase == .starting else {
-            await audio.stop()
+        guard current else {
+            // Stopped while the microphone started. A newer start owns the engine now if there is one.
+            if phase == .idle || phase == .finishing { await audio.stop() }
             return
         }
         startedAt = .now
@@ -323,7 +346,9 @@ final class DictationController {
         // A microphone plugged in or taken away (AirPods, a USB mic): the engine has stopped; start it again on the
         // new input, in a new recognition task (the audio format may have changed).
         configurationObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
+            forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self, audio] note in
+            // Only our own engine's changes (anything else in the app with an engine posts these too).
+            guard audio.owns(note.object) else { return }
             MainActor.assumeIsolated { self?.inputChanged() }
         }
     }
@@ -339,13 +364,18 @@ final class DictationController {
 
     private func inputChanged() {
         // (Starting the engine can itself announce a change; only a later one means the input moved.)
-        guard phase == .listening, audio.isRunning, Date().timeIntervalSince(startedAt ?? .now) > 1 else { return }
+        // (So can starting the replacement engine: changes within a second of a restart are part of that restart.)
+        guard phase == .listening, audio.isRunning, Date().timeIntervalSince(startedAt ?? .now) > 1,
+              Date().timeIntervalSince(lastInputRestart) > 1 else { return }
+        lastInputRestart = .now
         Task {
             do {
                 try await audio.restart()
+                lastInputRestart = .now
                 guard phase == .listening else { return }
                 startTask()
             } catch {
+                guard phase == .listening else { return }
                 fail((error as? DictationAudio.Failure)?.message ?? "The microphone went away.", permission: nil)
             }
         }
@@ -586,6 +616,12 @@ final class DictationAudio: @unchecked Sendable {
     /// Whether an engine is running (a configuration change is then ours to handle).
     var isRunning: Bool { lock.withLock { engine != nil } }
 
+    /// Whether `object` (a configuration change's sender) is the engine running now.
+    func owns(_ object: Any?) -> Bool {
+        guard let object = object as AnyObject? else { return false }
+        return lock.withLock { engine.map { $0 === object } ?? false }
+    }
+
     func start(onLevel: @escaping @Sendable (Float) -> Void) async throws {
         lock.withLock { self.onLevel = onLevel }
         try await onQueue { try self.startEngine() }
@@ -620,6 +656,8 @@ final class DictationAudio: @unchecked Sendable {
     }
 
     private func startEngine() throws {
+        // Never two engines on the microphone at once.
+        stopEngine()
         guard AVCaptureDevice.default(for: .audio) != nil else {
             throw Failure(message: "No microphone found. Connect one, or pick an input in System Settings ▸ Sound.")
         }

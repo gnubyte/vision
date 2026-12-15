@@ -640,7 +640,8 @@ than a wrong one.
 ### Voice input and reading aloud
 
 **⇧⌘S** — or **Edit ▸ Start Voice Input**, or the microphone beside the composer's **+** — types what you say
-into the prompt at the caret (into any text field that has the focus, in fact; the prompt when nothing does).
+into the prompt at the caret (⇧⌘S types into any text field that has the focus, in fact, and the prompt when
+nothing does; the microphone button always types into the prompt).
 Words appear as they're heard and are corrected in place as the recognizer settles on them, with a space
 before them when you were mid-line. A bar above the prompt pulses while it listens, with a level meter and
 the time; **⇧⌘S** again, **esc** or its **Stop** button stops. It's Apple's speech recognition: on the Mac
@@ -659,7 +660,8 @@ the way ↩ does.
 The speaker under a reply reads it aloud (click again, **⌘.**, or **Edit ▸ Stop Speaking** to stop); it's on
 the reply's right-click menu too, as **Read Aloud**. Code blocks are left out ("code block"), links read as
 their words and bare addresses as "link", and markdown's asterisks and pipes aren't spoken. **Read replies
-aloud** speaks each reply in the chat on screen when its turn ends, at the speed set beside it. Speech stops
+aloud** speaks each reply in the chat on screen when its turn ends (not one you cut short with Stop or **⌘.**),
+at the speed set beside it. Speech stops
 when you send a prompt or start voice input, so the microphone never hears it.
 
 ### Changed files

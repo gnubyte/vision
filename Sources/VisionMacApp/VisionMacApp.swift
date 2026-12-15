@@ -196,8 +196,9 @@ struct AppCommands: Commands {
 
         CommandMenu("Session") {
             Button("Stop Turn") {
+                let running = model.selectedSession.flatMap { $0.running ? $0.id : nil }
                 model.stopSelected()
-                SpeechReader.shared.stop()
+                SpeechReader.shared.stop(hushing: running)
             }
                 .keyboardShortcut(".", modifiers: .command)
                 .disabled(!(model.selectedSession?.running ?? false) && !SpeechReader.shared.isSpeaking)

@@ -34,10 +34,19 @@ final class SpeechReader {
 
     @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
     @ObservationIgnored private let delegate = Delegate()
+    /// The utterance being spoken. The synthesizer reports an utterance's end (or its cancelling) later, after the
+    /// next one may have started; only the current one's end means quiet.
+    @ObservationIgnored private var current: ObjectIdentifier?
+    /// Chats whose turn the person stopped, and when: the reply cut short isn't read out when the turn ends (soon after).
+    @ObservationIgnored private var hushed: [String: Date] = [:]
 
     private init() {
         synthesizer.delegate = delegate
-        delegate.onDone = { [weak self] in self?.speaking = nil }
+        delegate.onDone = { [weak self] utterance in
+            guard let self, self.current == utterance else { return }
+            self.current = nil
+            self.speaking = nil
+        }
     }
 
     /// Read `markdown` aloud, replacing anything being read.
@@ -48,6 +57,7 @@ final class SpeechReader {
         let utterance = AVSpeechUtterance(string: text)
         utterance.rate = ReadAloudSettings.rate
         speaking = markdown
+        current = ObjectIdentifier(utterance)
         synthesizer.speak(utterance)
     }
 
@@ -59,12 +69,20 @@ final class SpeechReader {
     func stop() {
         guard speaking != nil || synthesizer.isSpeaking else { return }
         speaking = nil
+        current = nil
         synthesizer.stopSpeaking(at: .immediate)
+    }
+
+    /// The Stop button or ⌘.: quiet now, and don't read out the reply that stopping cuts short.
+    func stop(hushing sessionID: String?) {
+        stop()
+        if let sessionID { hushed[sessionID] = .now }
     }
 
     /// A turn in the chat on screen ended: with "Read replies aloud" on, read its last answer.
     func turnEnded(in session: SessionVM) {
-        guard ReadAloudSettings.readReplies,
+        let stoppedAt = hushed.removeValue(forKey: session.id)
+        guard stoppedAt.map({ $0.timeIntervalSinceNow < -30 }) ?? true, ReadAloudSettings.readReplies,
               let reply = session.entries.last(where: { $0.message != nil })?.message,
               reply.role == .assistant, !reply.text.isEmpty else { return }
         speak(reply.text)
@@ -72,20 +90,27 @@ final class SpeechReader {
 
     /// The synthesizer's callbacks, which arrive on its own thread.
     private final class Delegate: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
-        var onDone: (@MainActor () -> Void)?
+        var onDone: (@MainActor (ObjectIdentifier) -> Void)?
 
         func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-            done()
+            done(utterance)
         }
 
         func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-            done()
+            done(utterance)
         }
 
-        private func done() {
-            let onDone = onDone
-            Task { @MainActor in onDone?() }
+        private func done(_ utterance: AVSpeechUtterance) {
+            let onDone = onDone, id = ObjectIdentifier(utterance)
+            Task { @MainActor in onDone?(id) }
         }
+    }
+
+    /// Which chat a turn belongs to and whether it runs: a turn ends when this goes from running to not in the same
+    /// chat (switching from a busy chat to a quiet one isn't a turn ending).
+    struct Turn: Equatable {
+        let session: String
+        let running: Bool
     }
 }
 

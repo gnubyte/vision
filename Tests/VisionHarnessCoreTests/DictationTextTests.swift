@@ -52,6 +52,18 @@ final class DictationTextTests: XCTestCase {
         XCTAssertFalse(DictationTranscript.startsOver(previous: "hello there", next: "hello"))
         XCTAssertTrue(DictationTranscript.startsOver(previous: "a long sentence about many things", next: "Next"))
         XCTAssertFalse(DictationTranscript.startsOver(previous: "", next: "anything"))
+        // A fresh start that happens to begin with the same word is still a fresh start.
+        XCTAssertTrue(DictationTranscript.startsOver(previous: "I want to build an app that tracks habits.", next: "I also"))
+        // A short text cut back to its first word is a revision.
+        XCTAssertFalse(DictationTranscript.startsOver(previous: "Fix that", next: "Fix"))
+    }
+
+    func testAPauseThenTheSameFirstWordKeepsTheEarlierSentence() {
+        var transcript = DictationTranscript()
+        transcript.apply("I want to build an app that tracks habits.", generation: 1, isFinal: false)
+        transcript.apply("I", generation: 1, isFinal: false)
+        transcript.apply("I also want reminders", generation: 1, isFinal: false)
+        XCTAssertEqual(transcript.text, "I want to build an app that tracks habits. I also want reminders")
     }
 
     func testEmptyResultsAddNothing() {
@@ -78,7 +90,8 @@ final class DictationTextTests: XCTestCase {
         XCTAssertEqual(DictationInsertion.remainder(of: "one two three", after: ""), "one two three")
         XCTAssertEqual(DictationInsertion.remainder(of: "one two three", after: "one two"), "three")
         // The recognizer revised the last word already written: carry on after what still agrees.
-        XCTAssertEqual(DictationInsertion.remainder(of: "one too three", after: "one two"), "oo three")
+        XCTAssertEqual(DictationInsertion.remainder(of: "one too three", after: "one two"), "too three")
+        XCTAssertEqual(DictationInsertion.remainder(of: "one two, three", after: "one two."), ", three")
         XCTAssertEqual(DictationInsertion.remainder(of: "one two", after: "one two"), "")
     }
 

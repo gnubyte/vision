@@ -124,7 +124,7 @@ struct DictationMicButton: View {
 
     var body: some View {
         Button {
-            dictation.toggle()
+            dictation.togglePrompt()
         } label: {
             Image(systemName: dictation.isActive ? "mic.fill" : "mic")
                 .font(.system(size: 13, weight: .medium))

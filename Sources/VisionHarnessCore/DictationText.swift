@@ -64,17 +64,21 @@ public struct DictationTranscript: Equatable, Sendable {
 
     public var isEmpty: Bool { text.isEmpty }
 
-    /// Whether a task's new text starts again rather than revising what it had: much shorter, and not beginning the
-    /// way the old text did. A revision ("I want to" → "I wanted") keeps most of its length or its first word.
+    /// Whether a task's new text starts again rather than revising what it had: much shorter, and sharing few of the
+    /// old text's leading words. A revision ("I want to" → "I wanted") keeps most of its length, or rewrites only the
+    /// tail and so keeps most of the words in front; a fresh start after a pause ("I want to build an app that…" →
+    /// "I also") may happen to share a first word like "I" or "The", but not half the sentence.
     public static func startsOver(previous: String, next: String) -> Bool {
         let previous = previous.trimmingCharacters(in: .whitespacesAndNewlines)
         let next = next.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !previous.isEmpty, !next.isEmpty else { return false }
         guard next.count * 2 < previous.count else { return false }
-        let firstWord = { (text: String) in
-            text.split(whereSeparator: { $0.isWhitespace || $0.isPunctuation }).first.map { $0.lowercased() } ?? ""
+        let words = { (text: String) in
+            text.split(whereSeparator: { $0.isWhitespace || $0.isPunctuation }).map { $0.lowercased() }
         }
-        return firstWord(previous) != firstWord(next)
+        let old = words(previous), new = words(next)
+        let shared = zip(old, new).prefix { $0 == $1 }.count
+        return shared < max(1, old.count / 2)
     }
 }
 
@@ -90,13 +94,19 @@ public enum DictationInsertion {
     }
 
     /// How much of `transcript` is new after `consumed` was already written in: the part past the longest common
-    /// prefix (the recognizer may have revised the last word or two of what was written).
+    /// prefix (the recognizer may have revised the last word or two of what was written), backed off to the start of
+    /// a word so a revised word comes out whole rather than as its tail ("two" → "too" gives "too", not "oo").
     public static func remainder(of transcript: String, after consumed: String) -> String {
         guard !consumed.isEmpty else { return transcript }
         if transcript.hasPrefix(consumed) {
             return String(transcript.dropFirst(consumed.count)).trimmingCharacters(in: .whitespaces)
         }
-        let common = zip(transcript, consumed).prefix { $0 == $1 }.count
+        var common = zip(transcript, consumed).prefix { $0 == $1 }.count
+        let characters = Array(transcript)
+        let inWord = { (c: Character) in c.isLetter || c.isNumber || c == "'" || c == "’" }
+        while common > 0, common < characters.count, inWord(characters[common - 1]), inWord(characters[common]) {
+            common -= 1
+        }
         return String(transcript.dropFirst(common)).trimmingCharacters(in: .whitespaces)
     }
 }
