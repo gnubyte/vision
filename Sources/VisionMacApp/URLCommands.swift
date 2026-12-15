@@ -229,7 +229,13 @@ final class URLCommandHandler: NSObject {
             MainWindow.open()
         case .startAgent(let request):
             let trusted = VisionURLCommand.senderMayStartWithoutAsking(senderBundleID)
-            if !trusted, !confirm(request, senderName: senderName) { return }
+            if !trusted {
+                // Where it will really run: with no project named, code mode works in the open project.
+                let plan = AgentLaunchPlan.make(request, currentProject: model.project?.path, agentFolder: "")
+                let place = plan.isAgentThread ? "in an Agent thread (its own folder)"
+                    : plan.cwd.map { "in \(URL(fileURLWithPath: $0).lastPathComponent) (\($0))" } ?? "without a project"
+                guard await confirm(request, place: place, senderName: senderName) else { return }
+            }
             switch model.launchAgent(request) {
             case .started:
                 break
@@ -241,17 +247,41 @@ final class URLCommandHandler: NSObject {
         }
     }
 
-    /// "Start an agent from a link?" with the prompt and where it would run. Only for links from apps other than
-    /// Shortcuts and Siri.
-    private func confirm(_ request: AgentLaunchRequest, senderName: String?) -> Bool {
+    /// "Start an agent from a link?" with the whole prompt and where it would run. Only for links from apps other
+    /// than Shortcuts and Siri. The alert runs from a run-loop block rather than inside this main-actor job, so the
+    /// rest of the app (streaming chats, the queue) keeps going while it waits for an answer.
+    private func confirm(_ request: AgentLaunchRequest, place: String, senderName: String?) async -> Bool {
+        await withCheckedContinuation { continuation in
+            RunLoop.main.perform(inModes: [.common]) {
+                MainActor.assumeIsolated {
+                    continuation.resume(returning: Self.runConfirmation(request, place: place, senderName: senderName))
+                }
+            }
+        }
+    }
+
+    private static func runConfirmation(_ request: AgentLaunchRequest, place: String, senderName: String?) -> Bool {
         let alert = NSAlert()
         alert.messageText = "Start an agent from a link?"
         let from = senderName.map { "“\($0)”" } ?? "Another app"
-        let place = request.projectPath.map { "in \(URL(fileURLWithPath: $0).lastPathComponent)" } ?? "without a project"
-        let prompt = request.prompt.count > 600 ? String(request.prompt.prefix(600)) + "…" : request.prompt
         alert.informativeText = "\(from) opened a vision:// link asking \(AppIdentity.name) to start "
-            + (request.asGoal ? "a /goal " : "an agent ") + "\(place) with this task:\n\n\(prompt)\n\n"
+            + (request.asGoal ? "a /goal " : "an agent ") + "\(place) with the task below. "
             + "It runs with the permissions new chats start with."
+        // The whole task, scrollable: what isn't shown here must not be sent.
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 160))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let text = NSTextView(frame: scroll.bounds)
+        text.isEditable = false
+        text.isSelectable = true
+        text.string = request.prompt
+        text.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        text.textContainerInset = NSSize(width: 4, height: 4)
+        text.autoresizingMask = [.width]
+        text.isVerticallyResizable = true
+        text.textContainer?.widthTracksTextView = true
+        scroll.documentView = text
+        alert.accessoryView = scroll
         alert.addButton(withTitle: "Start Agent")
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)

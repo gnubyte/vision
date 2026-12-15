@@ -38,12 +38,12 @@ appintents_metadata() {
     echo "   warning: appintentsmetadataprocessor not found (it comes with Xcode) — Siri and Shortcuts won't list Vision's actions"
     return 0
   }
-  appintents_constvalues > "$AI_WORK/constvalues.txt"
+  appintents_constvalues > "$AI_WORK/constvalues.txt" || true
   if [ ! -s "$AI_WORK/constvalues.txt" ]; then
     printf '%s' '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","_GenerativeFunctionExtractable"]' > "$AI_WORK/protocols.json"
     swift build -c "$CONFIG" --package-path "$ROOT" -Xswiftc -emit-const-values \
       -Xswiftc -Xfrontend -Xswiftc -const-gather-protocols-file -Xswiftc -Xfrontend -Xswiftc "$AI_WORK/protocols.json" >/dev/null || true
-    appintents_constvalues > "$AI_WORK/constvalues.txt"
+    appintents_constvalues > "$AI_WORK/constvalues.txt" || true
   fi
   if [ ! -s "$AI_WORK/constvalues.txt" ]; then
     echo "   warning: the compiler wrote no App Intents constants — Siri and Shortcuts won't list Vision's actions"

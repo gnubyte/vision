@@ -114,7 +114,8 @@ struct TrayLauncherView: View {
         .onAppear {
             let openWindow = openWindow
             MainWindow.openNew = { openWindow(id: MainWindow.id) }
-            opened()
+            // Opening is the panel becoming key (TrayWindowObserver), not appearing: SwiftUI may build the content
+            // before it is ever shown, and the registry must not run for a panel nobody opened.
         }
         .onDisappear { closed() }
     }
@@ -200,17 +201,20 @@ struct TrayLauncherView: View {
                     }
                 }
                 Spacer(minLength: 4)
-                Button("Run as Goal") { launch(goal: true) }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .controlSize(.small)
-                    .help("Start it as /goal: the agent keeps working until it's done (⌘Return)")
-                Button("Start") { launch(goal: false) }
-                    .keyboardShortcut(.defaultAction)
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-                    .help("Start an agent in the background (Return)")
+                // Only the launch buttons wait for a prompt: the last launch's "Open" works with the field empty.
+                Group {
+                    Button("Run as Goal") { launch(goal: true) }
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .controlSize(.small)
+                        .help("Start it as /goal: the agent keeps working until it's done (⌘Return)")
+                    Button("Start") { launch(goal: false) }
+                        .keyboardShortcut(.defaultAction)
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .help("Start an agent in the background (Return)")
+                }
+                .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 
@@ -393,6 +397,12 @@ private struct TrayWindowObserver: NSViewRepresentable {
             tokens.forEach { NotificationCenter.default.removeObserver($0) }
             tokens = []
             guard let window else { return }
+            // Already key (shown before this view joined it): say so after this layout pass, not during it.
+            if window.isKeyWindow {
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated { if self?.window?.isKeyWindow == true { self?.onChange?(true) } }
+                }
+            }
             for (name, visible) in [(NSWindow.didBecomeKeyNotification, true), (NSWindow.didResignKeyNotification, false)] {
                 tokens.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated { self?.onChange?(visible) }
