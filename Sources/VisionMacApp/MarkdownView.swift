@@ -18,84 +18,136 @@ struct MarkdownView: View {
                 .font(Theme.codeFont)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-        } else if throttled {
-            StreamingMarkdownBody(source: source)
         } else {
-            MarkdownBlocks(blocks: Markdown.parseCached(source))
+            // One view for the reply's whole life, streaming or settled: when the stream ends the blocks already on
+            // screen stay (their layout, a code block's "copied" tick, a selection) instead of being rebuilt.
+            MarkdownBody(source: source, live: throttled)
+        }
+    }
+}
+
+/// When the streaming bubble may parse again, and which parse is still wanted. A reference kept in `@State` and
+/// never observed: its bookkeeping changes many times a second and must not redraw anything.
+@MainActor
+final class MarkdownParsePacer {
+    /// The fewest seconds between two parses of a streaming reply.
+    static let interval: TimeInterval = 0.3
+
+    /// The newest text seen (a parse already waiting picks it up when it runs).
+    var latest = ""
+    /// A parse is scheduled or running.
+    var pending = false
+    var lastParsedAt = Date.distantPast
+    /// Bumped to drop parses still in flight (the stream ended, the view is going).
+    private(set) var generation = 0
+
+    /// How long to wait before the next parse, from `now`.
+    func delay(now: Date) -> TimeInterval {
+        max(0, Self.interval - now.timeIntervalSince(lastParsedAt))
+    }
+
+    func cancel() {
+        generation += 1
+        pending = false
+    }
+}
+
+/// A reply's blocks. Settled text is parsed once (`Markdown.parseCached`); while it streams the text is parsed off the
+/// main thread at most every `MarkdownParsePacer.interval`, and the body shows the blocks parsed last. Partial texts
+/// never go into the shared caches: no one asks for them again, and they would push settled messages out.
+private struct MarkdownBody: View {
+    let source: String
+    let live: Bool
+    @State private var liveBlocks: [MarkdownBlock] = []
+    @State private var liveParsed = false
+    @State private var pacer = MarkdownParsePacer()
+
+    var body: some View {
+        MarkdownBlocks(blocks: shown, liveTail: live)
+            .equatable()
+            .onAppear { if live, !liveParsed { showNow(source) } }
+            .onChange(of: source) { _, text in if live { schedule(text) } }
+            .onChange(of: live) { _, isLive in
+                if isLive { showNow(source) } else { pacer.cancel() }
+            }
+            .onDisappear { pacer.cancel() }
+    }
+
+    private var shown: [MarkdownBlock] {
+        guard live else { return Markdown.parseCached(source) }
+        // (Before the first parse lands — the view just appeared mid-stream — parse here rather than flash empty.)
+        return liveParsed ? liveBlocks : Markdown.parse(source)
+    }
+
+    private func showNow(_ text: String) {
+        pacer.cancel()
+        liveBlocks = Markdown.parse(text)
+        liveParsed = true
+        pacer.latest = text
+        pacer.lastParsedAt = Date()
+    }
+
+    private func schedule(_ text: String) {
+        pacer.latest = text
+        guard !pacer.pending else { return }
+        pacer.pending = true
+        let delay = pacer.delay(now: Date())
+        let generation = pacer.generation
+        Task { @MainActor in
+            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+            guard generation == pacer.generation else { return }
+            let text = pacer.latest
+            let blocks = await Task.detached(priority: .userInitiated) { Markdown.parse(text) }.value
+            guard generation == pacer.generation else { return }
+            liveBlocks = blocks
+            liveParsed = true
+            pacer.lastParsedAt = Date()
+            pacer.pending = false
+            // More text came while that parse ran: it gets its turn (the stream may have paused, sending no more).
+            if pacer.latest != text { schedule(pacer.latest) }
         }
     }
 }
 
 /// A parsed document's blocks, top to bottom. Each block is known by its place in the document, not by its text: the
 /// paragraph still streaming keeps its view while it grows, and two identical blocks (two rules, a repeated line)
-/// never share an identity.
-private struct MarkdownBlocks: View {
+/// never share an identity. Equatable, so a redraw that brings the same blocks (the streaming bubble between two
+/// parses, a row redrawn for something else) stops here.
+private struct MarkdownBlocks: View, Equatable {
     let blocks: [MarkdownBlock]
+    /// The last block is still being written: its inline text isn't cached (see `MarkdownBody`).
+    var liveTail = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                BlockView(block: block)
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                BlockView(block: block, cached: !(liveTail && index == blocks.count - 1))
+                    .equatable()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-/// The streaming bubble: re-parses at most every 300 ms while text pours in,
-/// then catches up to the settled text. Keeps a long reply's incremental cost
-/// linear instead of quadratic. (The body still runs each time `source` grows;
-/// it shows the blocks parsed last.) Partial texts are parsed without the shared
-/// cache: no one asks for them again, and they would push settled messages out.
-private struct StreamingMarkdownBody: View {
-    let source: String
-    @State private var blocks: [MarkdownBlock] = []
-    @State private var parsed = false
-    /// The newest text seen, for the catch-up below: the closure's own `source` is the one it was made with.
-    @State private var latest = ""
-    @State private var pending = false
-    @State private var lastParsedAt = Date.distantPast
-
-    var body: some View {
-        MarkdownBlocks(blocks: blocks)
-        .onAppear { if !parsed { show(source) } }
-        .onChange(of: source) { _, newText in
-            latest = newText
-            guard !pending else { return }
-            let elapsed = Date().timeIntervalSince(lastParsedAt)
-            if elapsed >= 0.3 {
-                show(newText)
-            } else {
-                pending = true
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: UInt64(max(0, 0.3 - elapsed) * 1_000_000_000))
-                    pending = false
-                    show(latest)
-                }
-            }
-        }
-    }
-
-    private func show(_ text: String) {
-        blocks = Markdown.parse(text)
-        parsed = true
-        lastParsedAt = Date()
-    }
-}
-
-private struct BlockView: View {
+private struct BlockView: View, Equatable {
     let block: MarkdownBlock
+    /// Whether the inline text goes through `Markdown.inlineCached` (everything but a streaming reply's last block).
+    var cached = true
+
+    private func inline(_ text: String) -> AttributedString {
+        cached ? Markdown.inlineCached(text) : Markdown.inline(text)
+    }
 
     var body: some View {
         switch block {
         case .paragraph(let text):
-            Text(Markdown.inlineCached(text))
+            Text(inline(text))
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
         case .heading(let level, let text):
-            Text(Markdown.inlineCached(text))
+            Text(inline(text))
                 .font(headingFont(level))
                 .bold()
                 .textSelection(.enabled)
@@ -110,7 +162,7 @@ private struct BlockView: View {
                 Text(marker)
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
-                Text(Markdown.inlineCached(text))
+                Text(inline(text))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -120,7 +172,7 @@ private struct BlockView: View {
         case .quote(let text):
             HStack(spacing: 8) {
                 Rectangle().fill(.secondary.opacity(0.4)).frame(width: 3)
-                Text(Markdown.inlineCached(text))
+                Text(inline(text))
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -128,7 +180,7 @@ private struct BlockView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
         case .table(let header, let rows):
-            TableBlock(header: header, rows: rows)
+            TableBlock(header: header, rows: rows, cached: cached)
 
         case .rule:
             Divider().padding(.vertical, 2)
@@ -187,7 +239,7 @@ private struct CodeBlock: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .background(Theme.surfaceStrong, in: RoundedRectangle(cornerRadius: 6))
+        .background(Theme.surfaceStrong, in: RoundedRectangle(cornerRadius: Theme.corner))
     }
 }
 
@@ -196,6 +248,11 @@ private struct CodeBlock: View {
 private struct TableBlock: View {
     let header: [String]
     let rows: [[String]]
+    var cached = true
+
+    private func inline(_ text: String) -> AttributedString {
+        cached ? Markdown.inlineCached(text) : Markdown.inline(text)
+    }
 
     private var columnCount: Int {
         max(header.count, rows.map(\.count).max() ?? 0)
@@ -206,7 +263,7 @@ private struct TableBlock: View {
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
                 GridRow {
                     ForEach(0..<columnCount, id: \.self) { column in
-                        Text(Markdown.inlineCached(header.indices.contains(column) ? header[column] : ""))
+                        Text(inline(header.indices.contains(column) ? header[column] : ""))
                             .font(.callout.weight(.semibold))
                     }
                 }
@@ -214,7 +271,7 @@ private struct TableBlock: View {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     GridRow {
                         ForEach(0..<columnCount, id: \.self) { column in
-                            Text(Markdown.inlineCached(row.indices.contains(column) ? row[column] : ""))
+                            Text(inline(row.indices.contains(column) ? row[column] : ""))
                                 .font(.callout)
                         }
                     }
@@ -223,6 +280,6 @@ private struct TableBlock: View {
             .textSelection(.enabled)
             .padding(10)
         }
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 6))
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.corner))
     }
 }

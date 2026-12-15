@@ -6,7 +6,7 @@ import Foundation
 /// flattens code fences, headings, and lists into one run. Block structure is
 /// therefore parsed here, and each block's inline text is handed to
 /// AttributedString afterwards.
-public enum MarkdownBlock: Identifiable, Sendable {
+public enum MarkdownBlock: Identifiable, Hashable, Sendable {
     case paragraph(String)
     case heading(level: Int, text: String)
     case code(language: String?, text: String)
