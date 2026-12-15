@@ -14,26 +14,37 @@ struct GuardianSettings: View {
     @State private var password = ""
     @State private var twoFactorCode = ""
     @State private var signingIn = false
+    /// The last action's outcome, shown once, beside the action that produced it.
     @State private var status: String?
+    @State private var statusArea: Area = .account
     @State private var isSyncingSkills = false
+    @State private var isDepositing = false
     @State private var isExporting = false
     @State private var isImporting = false
+    @State private var isUploading = false
+
+    /// Where a status line belongs.
+    private enum Area { case account, skills, chats, code }
 
     var body: some View {
+        let guardian = model.guardian
         Form {
             Section("Account") {
-                if model.guardian.isSignedIn {
+                if guardian.isSignedIn {
                     HStack {
                         Image(systemName: "checkmark.seal.fill").foregroundStyle(Theme.successTint)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Signed in as \(model.guardian.accountEmail ?? "")")
+                            Text("Signed in as \(guardian.accountEmail ?? "")")
                             Text("Prompts you send in chats sync to Guardian's history automatically.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Sign Out", role: .destructive) { model.guardian.signOut() }
+                        Button("Sign Out", role: .destructive) {
+                            guardian.signOut()
+                            status = nil
+                        }
                     }
-                } else if model.guardian.pendingTwoFactorChallenge != nil {
+                } else if guardian.pendingTwoFactorChallenge != nil {
                     // A sign-in is waiting on the authenticator code.
                     TextField("Email", text: $email)
                         .autocorrectionDisabled()
@@ -48,12 +59,12 @@ struct GuardianSettings: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(signingIn || twoFactorCode.count != 6)
-                        if let status { Text(status).font(.caption).foregroundStyle(.secondary) }
+                        statusLine(.account)
                     }
                     Text("Enter the 6-digit code from your authenticator app. Codes rotate every 30 seconds.")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Start over") {
-                        model.guardian.cancelTwoFactor()
+                        guardian.cancelTwoFactor()
                         twoFactorCode = ""
                         status = nil
                     }
@@ -69,9 +80,9 @@ struct GuardianSettings: View {
                             signingIn = true
                             status = nil
                             Task {
-                                let ok = await model.guardian.signIn(address: address, email: email, password: password)
+                                let ok = await guardian.signIn(address: address, email: email, password: password)
                                 signingIn = false
-                                status = ok ? "Signed in." : (model.guardian.lastError ?? "Sign-in failed.")
+                                report(ok ? "Signed in." : (guardian.lastError ?? "Sign-in failed."), in: .account)
                                 if ok { password = "" }
                             }
                         } label: {
@@ -79,67 +90,104 @@ struct GuardianSettings: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(signingIn || email.isEmpty || password.isEmpty)
-                        if let status { Text(status).font(.caption).foregroundStyle(.secondary) }
+                        statusLine(.account)
                     }
                     Text("Your password is exchanged for a session token and never stored — the token lives in your Keychain and calls only guardian endpoints you sign in to.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
 
-            Section("Skills") {
-                HStack {
-                    Button {
-                        isSyncingSkills = true
-                        Task {
-                            await syncSkillsDown()
-                            isSyncingSkills = false
-                        }
-                    } label: {
-                        if isSyncingSkills { ProgressView().controlSize(.small) } else { Text("Import skills from Guardian") }
-                    }
-                    .disabled(!model.guardian.isSignedIn || isSyncingSkills)
-                    Button("Deposit this project's skills") {
-                        Task { await depositSkills() }
-                    }
-                    .disabled(!model.guardian.isSignedIn)
+            if guardian.isSignedIn {
+                signedInSections
+            } else {
+                Section {
+                    Text("Signing in also lets you import and deposit skills, export and import chats, and upload code projects to your account.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                Text("A skill imported here is a copy; depositing publishes the project's .vision/skills to the account, where any Vision harness can take it.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            Section("Chats") {
-                HStack {
-                    Button {
-                        isExporting = true
-                        Task { await exportChats() }
-                    } label: {
-                        if isExporting { ProgressView().controlSize(.small) } else { Text("Export all chats to Guardian") }
-                    }
-                    .disabled(!model.guardian.isSignedIn || isExporting)
-                    Button("Import a chat from Guardian…") {
-                        isImporting = true
-                        Task { await importChats() }
-                    }
-                    .disabled(!model.guardian.isSignedIn || isImporting)
-                }
-                Text("Exported chats appear in Guardian under your account; importing them back restores them into this app's chat list.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            Section("Code projects") {
-                Button("Upload the open project to Guardian") {
-                    Task { await uploadProject() }
-                }
-                .disabled(!model.guardian.isSignedIn || model.project == nil)
-                Text("The project's text files go to your account's private repo store — Guardian's own place for code, whatever GitHub it may or may not have — from where the AI Coders module can be pointed at it.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            if let status {
-                Section { Text(status).font(.caption).foregroundStyle(.secondary) }
             }
         }
         .formStyle(.grouped)
+    }
+
+    /// The syncs that need an account.
+    @ViewBuilder private var signedInSections: some View {
+        Section("Skills") {
+            HStack {
+                busyButton("Import skills from Guardian", busy: isSyncingSkills) {
+                    isSyncingSkills = true
+                    Task {
+                        await syncSkillsDown()
+                        isSyncingSkills = false
+                    }
+                }
+                busyButton("Deposit this project's skills", busy: isDepositing) {
+                    isDepositing = true
+                    Task {
+                        await depositSkills()
+                        isDepositing = false
+                    }
+                }
+                .disabled(model.project == nil)
+                statusLine(.skills)
+            }
+            Text("A skill imported here is a copy; depositing publishes the project's .vision/skills to the account, where any Vision harness can take it.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+
+        Section("Chats") {
+            HStack {
+                busyButton("Export all chats to Guardian", busy: isExporting) {
+                    isExporting = true
+                    Task { await exportChats() }
+                }
+                busyButton("Import a chat from Guardian…", busy: isImporting) {
+                    isImporting = true
+                    Task { await importChats() }
+                }
+                statusLine(.chats)
+            }
+            Text("Exported chats appear in Guardian under your account; importing them back restores them into this app's chat list.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+
+        Section("Code projects") {
+            HStack {
+                busyButton("Upload the open project to Guardian", busy: isUploading) {
+                    isUploading = true
+                    Task {
+                        await uploadProject()
+                        isUploading = false
+                    }
+                }
+                .disabled(model.project == nil)
+                statusLine(.code)
+            }
+            Text("The project's text files go to your account's private repo store — Guardian's own place for code, whatever GitHub it may or may not have — from where the AI Coders module can be pointed at it.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    /// A button that shows a spinner, and can't be pressed again, while its work runs.
+    private func busyButton(_ title: String, busy: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if busy { ProgressView().controlSize(.small) } else { Text(title) }
+        }
+        .disabled(busy)
+    }
+
+    @ViewBuilder private func statusLine(_ area: Area) -> some View {
+        if let status, statusArea == area {
+            Text(status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+        }
+    }
+
+    private func report(_ text: String, in area: Area) {
+        status = text
+        statusArea = area
+    }
+
+    private static func message(_ error: Error) -> String {
+        (error as? GuardianError)?.errorDescription ?? error.localizedDescription
     }
 
     // MARK: Actions
@@ -153,9 +201,9 @@ struct GuardianSettings: View {
         signingIn = false
         if ok {
             twoFactorCode = ""
-            status = "Signed in."
+            report("Signed in.", in: .account)
         } else {
-            status = model.guardian.lastError ?? "That code didn't take — codes rotate every 30 seconds."
+            report(model.guardian.lastError ?? "That code didn't take — codes rotate every 30 seconds.", in: .account)
         }
     }
 
@@ -163,34 +211,70 @@ struct GuardianSettings: View {
         guard let client = model.guardian.client else { return }
         do {
             let remote = try await client.skills()
-            let locations = model.transport.skillLocations
-            var imported = 0
-            for skill in remote where !skill.name.isEmpty {
-                let folder = locations.userSkills.appendingPathComponent(skill.name, isDirectory: true)
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                for (path, text) in skill.files {
-                    let file = folder.appendingPathComponent(path)
-                    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try text.write(to: file, atomically: true, encoding: .utf8)
-                }
-                imported += 1
-            }
+            let folder = model.transport.skillLocations.userSkills
+            // The files are written off the main thread.
+            let imported = try await Task.detached(priority: .userInitiated) {
+                try Self.writeSkills(remote.map { ($0.name, $0.files) }, into: folder)
+            }.value
             model.transport.refreshDrafts()
-            status = "Imported \(imported) skill\(imported == 1 ? "" : "s") from Guardian."
+            report("Imported \(imported) skill\(imported == 1 ? "" : "s") from Guardian.", in: .skills)
         } catch {
-            status = (error as? GuardianError)?.errorDescription ?? error.localizedDescription
+            report(Self.message(error), in: .skills)
         }
+    }
+
+    /// Write skills (name, relative path → text) under a skills folder. Returns how many were written.
+    nonisolated static func writeSkills(_ skills: [(name: String, files: [String: String])], into root: URL) throws -> Int {
+        var imported = 0
+        let fileManager = FileManager.default
+        for skill in skills where !skill.name.isEmpty {
+            let folder = root.appendingPathComponent(skill.name, isDirectory: true)
+            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+            for (path, text) in skill.files {
+                let file = folder.appendingPathComponent(path)
+                try fileManager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try text.write(to: file, atomically: true, encoding: .utf8)
+            }
+            imported += 1
+        }
+        return imported
     }
 
     private func depositSkills() async {
         guard let client = model.guardian.client, let project = model.project else { return }
         let folder = AppPaths.projectFolder(project, "skills")
-        let fileManager = FileManager.default
-        guard let entries = try? fileManager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey]) else {
-            status = "This project has no .vision/skills to deposit."
+        // Read off the main thread.
+        let found = await Task.detached(priority: .userInitiated) { Self.readSkills(in: folder) }.value
+        guard let skills = found else {
+            report("This project has no .vision/skills to deposit.", in: .skills)
             return
         }
         var deposited = 0
+        for skill in skills {
+            do {
+                try await client.putSkill(name: skill.id, description: skill.description, files: skill.files)
+                deposited += 1
+            } catch {
+                report(Self.message(error), in: .skills)
+                return
+            }
+        }
+        report("Deposited \(deposited) skill\(deposited == 1 ? "" : "s") to Guardian.", in: .skills)
+    }
+
+    struct LocalSkill: Sendable {
+        var id: String
+        var description: String
+        var files: [String: String]
+    }
+
+    /// The skill folders under `folder`, each with its text files; nil when the folder can't be listed.
+    nonisolated static func readSkills(in folder: URL) -> [LocalSkill]? {
+        let fileManager = FileManager.default
+        guard let entries = try? fileManager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey]) else {
+            return nil
+        }
+        var skills: [LocalSkill] = []
         for entry in entries where (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
             let skillID = entry.lastPathComponent
             var files: [String: String] = [:]
@@ -203,45 +287,41 @@ struct GuardianSettings: View {
             }
             let description = (try? String(contentsOf: entry.appendingPathComponent("SKILL.md"), encoding: .utf8))?
                 .split(separator: "\n").filter { $0.contains("description:") }.first.map { String($0) } ?? skillID
-            do {
-                try await client.putSkill(name: skillID, description: description, files: files)
-                deposited += 1
-            } catch {
-                status = (error as? GuardianError)?.errorDescription ?? error.localizedDescription
-                return
-            }
+            skills.append(LocalSkill(id: skillID, description: description, files: files))
         }
-        status = "Deposited \(deposited) skill\(deposited == 1 ? "" : "s") to Guardian."
+        return skills
     }
 
     private func exportChats() async {
+        defer { isExporting = false }
         guard let client = model.guardian.client else { return }
-        let log = model.transport.log
-        let sessions = model.transport.sessions
+        // Loaded timelines only; unloaded chats export on their next open.
+        let sessions = model.transport.sessions.filter(\.loaded)
         var exported = 0
-        for vm in sessions where vm.loaded {
-            let payload = Self.chatJSON(vm)
+        for vm in sessions {
+            // The rows are snapshotted here; the JSON is encoded off the main thread.
+            let chat = Self.chatPayload(vm)
+            let payload = await Task.detached(priority: .userInitiated) { Self.encode(chat) }.value
             do {
                 try await client.putChat(id: vm.id, title: vm.title, updatedAt: vm.updatedAt, payload: payload)
                 exported += 1
             } catch {
-                status = (error as? GuardianError)?.errorDescription ?? error.localizedDescription
-                isExporting = false
+                report(Self.message(error), in: .chats)
                 return
             }
         }
-        _ = log   // loaded timelines only; unloaded chats export on their next open
-        status = "Exported \(exported) chat\(exported == 1 ? "" : "s") to Guardian."
-        isExporting = false
+        report("Exported \(exported) chat\(exported == 1 ? "" : "s") to Guardian.", in: .chats)
     }
 
     private func importChats() async {
+        defer { isImporting = false }
         guard let client = model.guardian.client else { return }
         do {
             let remote = try await client.chats()
-            status = remote.isEmpty
+            report(remote.isEmpty
                 ? "Guardian holds no exported chats yet."
-                : "Guardian holds \(remote.count) chat\(remote.count == 1 ? "" : "s") — importing the 20 most recent."
+                : "Guardian holds \(remote.count) chat\(remote.count == 1 ? "" : "s") — importing the 20 most recent.",
+                in: .chats)
             for chat in remote.prefix(20) {
                 let payload = try await client.chat(id: chat.id)
                 Self.restoreChat(id: chat.id, title: chat.title, updatedAt: chat.updatedAt, payload: payload,
@@ -249,39 +329,61 @@ struct GuardianSettings: View {
             }
             model.transport.reload()
         } catch {
-            status = (error as? GuardianError)?.errorDescription ?? error.localizedDescription
+            report(Self.message(error), in: .chats)
         }
-        isImporting = false
     }
 
     private func uploadProject() async {
         guard let client = model.guardian.client, let project = model.project else { return }
-        var files: [String: String] = [:]
-        if let enumerator = FileManager.default.enumerator(at: project, includingPropertiesForKeys: nil) {
-            while let next = enumerator.nextObject() {
-                guard let url = next as? URL else { continue }
-                let path = String(url.path.dropFirst(project.path.count + 1))
-                let skipped = ["node_modules/", ".git/", ".build/", "dist/", ".venv/", "__pycache__/", ".next/"]
-                    .contains { path.contains($0) }
-                guard !skipped, url.isFileURL,
-                      let text = try? String(contentsOf: url, encoding: .utf8),
-                      text.utf8.count < 400_000 else { continue }
-                files[path] = text
-                if files.count >= 2_000 { break }
-            }
-        }
+        let files = await Task.detached(priority: .userInitiated) { Self.projectFiles(in: project) }.value
         do {
             try await client.putProject(name: project.lastPathComponent, files: files)
-            status = "Uploaded \(files.count) files from \(project.lastPathComponent) to Guardian."
+            report("Uploaded \(files.count) files from \(project.lastPathComponent) to Guardian.", in: .code)
         } catch {
-            status = (error as? GuardianError)?.errorDescription ?? error.localizedDescription
+            report(Self.message(error), in: .code)
         }
+    }
+
+    /// Folders an upload never goes into.
+    nonisolated static let skippedFolders: Set<String> = ["node_modules", ".git", ".build", "dist", ".venv", "__pycache__", ".next"]
+    nonisolated static let maxUploadFiles = 2_000
+    nonisolated static let maxUploadBytes = 400_000
+
+    /// A project's text files by relative path, for an upload: skipped folders aren't descended into, and files
+    /// that aren't regular or are too big aren't read.
+    nonisolated static func projectFiles(in project: URL) -> [String: String] {
+        var files: [String: String] = [:]
+        let root = project.path
+        guard let enumerator = FileManager.default.enumerator(
+            at: project, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]) else { return files }
+        while let next = enumerator.nextObject() {
+            guard let url = next as? URL else { continue }
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
+            if values?.isDirectory == true {
+                if skippedFolders.contains(url.lastPathComponent) { enumerator.skipDescendants() }
+                continue
+            }
+            guard values?.isRegularFile == true, (values?.fileSize ?? 0) < maxUploadBytes,
+                  let text = try? String(contentsOf: url, encoding: .utf8),
+                  text.utf8.count < maxUploadBytes else { continue }
+            files[String(url.path.dropFirst(root.count + 1))] = text
+            if files.count >= maxUploadFiles { break }
+        }
+        return files
     }
 
     // MARK: Chat (de)serialization — the harness's own transcript rows
 
     /// One chat as Guardian stores it: the log rows plus the chat's title.
     static func chatJSON(_ vm: SessionVM) -> Data {
+        encode(chatPayload(vm))
+    }
+
+    fileprivate nonisolated static func encode(_ chat: GuardianChatPayload) -> Data {
+        (try? JSONEncoder().encode(chat)) ?? Data()
+    }
+
+    fileprivate static func chatPayload(_ vm: SessionVM) -> GuardianChatPayload {
         typealias Chat = GuardianChatPayload
         // (A message still waiting for the agent's next step isn't part of the chat yet: see `logRows`.)
         let rows = vm.entries.filter { $0.message?.steer != .waiting }.map { entry -> Chat.Row in
@@ -302,8 +404,7 @@ struct GuardianSettings: View {
                              output: nil, isError: false, at: entry.at)
             }
         }
-        let chat = Chat(id: vm.id, title: vm.title, cwd: vm.cwd, rows: rows)
-        return (try? JSONEncoder().encode(chat)) ?? Data()
+        return Chat(id: vm.id, title: vm.title, cwd: vm.cwd, rows: rows)
     }
 
     /// Restore an exported chat into the app's list.
@@ -348,12 +449,12 @@ struct GuardianSettings: View {
 
 /// One chat as Guardian stores it: the log rows plus the chat's title. Fields added later are optional, so chats
 /// exported by older builds still restore.
-private struct GuardianChatPayload: Codable {
+private struct GuardianChatPayload: Codable, Sendable {
     var id: String
     var title: String
     var cwd: String?
     var rows: [Row]
-    struct Row: Codable {
+    struct Row: Codable, Sendable {
         var kind: String
         var text: String?
         var toolName: String?

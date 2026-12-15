@@ -53,6 +53,7 @@ public final class AppConfig {
         static let turnStyle = "turn.style.v1"
         static let maxImages = "images.perRequest.v1"
         static let learnedImageLimits = "images.learnedLimits.v1"
+        static let additionalFolders = "additionalFolders.v1"
     }
 
     private let defaults: UserDefaults
@@ -66,18 +67,18 @@ public final class AppConfig {
     @ObservationIgnored fileprivate var loadedTerms: [String] = []
 
     public var providers: [ProviderProfile] = [] {
-        didSet { persist(); routesChanged() }
+        didSet { saveJSON(providers, Keys.providers); routesChanged() }
     }
     /// Identity of the active route: `"<provider name>|<model>"`. The active
     /// route is the *main model*: the chat talks to it and it hands out subagent
     /// tasks. Routes flagged `subagentWorker` take those tasks (see `AgentFleet`).
     public var activeRoute: String? {
-        didSet { persist(); routesChanged() }
+        didSet { save(activeRoute, Keys.activeModel); routesChanged() }
     }
     /// When every subagent server is busy, let subagents use the main model's
     /// server too. False keeps it free for the main agent.
     public var subagentsUsePrimary: Bool = true {
-        didSet { persist(); routesChanged() }
+        didSet { save(subagentsUsePrimary, Keys.subagentsUsePrimary); routesChanged() }
     }
     /// Called whenever the set of routes, the main model or the subagent
     /// settings change, so the fleet can be rebuilt. Not called while loading.
@@ -85,103 +86,104 @@ public final class AppConfig {
     /// What the sensitive-data shield masks before a request goes to a model that isn't private.
     public var shield = ShieldSettings() {
         didSet {
-            persist()
-            if !loading { onShieldChanged?() }
+            guard !loading else { return }
+            persistShield()
+            onShieldChanged?()
         }
     }
     /// Called when the shield's settings change (not while loading).
     @ObservationIgnored public var onShieldChanged: (@MainActor () -> Void)?
     /// A `PermissionPreset` raw value: workspaceWrite | plan | fullAccess.
     public var preset: String = PermissionPreset.workspaceWrite.rawValue {
-        didSet { persist() }
+        didSet { save(preset, Keys.preset) }
     }
     public var recentProjects: [String] = [] {
-        didSet { persist() }
+        didSet { save(recentProjects, Keys.recentProjects) }
     }
     /// Extra folders opened alongside each primary project (multi-folder
     /// sessions), keyed by the primary project's path — so reopening a project
     /// restores the whole working set.
-    public var additionalFolders: [String: [String]] = [:] { didSet { persist() } }
+    public var additionalFolders: [String: [String]] = [:] { didSet { saveJSON(additionalFolders, Keys.additionalFolders) } }
     public var wizardCompleted: Bool = false {
         didSet { if !loading { defaults.set(wizardCompleted, forKey: Keys.wizardDone) } }
     }
 
     // Editor / terminal preferences.
-    public var editorFontSize: Double = 13 { didSet { persist() } }
-    public var editorWraps: Bool = false { didSet { persist() } }
-    public var editorLineNumbers: Bool = true { didSet { persist() } }
-    public var terminalFontSize: Double = 12 { didSet { persist() } }
-    public var terminalShell: String = "" { didSet { persist() } }
+    public var editorFontSize: Double = 13 { didSet { save(editorFontSize, Keys.editorFontSize) } }
+    public var editorWraps: Bool = false { didSet { save(editorWraps, Keys.editorWraps) } }
+    public var editorLineNumbers: Bool = true { didSet { save(editorLineNumbers, Keys.editorLineNumbers) } }
+    public var terminalFontSize: Double = 12 { didSet { save(terminalFontSize, Keys.terminalFontSize) } }
+    public var terminalShell: String = "" { didSet { save(terminalShell, Keys.terminalShell) } }
     /// "chat" or "code" — the workspace reopens where you left it.
-    public var lastMode: String = "chat" { didSet { persist() } }
+    public var lastMode: String = "chat" { didSet { save(lastMode, Keys.lastMode) } }
 
     // Skills.
     /// Skill ids (file paths) switched off everywhere.
-    public var disabledSkills: Set<String> = [] { didSet { persist() } }
+    public var disabledSkills: Set<String> = [] { didSet { save(Array(disabledSkills).sorted(), Keys.disabledSkills) } }
     /// Which foreign layouts are read in place (.claude, .cursor, .agents, .qwen).
-    public var skillSources: SkillSources = .all { didSet { persist() } }
+    public var skillSources: SkillSources = .all { didSet { save(skillSources.rawValue, Keys.skillSources) } }
     /// Per-chat skill choices: what's selected by hand, and whether the model may pick.
-    public var sessionSkills: [String: SessionSkillSelection] = [:] { didSet { persist() } }
+    public var sessionSkills: [String: SessionSkillSelection] = [:] { didSet { saveJSON(sessionSkills, Keys.sessionSkills) } }
 
     /// Screen, mouse/keyboard and background-process tools offered to the agent.
-    public var computerToolsEnabled: Bool = true { didSet { persist() } }
+    public var computerToolsEnabled: Bool = true { didSet { save(computerToolsEnabled, Keys.computerTools) } }
     /// The browser_* tools offered to the agent, through the user's own browser (Ludworks Browser).
-    public var browserToolsEnabled: Bool = true { didSet { persist() } }
+    public var browserToolsEnabled: Bool = true { didSet { save(browserToolsEnabled, Keys.browserTools) } }
 
     // The plan panel.
     /// Whether the plan panel is showing (it follows whichever chat is selected).
-    public var planPanelOpen = false { didSet { persist() } }
+    public var planPanelOpen = false { didSet { save(planPanelOpen, Keys.planPanelOpen) } }
     /// Its width, as the user last dragged it.
-    public var planPanelWidth: Double = 320 { didSet { persist() } }
+    public var planPanelWidth: Double = 320 { didSet { save(planPanelWidth, Keys.planPanelWidth) } }
     /// "Show when the agent makes a plan": the panel opens by itself the first time a chat's agent writes a todo
     /// list or proposes a plan.
-    public var planPanelAutoOpen = true { didSet { persist() } }
+    public var planPanelAutoOpen = true { didSet { save(planPanelAutoOpen, Keys.planPanelAutoOpen) } }
 
     // Code mode's editor pane.
     /// When the editor shows in code mode (see `EditorPaneMode`): only while a file is open, always, or never.
-    public var editorPane: EditorPaneMode = .hidden { didSet { persist() } }
+    public var editorPane: EditorPaneMode = .hidden { didSet { save(editorPane.rawValue, Keys.editorPane) } }
     /// How code mode is arranged: chat-first (the default) or the VS Code-style layout (see `WindowLayout`).
-    public var windowLayout: WindowLayout = .focus { didSet { persist() } }
+    public var windowLayout: WindowLayout = .focus { didSet { save(windowLayout.rawValue, Keys.windowLayout) } }
 
     // How a turn is presented.
     /// Whether a turn gets the Planning → Execution → Results card (see `TurnStyle`).
-    public var turnStyle: TurnStyle = .automatic { didSet { persist() } }
+    public var turnStyle: TurnStyle = .automatic { didSet { save(turnStyle.rawValue, Keys.turnStyle) } }
 
     // Pictures.
     /// The most pictures sent in one request, for a server that hasn't said otherwise. Older ones roll off.
-    public var maxImagesPerRequest: Int = ImageBudget.defaultMaxImages { didSet { persist() } }
+    public var maxImagesPerRequest: Int = ImageBudget.defaultMaxImages { didSet { save(maxImagesPerRequest, Keys.maxImages) } }
     /// What servers said they take, by route id — learned from a refusal, used from then on.
-    public var learnedImageLimits: [String: Int] = [:] { didSet { persist() } }
+    public var learnedImageLimits: [String: Int] = [:] { didSet { save(learnedImageLimits, Keys.learnedImageLimits) } }
 
     /// The task queue is deliberately paused (the user pressed Stop). A crash
     /// or restart does *not* set this, so an interrupted queue resumes on
     /// launch — a stopped one stays stopped.
-    public var queuePaused: Bool = false { didSet { persist() } }
+    public var queuePaused: Bool = false { didSet { save(queuePaused, Keys.queuePaused) } }
 
     /// The task queue was working when the app last quit (or crashed), so it
     /// picks up again on launch. Set by Start, cleared by Stop, by a pause
     /// and when the queue runs dry — tasks merely *added* never auto-start.
-    public var queueResumeOnLaunch: Bool = false { didSet { persist() } }
+    public var queueResumeOnLaunch: Bool = false { didSet { save(queueResumeOnLaunch, Keys.queueResume) } }
 
     /// Keep running when the last window closes (daemon mode): the task
     /// queue, automations, the API server and background agents stay alive;
     /// the menu-bar extra brings the window back.
-    public var daemonMode: Bool = true { didSet { persist() } }
+    public var daemonMode: Bool = true { didSet { save(daemonMode, Keys.daemonMode) } }
 
     /// Keep the AI's working branch synced with its git origin before turns
     /// (fetch, fast-forward when clean, push when ahead — never force).
-    public var gitAutoSync: Bool = true { didSet { persist() } }
+    public var gitAutoSync: Bool = true { didSet { save(gitAutoSync, Keys.gitAutoSync) } }
 
     /// Expose the default model on 127.0.0.1 for other programs.
-    public var apiServerEnabled: Bool = false { didSet { persist() } }
-    public var apiServerPort: Int = 8337 { didSet { persist() } }
+    public var apiServerEnabled: Bool = false { didSet { save(apiServerEnabled, Keys.apiServerEnabled) } }
+    public var apiServerPort: Int = 8337 { didSet { save(apiServerPort, Keys.apiServerPort) } }
     /// In Agent mode, skills the agent writes go live at once. Off: they wait
     /// as drafts for approval, like every other chat.
-    public var agentSavesSkills: Bool = true { didSet { persist() } }
+    public var agentSavesSkills: Bool = true { didSet { save(agentSavesSkills, Keys.agentSavesSkills) } }
     /// The sidebar lists chats newest-first instead of under their projects.
-    public var sidebarByRecent: Bool = false { didSet { persist() } }
+    public var sidebarByRecent: Bool = false { didSet { save(sidebarByRecent, Keys.sidebarByRecent) } }
     /// Projects folded shut in the sidebar, by path.
-    public var sidebarCollapsed: Set<String> = [] { didSet { persist() } }
+    public var sidebarCollapsed: Set<String> = [] { didSet { save(Array(sidebarCollapsed).sorted(), Keys.sidebarCollapsed) } }
 
     // MARK: - Active route
 
@@ -494,7 +496,7 @@ public final class AppConfig {
         }
         preset = defaults.string(forKey: Keys.preset) ?? PermissionPreset.workspaceWrite.rawValue
         recentProjects = defaults.stringArray(forKey: Keys.recentProjects) ?? []
-        if let data = defaults.data(forKey: "additionalFolders.v1"),
+        if let data = defaults.data(forKey: Keys.additionalFolders),
            let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
             additionalFolders = decoded
         }
@@ -537,47 +539,18 @@ public final class AppConfig {
         learnedImageLimits = defaults.dictionary(forKey: Keys.learnedImageLimits) as? [String: Int] ?? [:]
     }
 
-    private func persist() {
+    // Each setting writes only its own key when it changes. Rewriting the whole configuration on every set (all
+    // routes and per-chat skill choices JSON-encoded, ~40 defaults writes and a Keychain round trip for the
+    // shield's terms) made a drag of the plan panel or a slider tick cost a full encode on the main thread.
+
+    private func save(_ value: Any?, _ key: String) {
         guard !loading else { return }
-        if let data = try? JSONEncoder().encode(providers) {
-            defaults.set(data, forKey: Keys.providers)
-        }
-        defaults.set(activeRoute, forKey: Keys.activeModel)
-        defaults.set(preset, forKey: Keys.preset)
-        defaults.set(recentProjects, forKey: Keys.recentProjects)
-        if let data = try? JSONEncoder().encode(additionalFolders) {
-            defaults.set(data, forKey: "additionalFolders.v1")
-        }
-        defaults.set(editorFontSize, forKey: Keys.editorFontSize)
-        defaults.set(editorWraps, forKey: Keys.editorWraps)
-        defaults.set(editorLineNumbers, forKey: Keys.editorLineNumbers)
-        defaults.set(terminalFontSize, forKey: Keys.terminalFontSize)
-        defaults.set(terminalShell, forKey: Keys.terminalShell)
-        defaults.set(lastMode, forKey: Keys.lastMode)
-        defaults.set(Array(disabledSkills).sorted(), forKey: Keys.disabledSkills)
-        defaults.set(skillSources.rawValue, forKey: Keys.skillSources)
-        if let data = try? JSONEncoder().encode(sessionSkills) { defaults.set(data, forKey: Keys.sessionSkills) }
-        defaults.set(computerToolsEnabled, forKey: Keys.computerTools)
-        defaults.set(browserToolsEnabled, forKey: Keys.browserTools)
-        defaults.set(queuePaused, forKey: Keys.queuePaused)
-        defaults.set(queueResumeOnLaunch, forKey: Keys.queueResume)
-        defaults.set(subagentsUsePrimary, forKey: Keys.subagentsUsePrimary)
-        defaults.set(daemonMode, forKey: Keys.daemonMode)
-        defaults.set(gitAutoSync, forKey: Keys.gitAutoSync)
-        defaults.set(apiServerEnabled, forKey: Keys.apiServerEnabled)
-        defaults.set(apiServerPort, forKey: Keys.apiServerPort)
-        defaults.set(agentSavesSkills, forKey: Keys.agentSavesSkills)
-        defaults.set(sidebarByRecent, forKey: Keys.sidebarByRecent)
-        defaults.set(Array(sidebarCollapsed).sorted(), forKey: Keys.sidebarCollapsed)
-        persistShield()
-        defaults.set(planPanelOpen, forKey: Keys.planPanelOpen)
-        defaults.set(planPanelWidth, forKey: Keys.planPanelWidth)
-        defaults.set(planPanelAutoOpen, forKey: Keys.planPanelAutoOpen)
-        defaults.set(editorPane.rawValue, forKey: Keys.editorPane)
-        defaults.set(windowLayout.rawValue, forKey: Keys.windowLayout)
-        defaults.set(turnStyle.rawValue, forKey: Keys.turnStyle)
-        defaults.set(maxImagesPerRequest, forKey: Keys.maxImages)
-        defaults.set(learnedImageLimits, forKey: Keys.learnedImageLimits)
+        defaults.set(value, forKey: key)
+    }
+
+    private func saveJSON<T: Encodable>(_ value: T, _ key: String) {
+        guard !loading, let data = try? JSONEncoder().encode(value) else { return }
+        defaults.set(data, forKey: key)
     }
 }
 

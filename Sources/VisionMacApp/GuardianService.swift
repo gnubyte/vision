@@ -9,27 +9,34 @@ import VisionHarnessCore
 // settings page's actions (pull skills, export/import chats, upload projects).
 
 @MainActor
-public final class GuardianService: ObservableObject {
+@Observable
+public final class GuardianService {
     /// Where the deployment lives (the wizard's address field).
     public static let defaultURL = "https://guardian.503cm.com"
 
-    @Published public private(set) var client: GuardianClient?
+    public private(set) var client: GuardianClient?
     /// The signed-in user for the UI ("Signed in as …").
-    @Published public private(set) var accountEmail: String?
-    @Published public private(set) var lastError: String?
+    public private(set) var accountEmail: String?
+    public private(set) var lastError: String?
     /// Set when a sign-in stopped at the 2FA step: the challenge from
     /// Guardian is held here until `verifyTwoFactor(code:)` completes (or
     /// another sign-in replaces it). The settings UI shows the code field.
-    @Published public private(set) var pendingTwoFactorChallenge: String?
+    public private(set) var pendingTwoFactorChallenge: String?
     /// The email of the sign-in waiting on its 2FA code.
-    @Published public private(set) var pendingTwoFactorEmail: String?
+    public private(set) var pendingTwoFactorEmail: String?
     /// The transport whose ETA cache Guardian's shared samples blend into.
     /// Set by AppModel after both are constructed.
-    public weak var transport: AppTransport?
+    @ObservationIgnored public weak var transport: AppTransport?
 
-    /// Prompts already pushed, so a prompt is never synced twice.
-    private var pushedPromptIDs: Set<String> = []
-    private let pushedFile: URL
+    /// Prompts already pushed, so a prompt is never synced twice — and the order they went up in, so the list can
+    /// be capped (oldest first out) instead of growing with every prompt ever sent.
+    @ObservationIgnored private var pushedPromptIDs: Set<String> = []
+    @ObservationIgnored private var pushedOrder: [String] = []
+    @ObservationIgnored private let pushedFile: URL
+    /// The most prompt ids remembered. A prompt is synced right after it is sent, so only recent ones matter.
+    nonisolated static let pushedCap = 10_000
+    /// Writes the pushed list off the main thread, in order.
+    @ObservationIgnored private let io = DispatchQueue(label: "guardian.pushed-prompts", qos: .utility)
 
     public init(appSupport: URL, secrets: any SecretStore = AppSecrets.keychain) {
         pushedFile = appSupport.appendingPathComponent("guardian-pushed-prompts.json")
@@ -43,7 +50,8 @@ public final class GuardianService: ObservableObject {
         }
         if let data = try? Data(contentsOf: pushedFile),
            let ids = try? JSONDecoder().decode([String].self, from: data) {
-            pushedPromptIDs = Set(ids)
+            pushedOrder = Self.capped(ids)
+            pushedPromptIDs = Set(pushedOrder)
         }
     }
 
@@ -145,7 +153,12 @@ public final class GuardianService: ObservableObject {
         }
         do {
             let accepted = try await client.pushPrompts(prompts)
-            for record in pending { pushedPromptIDs.insert(record.id) }
+            for record in pending where pushedPromptIDs.insert(record.id).inserted { pushedOrder.append(record.id) }
+            if pushedOrder.count > Self.pushedCap {
+                let dropped = pushedOrder.prefix(pushedOrder.count - Self.pushedCap)
+                pushedPromptIDs.subtract(dropped)
+                pushedOrder.removeFirst(dropped.count)
+            }
             persistPushed()
             return accepted
         } catch {
@@ -172,9 +185,15 @@ public final class GuardianService: ObservableObject {
     }
 
     private func persistPushed() {
-        if let data = try? JSONEncoder().encode(Array(pushedPromptIDs)) {
-            try? data.write(to: pushedFile, options: .atomic)
+        let ids = pushedOrder, file = pushedFile
+        io.async {
+            if let data = try? JSONEncoder().encode(ids) { try? data.write(to: file, options: .atomic) }
         }
+    }
+
+    /// The newest `pushedCap` ids of a list kept oldest first.
+    nonisolated static func capped(_ ids: [String]) -> [String] {
+        ids.count > pushedCap ? Array(ids.suffix(pushedCap)) : ids
     }
 
     // MARK: ETA samples up (the multitenant cache)
