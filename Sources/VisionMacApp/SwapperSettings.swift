@@ -48,7 +48,8 @@ struct SwapperSettings: View {
             }
             .padding(10)
         }
-        .task { await spark.refreshAll() }
+        // The monitor polls in the background; skip a round that one just did.
+        .task { await spark.refreshAllIfStale() }
     }
 }
 
@@ -147,10 +148,12 @@ struct SwapperBoxRow: View {
                         Circle().fill(dotColor).frame(width: 7, height: 7)
                             .help(box.isOnline ? "Answering" : box.lastError ?? "Not checked yet")
                         Text(box.name).font(.callout.weight(.semibold))
-                        if box.refreshing || box.working != nil {
-                            ProgressView().controlSize(.mini)
-                                .accessibilityLabel(box.working ?? "Checking \(box.name)")
-                        }
+                        // A fixed slot, so the row doesn't shift when a check starts or ends.
+                        ProgressView().controlSize(.mini)
+                            .frame(width: 12, height: 12)
+                            .opacity(box.refreshing || box.working != nil ? 1 : 0)
+                            .accessibilityHidden(!(box.refreshing || box.working != nil))
+                            .accessibilityLabel(box.working ?? "Checking \(box.name)")
                     }
                     Text(box.summary).font(.caption).foregroundStyle(.secondary)
                     Text(box.servingLine)
@@ -213,14 +216,20 @@ struct SwapperBoxRow: View {
                 HStack(spacing: 6) {
                     Button("Open Its Web Page") { if let url = box.webPage { NSWorkspace.shared.open(url) } }
                         .controlSize(.small)
-                    Button("Rename…") {
-                        newName = box.name
-                        renaming = true
+                    Menu {
+                        Button("Rename…") {
+                            newName = box.name
+                            renaming = true
+                        }
+                        Divider()
+                        Button("Remove…", role: .destructive) { removing = true }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
                     }
-                    .controlSize(.small)
-                    Button(role: .destructive) { removing = true } label: { Image(systemName: "trash") }
-                        .controlSize(.small)
-                        .help("Remove this box")
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Rename or remove this box")
                 }
             }
             if let fp = box.untrustedFingerprint {

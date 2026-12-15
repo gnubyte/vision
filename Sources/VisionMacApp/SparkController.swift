@@ -27,8 +27,9 @@ final class SwapperBox: Identifiable {
     /// What changed on the box lately, newest first (Swapper 2.2), and why it couldn't be read.
     fileprivate(set) var activity: [String] = []
     fileprivate(set) var activityError: String?
-    /// When the box last answered.
-    fileprivate(set) var lastAnswered: Date?
+    /// When the box last answered. Not observed: it changes on every poll, and it is shown only while the box
+    /// isn't answering — a change to `lastError`, which is observed, redraws it.
+    @ObservationIgnored fileprivate(set) var lastAnswered: Date?
 
     @ObservationIgnored fileprivate var client: SparkSwapperClient?
     @ObservationIgnored fileprivate var watchedJob: String?
@@ -47,6 +48,11 @@ final class SwapperBox: Identifiable {
     fileprivate(set) var failures = 0
     static let staleAfterFailures = 3
     var isSwitching: Bool { failures < Self.staleAfterFailures && (status?.isSwitching ?? false) }
+    /// One more missed check — counted up to the point the last status counts as stale, and no further (nothing reads
+    /// past it, and each count would redraw every view that watches the box).
+    fileprivate func noteFailure() {
+        if failures < Self.staleAfterFailures { failures += 1 }
+    }
 
     /// "DGX Spark · Swapper 2.0.0"
     var summary: String {
@@ -133,6 +139,8 @@ final class SparkController {
     }
 
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    /// When the last round of status checks finished (the settings page skips its own round right after one).
+    @ObservationIgnored private(set) var lastRefreshAll: Date?
     /// How often an install is checked on, and how long a box may go without answering before Vision stops
     /// following it (tests shorten both).
     @ObservationIgnored var installPollInterval: TimeInterval = 2
@@ -253,25 +261,39 @@ final class SparkController {
 
     // MARK: Status
 
-    func refreshAll() async {
+    /// Check every box. `silent` (the background monitor) leaves `refreshing` alone for boxes that have answered
+    /// before, so the settings rows don't flash a spinner on every poll.
+    func refreshAll(silent: Bool = false) async {
         await withTaskGroup(of: Void.self) { group in
             for box in boxes {
-                group.addTask { await self.refresh(box) }
+                group.addTask { await self.refresh(box, silent: silent) }
             }
         }
+        lastRefreshAll = Date()
     }
 
-    func refresh(_ box: SwapperBox) async {
-        box.refreshing = true
-        defer { box.refreshing = false }
+    /// The settings page's check on appear: skipped when a round finished in the last few seconds.
+    func refreshAllIfStale(within seconds: TimeInterval = 10) async {
+        if let last = lastRefreshAll, Date().timeIntervalSince(last) < seconds, !boxes.contains(where: { $0.status == nil }) {
+            return
+        }
+        await refreshAll()
+    }
+
+    func refresh(_ box: SwapperBox, silent: Bool = false) async {
+        // Every assignment below only when the value changed: an @Observable property notifies on every set, and
+        // each notification redraws the model menus, the swap banner and the settings rows.
+        let showsSpinner = !silent || box.status == nil
+        if showsSpinner { box.refreshing = true }
+        defer { if showsSpinner { box.refreshing = false } }
         do {
             let s = try await client(box).status()
             let wasRunning = box.status?.job?.isRunning ?? false
-            box.status = s
-            box.lastError = nil
-            box.failures = 0
+            if box.status != s { box.status = s }
+            if box.lastError != nil { box.lastError = nil }
+            if box.failures != 0 { box.failures = 0 }
             box.lastAnswered = Date()
-            box.untrustedFingerprint = nil
+            if box.untrustedFingerprint != nil { box.untrustedFingerprint = nil }
             noteFacts(s, of: box)
             // An install started elsewhere (the web page, before a relaunch): follow it too.
             if let install = s.install_job, install.isRunning, box.installWatch == nil {
@@ -283,12 +305,12 @@ final class SparkController {
             }
             if s.isSwitching { startMonitoring() }
         } catch let e as SwapperError {
-            if case .untrustedCertificate(let fp) = e { box.untrustedFingerprint = fp }
-            box.lastError = e.errorDescription
-            box.failures += 1
+            if case .untrustedCertificate(let fp) = e, box.untrustedFingerprint != fp { box.untrustedFingerprint = fp }
+            if box.lastError != e.errorDescription { box.lastError = e.errorDescription }
+            box.noteFailure()
         } catch {
-            box.lastError = error.localizedDescription
-            box.failures += 1
+            if box.lastError != error.localizedDescription { box.lastError = error.localizedDescription }
+            box.noteFailure()
         }
     }
 
@@ -310,7 +332,7 @@ final class SparkController {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                await self.refreshAll()
+                await self.refreshAll(silent: true)
                 let fast = !self.switchingBoxes.isEmpty
                 try? await Task.sleep(nanoseconds: (fast ? 2 : 30) * 1_000_000_000)
             }
