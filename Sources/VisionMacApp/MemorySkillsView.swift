@@ -16,6 +16,10 @@ struct MemorySkillsView: View {
     @State private var buffer = ""
     /// Bumped after a save, so the user's own files are read again.
     @State private var revision = 0
+    /// The user's own instruction files (home folder), read off the main thread when the sheet opens and after a
+    /// save — not on every render (each keystroke in the editor is one).
+    @State private var homeFiles: [InstructionFile] = []
+    @State private var homeLoaded = false
 
     enum Selection: Hashable { case instructions, skills, prompt, harnessMemory, timeline }
 
@@ -29,8 +33,7 @@ struct MemorySkillsView: View {
 
     /// The instruction files shown: the project's, or the user's own from their home folder.
     private var files: [InstructionFile] {
-        _ = revision
-        return global ? ProjectContext.instructionFiles(root: model.transport.skillLocations.home) : (context?.instructions ?? [])
+        global ? homeFiles : (context?.instructions ?? [])
     }
 
     var body: some View {
@@ -63,6 +66,11 @@ struct MemorySkillsView: View {
             footer
         }
         .frame(width: 780, height: 600)
+        .task(id: revision) {
+            let home = model.transport.skillLocations.home
+            homeFiles = await Task.detached(priority: .userInitiated) { ProjectContext.instructionFiles(root: home) }.value
+            homeLoaded = true
+        }
     }
 
     private var header: some View {
@@ -102,6 +110,9 @@ struct MemorySkillsView: View {
     @State private var harnessBuffer = ""
     @State private var harnessLoaded = false
     @State private var harnessEditingDurable = true
+    /// "Saved", or why it wasn't, after the last Save.
+    @State private var harnessSaveNote: String?
+    @State private var harnessSaveFailed = false
     /// Result of the last memory import, shown under the editor.
     @State private var importReport: String?
 
@@ -115,6 +126,10 @@ struct MemorySkillsView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .frame(width: 320)
+                .onChange(of: harnessEditingDurable) { _, durable in
+                    harnessBuffer = durable ? model.transport.memory.durable() : model.transport.memory.daily()
+                    harnessSaveNote = nil
+                }
                 Spacer()
                 Button("Import Memories…") { importMemories() }
                     .controlSize(.small)
@@ -135,28 +150,23 @@ struct MemorySkillsView: View {
                 .padding(6)
                 .overlay(RoundedRectangle(cornerRadius: Theme.corner).strokeBorder(Theme.hairline))
             HStack {
-                Button("Save") {
-                    let target = harnessEditingDurable ? model.transport.memory.memoryFile : model.transport.memory.dailyFile()
-                    try? harnessBuffer.write(to: target, atomically: true, encoding: .utf8)
+                Button("Save") { saveHarnessMemory() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                if let harnessSaveNote {
+                    Label(harnessSaveNote, systemImage: harnessSaveFailed ? "exclamationmark.triangle" : "checkmark")
+                        .font(.caption)
+                        .foregroundStyle(harnessSaveFailed ? Theme.errorTint : Theme.successTint)
+                        .lineLimit(1)
+                        .transition(.opacity)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                Spacer()
+                // Where it is saved (today's log path doesn't create the file just to be shown).
                 Text(harnessEditingDurable
                      ? model.transport.memory.memoryFile.path
-                     : model.transport.memory.dailyFile().path)
+                     : model.transport.memory.dailyPath().path)
                     .font(.caption2).foregroundStyle(.tertiary)
                     .lineLimit(1).truncationMode(.head)
-                Spacer()
-                Picker("", selection: $harnessEditingDurable) {
-                    Text("Durable (MEMORY.md)").tag(true)
-                    Text("Today's log").tag(false)
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .controlSize(.small)
-                .onChange(of: harnessEditingDurable) { _, durable in
-                    harnessBuffer = durable ? model.transport.memory.durable() : model.transport.memory.daily()
-                }
             }
             if let importReport {
                 Text(importReport)
@@ -166,6 +176,24 @@ struct MemorySkillsView: View {
             }
         }
         .padding(12)
+    }
+
+    private func saveHarnessMemory() {
+        let memory = model.transport.memory
+        let target = harnessEditingDurable ? memory.memoryFile : memory.dailyFile()
+        do {
+            try harnessBuffer.write(to: target, atomically: true, encoding: .utf8)
+            harnessSaveFailed = false
+            harnessSaveNote = "Saved"
+        } catch {
+            harnessSaveFailed = true
+            harnessSaveNote = "Couldn't save: \(error.localizedDescription)"
+        }
+        let note = harnessSaveNote
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            if harnessSaveNote == note, !harnessSaveFailed { withAnimation { harnessSaveNote = nil } }
+        }
     }
 
     /// Pick a file or folder and fold its memories into the harness's general
@@ -192,7 +220,9 @@ struct MemorySkillsView: View {
     @ViewBuilder
     private var instructions: some View {
         let files = self.files
-        if files.isEmpty, global {
+        if global, !homeLoaded {
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if files.isEmpty, global {
             EmptyStateView(icon: "doc.text",
                            title: "No instruction files of your own",
                            message: """

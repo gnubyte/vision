@@ -32,10 +32,16 @@ public struct HarnessMemory: Sendable {
     public var memoryDirectory: URL { appSupport.appendingPathComponent("memory", isDirectory: true) }
 
     public static func dayStamp(_ date: Date = .now) -> String {
+        dayFormatter.string(from: date)
+    }
+
+    /// One formatter for every stamp (making one per call showed in the memory timeline, which stamps every
+    /// entry). Formatting with a configured DateFormatter is thread-safe.
+    nonisolated(unsafe) private static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: date)
-    }
+        return f
+    }()
 
     /// Today's daily log, created if missing.
     public func dailyFile(_ date: Date = .now) -> URL {
