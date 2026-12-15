@@ -5,6 +5,8 @@ import VisionHarnessCore
 /// user's own terms, and a box to try it.
 struct SensitiveDataSection: View {
     @Environment(AppModel.self) private var model
+    /// Off when the page shows its own heading for it (a disclosure group).
+    var showsTitle = true
     @State private var terms = ""
     /// Set once the box holds the stored terms, so an empty box from before then is never committed.
     @State private var termsLoaded = false
@@ -15,7 +17,9 @@ struct SensitiveDataSection: View {
     var body: some View {
         let config = model.config
         VStack(alignment: .leading, spacing: 10) {
-            Label("Sensitive data", systemImage: "eye.slash").font(.headline)
+            if showsTitle {
+                Label("Sensitive data", systemImage: "eye.slash").font(.headline)
+            }
             Toggle("Mask sensitive data before sending it to models that aren't private",
                    isOn: binding(\.enabled))
                 .toggleStyle(.switch)
