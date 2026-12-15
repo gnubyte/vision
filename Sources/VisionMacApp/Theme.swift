@@ -328,3 +328,23 @@ extension Date {
         return f.string(from: self)
     }
 }
+
+// MARK: - code-mode tokens
+
+extension Theme {
+    /// The editor's and the terminal's ground: white in light, a warm near-black in dark, so code mode reads as part
+    /// of the same tool as the chat's canvas rather than a cool system-white panel beside it.
+    static let editorBackgroundNS = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let hex: UInt32 = isDark ? 0x1F1E1D : 0xFFFFFF
+        return NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+                       green: CGFloat((hex >> 8) & 0xFF) / 255,
+                       blue: CGFloat(hex & 0xFF) / 255,
+                       alpha: 1)
+    }
+    static let editorBackground = Color(nsColor: editorBackgroundNS)
+    /// One height for the file tree's header, the editor's tab bar and the terminal's header, so the dividers under
+    /// them line up across the split.
+    static let paneHeaderHeight: CGFloat = 30
+    static var paneHeaderFont: Font { .system(size: 11) }
+}

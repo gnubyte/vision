@@ -24,8 +24,13 @@ enum TerminalPalette {
         NSColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 1),
     ]
 
-    /// Resolve one of the 256 indexed colours.
-    static func indexed(_ index: UInt8) -> NSColor {
+    /// Resolve one of the 256 indexed colours (built once: a full-screen TUI asks for them on every run of every
+    /// frame).
+    static func indexed(_ index: UInt8) -> NSColor { indexedColours[Int(index)] }
+
+    private static let indexedColours: [NSColor] = (0...255).map { makeIndexed(UInt8($0)) }
+
+    private static func makeIndexed(_ index: UInt8) -> NSColor {
         switch Int(index) {
         case 0..<16:
             return ansi[Int(index)]

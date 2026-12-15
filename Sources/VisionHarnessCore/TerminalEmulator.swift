@@ -41,7 +41,13 @@ public final class TerminalEmulator {
     public private(set) var rows: Int
     public private(set) var cols: Int
     public private(set) var grid: [[TerminalCell]]
-    public private(set) var scrollback: [[TerminalCell]] = []
+    /// History lines, oldest first. Lines dropped past `scrollbackLimit` are skipped by `scrollbackHead` and only
+    /// compacted away in batches: removing the first of 5,000 lines on every new line was an O(limit) shift per line.
+    private var scrollbackStorage: [[TerminalCell]] = []
+    private var scrollbackHead = 0
+    /// History, oldest first. (A copy: the view reads lines through `line(at:)` and `lineCount`.)
+    public var scrollback: [[TerminalCell]] { Array(scrollbackStorage[scrollbackHead...]) }
+    public var scrollbackCount: Int { scrollbackStorage.count - scrollbackHead }
 
     public private(set) var cursorRow = 0
     public private(set) var cursorCol = 0
@@ -205,10 +211,8 @@ public final class TerminalEmulator {
             // Only the primary screen's history is worth keeping; the
             // alternate screen is a scratch surface by definition.
             if !usingAlternate, scrollTop == 0 {
-                scrollback.append(line)
-                if scrollback.count > scrollbackLimit {
-                    scrollback.removeFirst(scrollback.count - scrollbackLimit)
-                }
+                scrollbackStorage.append(line)
+                trimScrollback()
             }
             grid.remove(at: scrollTop)
             grid.insert(Array(repeating: TerminalCell.blank, count: cols), at: scrollBottom)
@@ -400,7 +404,7 @@ public final class TerminalEmulator {
         case 2:
             grid = Array(repeating: Array(repeating: blankCell(), count: cols), count: rows)
         case 3:
-            scrollback.removeAll()
+            clearScrollback()
         default: break
         }
     }
@@ -533,7 +537,7 @@ public final class TerminalEmulator {
             // Growing narrower or shorter pushes the top into scrollback so
             // output above the fold is not simply lost.
             let dropped = resized.count - newRows
-            if !usingAlternate { scrollback.append(contentsOf: resized.prefix(dropped)) }
+            if !usingAlternate { scrollbackStorage.append(contentsOf: resized.prefix(dropped)) }
             resized.removeFirst(dropped)
             cursorRow = max(0, cursorRow - dropped)
         }
@@ -541,9 +545,7 @@ public final class TerminalEmulator {
             resized += Array(repeating: Array(repeating: TerminalCell.blank, count: newCols),
                              count: newRows - resized.count)
         }
-        if scrollback.count > scrollbackLimit {
-            scrollback.removeFirst(scrollback.count - scrollbackLimit)
-        }
+        trimScrollback()
 
         grid = resized
         rows = newRows
@@ -557,7 +559,7 @@ public final class TerminalEmulator {
 
     public func reset() {
         grid = Array(repeating: Array(repeating: TerminalCell.blank, count: cols), count: rows)
-        scrollback.removeAll()
+        clearScrollback()
         cursorRow = 0
         cursorCol = 0
         style = .normal
@@ -574,6 +576,31 @@ public final class TerminalEmulator {
     /// Every line, history first — what the view draws and what "copy all"
     /// puts on the pasteboard.
     public var allLines: [[TerminalCell]] { scrollback + grid }
+
+    /// History plus screen, without building `allLines`.
+    public var lineCount: Int { scrollbackCount + grid.count }
+
+    /// Line `index` of `allLines`, without building it.
+    public func line(at index: Int) -> [TerminalCell] {
+        let history = scrollbackCount
+        return index < history ? scrollbackStorage[scrollbackHead + index] : grid[index - history]
+    }
+
+    private func trimScrollback() {
+        let excess = scrollbackCount - max(0, scrollbackLimit)
+        guard excess > 0 else { return }
+        scrollbackHead += excess
+        // Compact once the dead prefix is a sizeable share, so the shift is paid once per many lines.
+        if scrollbackHead >= max(256, scrollbackLimit / 4) {
+            scrollbackStorage.removeFirst(scrollbackHead)
+            scrollbackHead = 0
+        }
+    }
+
+    private func clearScrollback() {
+        scrollbackStorage.removeAll()
+        scrollbackHead = 0
+    }
 
     public func plainText(_ line: [TerminalCell]) -> String {
         var text = ""

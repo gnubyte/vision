@@ -289,6 +289,8 @@ final class CodeWorkspace {
             newTerminal()
         } else {
             terminalVisible.toggle()
+            // Showing the panel is asking for the shell: it takes the keyboard.
+            if terminalVisible { activeTerminal?.wantsFocus = true }
         }
         persistState()
     }

@@ -1,6 +1,10 @@
 import AppKit
 import VisionHarnessCore
 
+extension NSAppearance {
+    var isDark: Bool { bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
+}
+
 /// Applies colour to a text storage in one pass.
 ///
 /// Highlighting is scoped to the visible range plus a margin, so a 20 000-line
@@ -13,32 +17,44 @@ enum SyntaxHighlighter {
         var number: NSColor
         var keyword: NSColor
 
-        static var current: Palette {
-            Palette(plain: .labelColor,
-                    comment: .systemGreen.blended(withFraction: 0.25, of: .gray) ?? .systemGreen,
-                    string: .systemRed.blended(withFraction: 0.2, of: .gray) ?? .systemRed,
-                    number: .systemPurple,
-                    keyword: .systemBlue)
+        @MainActor static var current: Palette { palette(dark: NSApp?.effectiveAppearance.isDark ?? false) }
+
+        /// One palette per appearance, built once: blending colours on every highlight pass was pure waste.
+        @MainActor private static var cache: [Bool: Palette] = [:]
+
+        @MainActor static func palette(dark: Bool) -> Palette {
+            if let cached = cache[dark] { return cached }
+            var built = Palette(plain: .labelColor, comment: .labelColor, string: .labelColor,
+                                number: .systemPurple, keyword: .systemBlue)
+            // The blends resolve the system colours, so do them under the appearance they are for.
+            let appearance = NSAppearance(named: dark ? .darkAqua : .aqua) ?? NSAppearance.currentDrawing()
+            appearance.performAsCurrentDrawingAppearance {
+                built.comment = NSColor.systemGreen.blended(withFraction: 0.25, of: .gray) ?? .systemGreen
+                built.string = NSColor.systemRed.blended(withFraction: 0.2, of: .gray) ?? .systemRed
+            }
+            cache[dark] = built
+            return built
         }
     }
 
     /// Colour `range` of `storage` according to `language`.
-    static func apply(to storage: NSTextStorage, language: Language, range: NSRange, font: NSFont) {
-        let palette = Palette.current
-        let text = storage.string as NSString
+    @MainActor static func apply(to storage: NSTextStorage, language: Language, range: NSRange, font: NSFont,
+                      appearance: NSAppearance? = nil) {
+        let palette = appearance.map { Palette.palette(dark: $0.isDark) } ?? Palette.current
+        // `mutableString` reads the storage in place; `string` would bridge a copy of the whole document.
+        let text: NSString = storage.mutableString
         // Extend to whole lines so a token is never cut in half.
         let safe = text.lineRange(for: NSRange(location: min(range.location, text.length),
                                               length: min(range.length, max(0, text.length - range.location))))
 
+        let italic = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
         storage.beginEditing()
         storage.setAttributes([.font: font, .foregroundColor: palette.plain], range: safe)
         for token in scan(text.substring(with: safe), language: language) {
             let absolute = NSRange(location: safe.location + token.range.location, length: token.range.length)
             guard absolute.location + absolute.length <= storage.length else { continue }
             var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: colour(token.kind, palette)]
-            if token.kind == .comment {
-                attributes[.font] = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
-            }
+            if token.kind == .comment { attributes[.font] = italic }
             storage.addAttributes(attributes, range: absolute)
         }
         storage.endEditing()
@@ -80,10 +96,14 @@ enum SyntaxHighlighter {
             NSRange(location: utf16Offsets[from], length: utf16Offsets[min(to, count)] - utf16Offsets[from])
         }
 
-        func matches(_ needle: String, at position: Int) -> Bool {
-            let needleChars = Array(needle)
-            guard position + needleChars.count <= count else { return false }
-            for (i, character) in needleChars.enumerated() where characters[position + i] != character {
+        // The comment markers as characters, once per scan (they were rebuilt at every position).
+        let lineComment = language.lineComment.map(Array.init)
+        let blockOpen = language.blockComment.map { Array($0.open) }
+        let blockClose = language.blockComment.map { Array($0.close) }
+
+        func matches(_ needle: [Character], at position: Int) -> Bool {
+            guard position + needle.count <= count else { return false }
+            for i in 0..<needle.count where characters[position + i] != needle[i] {
                 return false
             }
             return true
@@ -92,18 +112,18 @@ enum SyntaxHighlighter {
         while index < count {
             let character = characters[index]
 
-            if let lineComment = language.lineComment, matches(lineComment, at: index) {
+            if let lineComment, matches(lineComment, at: index) {
                 let start = index
                 while index < count, characters[index] != "\n" { index += 1 }
                 tokens.append(Token(kind: .comment, range: range(start, index)))
                 continue
             }
 
-            if let block = language.blockComment, matches(block.open, at: index) {
+            if let blockOpen, let blockClose, matches(blockOpen, at: index) {
                 let start = index
-                index += block.open.count
-                while index < count, !matches(block.close, at: index) { index += 1 }
-                index = min(count, index + block.close.count)
+                index += blockOpen.count
+                while index < count, !matches(blockClose, at: index) { index += 1 }
+                index = min(count, index + blockClose.count)
                 tokens.append(Token(kind: .comment, range: range(start, index)))
                 continue
             }

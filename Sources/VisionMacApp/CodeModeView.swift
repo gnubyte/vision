@@ -17,6 +17,15 @@ enum CodePaneWidths {
 struct CodeModeView: View {
     @Environment(AppModel.self) private var model
     @State private var chatVisible = true
+    /// Whether the window is wide enough for the tree, with and without a centre pane. Only a threshold crossing
+    /// changes it, so resizing the window does not rebuild the split (a GeometryReader around it used to, on every
+    /// pixel, resetting the dividers whenever the answer flipped).
+    @State private var treeRoom = TreeRoom(withCenter: true, withoutCenter: true)
+
+    struct TreeRoom: Equatable {
+        var withCenter: Bool
+        var withoutCenter: Bool
+    }
 
     private var code: CodeWorkspace { model.code }
 
@@ -56,9 +65,14 @@ struct CodeModeView: View {
             if model.config.windowLayout == .vscode {
                 VSCodeLayoutView()
             } else {
-                GeometryReader { proxy in
-                    panes(showTree: code.showTree && Self.treeFits(width: proxy.size.width, centerVisible: centerVisible))
-                }
+                let fits = centerVisible ? treeRoom.withCenter : treeRoom.withoutCenter
+                panes(showTree: code.showTree && fits)
+                    .onGeometryChange(for: TreeRoom.self) { proxy in
+                        TreeRoom(withCenter: Self.treeFits(width: proxy.size.width, centerVisible: true),
+                                 withoutCenter: Self.treeFits(width: proxy.size.width, centerVisible: false))
+                    } action: { room in
+                        treeRoom = room
+                    }
             }
         }
         .alert("Something went wrong",
@@ -112,34 +126,31 @@ struct CodeModeView: View {
             if model.config.editorPane == .hidden { model.config.editorPane = .whenFileOpen }
         }
         .toolbar {
+            // Four pane switches, each showing whether its pane is on the same way (a pressed button).
             ToolbarItemGroup(placement: .automatic) {
-                Button {
-                    code.showTree.toggle()
-                } label: {
+                Toggle(isOn: Binding(get: { code.showTree }, set: { _ in code.showTree.toggle() })) {
                     Image(systemName: "sidebar.squares.left")
                 }
-                .help("Show or hide the file tree (⌘B)")
+                .toggleStyle(.button)
+                .help(code.showTree ? "Hide the file tree (⌘B)" : "Show the file tree (⌘B)")
 
-                Button {
-                    model.toggleEditorPane()
-                } label: {
-                    Image(systemName: editorVisible ? "doc.plaintext.fill" : "doc.plaintext")
+                Toggle(isOn: Binding(get: { editorVisible }, set: { _ in model.toggleEditorPane() })) {
+                    Image(systemName: "doc.plaintext")
                 }
+                .toggleStyle(.button)
                 .help(editorVisible ? "Hide the editor (⌥⌘E)" : "Show the editor (⌥⌘E)")
 
-                Button {
-                    code.toggleTerminal()
-                } label: {
+                Toggle(isOn: Binding(get: { code.terminalVisible }, set: { _ in code.toggleTerminal() })) {
                     Image(systemName: "apple.terminal")
                 }
-                .help("Toggle the terminal (⌃`)")
+                .toggleStyle(.button)
+                .help(code.terminalVisible ? "Hide the terminal (⌃`)" : "Show the terminal (⌃`)")
 
-                Button {
-                    chatVisible.toggle()
-                } label: {
-                    Image(systemName: chatVisible ? "sidebar.right" : "bubble.left.and.bubble.right")
+                Toggle(isOn: Binding(get: { chatVisible || !centerVisible }, set: { _ in chatVisible.toggle() })) {
+                    Image(systemName: "sidebar.right")
                 }
-                .help("Show or hide the agent")
+                .toggleStyle(.button)
+                .help(chatVisible ? "Hide the agent" : "Show the agent")
                 .disabled(!centerVisible)
             }
         }
@@ -165,23 +176,29 @@ struct CodeModeView: View {
 /// Tab bar plus the active buffer.
 struct EditorArea: View {
     @Environment(AppModel.self) private var model
+    /// The VS Code layout has a status bar of its own along the window's bottom (with the caret and language), so it
+    /// turns this one off rather than stacking two.
+    var showsStatusBar = true
 
     private var code: CodeWorkspace { model.code }
 
     var body: some View {
         VStack(spacing: 0) {
             if !code.buffers.isEmpty {
-                tabBar
+                EditorTabBar(code: code)
                 Divider()
             }
             if let buffer = code.activeBuffer {
-                if buffer.diskConflict { conflictBar(buffer) }
                 CodeEditorView(buffer: buffer,
                                fontSize: model.config.editorFontSize,
                                wraps: model.config.editorWraps,
                                showsLineNumbers: model.config.editorLineNumbers)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                statusBar(buffer)
+                    // Over the text rather than above it, so the editor does not jump when it comes and goes.
+                    .overlay(alignment: .top) { EditorConflictBanner(buffer: buffer) }
+                if showsStatusBar {
+                    EditorStatusBar(buffer: buffer, path: code.relativePath(buffer.url)) { code.save(buffer) }
+                }
             } else {
                 EmptyStateView(icon: "doc.text",
                                title: "No file open",
@@ -195,10 +212,15 @@ struct EditorArea: View {
                 }
             }
         }
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(Theme.editorBackground)
     }
+}
 
-    private var tabBar: some View {
+/// The open files.
+private struct EditorTabBar: View {
+    let code: CodeWorkspace
+
+    var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 0) {
                 ForEach(code.buffers) { buffer in
@@ -209,43 +231,65 @@ struct EditorArea: View {
                 }
             }
         }
-        .frame(height: 30)
+        .frame(height: Theme.paneHeaderHeight)
         .background(.bar)
     }
+}
 
-    /// The agent (or anything else) rewrote a file that has unsaved edits.
-    private func conflictBar(_ buffer: EditorBuffer) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(Theme.noticeTint)
-            Text("\(buffer.name) changed on disk while you had unsaved edits.")
-                .font(.system(size: 11))
-            Spacer()
-            Button("Keep Mine") { buffer.keepMine() }
-                .controlSize(.small)
-            Button("Reload from Disk") { buffer.reloadFromDisk() }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
+/// The agent (or anything else) rewrote a file that has unsaved edits. Its own view, so only it re-renders when
+/// the flag flips.
+private struct EditorConflictBanner: View {
+    let buffer: EditorBuffer
+
+    var body: some View {
+        Group {
+            if buffer.diskConflict {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Theme.noticeTint)
+                    Text("\(buffer.name) changed on disk while you had unsaved edits.")
+                        .font(.system(size: 11))
+                    Spacer()
+                    Button("Keep Mine") { buffer.keepMine() }
+                        .controlSize(.small)
+                    Button("Reload from Disk") { buffer.reloadFromDisk() }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.regularMaterial)
+                .background(Theme.noticeTint.opacity(0.14))
+                .overlay(alignment: .bottom) { Divider() }
+                .transition(.opacity)
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Theme.noticeTint.opacity(0.14))
+        .animation(.easeOut(duration: 0.15), value: buffer.diskConflict)
     }
+}
 
-    private func statusBar(_ buffer: EditorBuffer) -> some View {
+/// Path, Save, language and caret under the editor. Its own view: the caret changes on every keystroke, and only
+/// this line should re-render for it (the whole editor area used to, and it counted every character of the file to
+/// show "N chars").
+private struct EditorStatusBar: View {
+    let buffer: EditorBuffer
+    let path: String
+    let save: () -> Void
+
+    var body: some View {
         HStack(spacing: 12) {
-            Text(code.relativePath(buffer.url))
+            Text(path)
                 .lineLimit(1)
                 .truncationMode(.head)
                 .help(buffer.url.path)
             Spacer()
             if buffer.isDirty {
-                Button("Save") { code.save(buffer) }
+                Button("Save", action: save)
                     .buttonStyle(.plain)
-                    .foregroundStyle(.tint)
+                    .foregroundStyle(Theme.accent)
             }
             Text(buffer.language.name)
-            Text("\(buffer.text.count.formatted()) chars").monospacedDigit()
+            EditorCaretLabel(buffer: buffer)
         }
         .font(Theme.metaFont)
         .foregroundStyle(.secondary)
@@ -255,8 +299,19 @@ struct EditorArea: View {
     }
 }
 
+/// "Ln 12, Col 4", on its own so a caret move re-renders just this text.
+struct EditorCaretLabel: View {
+    let buffer: EditorBuffer
+
+    var body: some View {
+        Text("Ln \(buffer.caret.line), Col \(buffer.caret.column)")
+            .monospacedDigit()
+            .help("Line and column of the caret")
+    }
+}
+
 private struct EditorTab: View {
-    @Bindable var buffer: EditorBuffer
+    let buffer: EditorBuffer
     let isActive: Bool
     let select: () -> Void
     let close: () -> Void
@@ -265,7 +320,7 @@ private struct EditorTab: View {
     var body: some View {
         HStack(spacing: 5) {
             Text(buffer.name)
-                .font(.system(size: 11))
+                .font(Theme.paneHeaderFont)
                 .lineLimit(1)
             Group {
                 if hovering {
@@ -274,7 +329,7 @@ private struct EditorTab: View {
                     }
                     .buttonStyle(.plain)
                 } else if buffer.isDirty {
-                    Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                    Circle().fill(Theme.accent).frame(width: 6, height: 6)
                 } else {
                     Color.clear.frame(width: 6, height: 6)
                 }
@@ -282,11 +337,12 @@ private struct EditorTab: View {
             .frame(width: 12)
         }
         .padding(.horizontal, 10)
-        .frame(height: 30)
-        .background(isActive ? Color(nsColor: .textBackgroundColor) : Color.clear)
+        .frame(height: Theme.paneHeaderHeight)
+        .background(isActive ? Theme.editorBackground : Color.clear)
+        .foregroundStyle(isActive ? .primary : .secondary)
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(isActive ? Color.accentColor : .clear)
+                .fill(isActive ? Theme.accent : .clear)
                 .frame(height: 2)
         }
         .contentShape(Rectangle())
@@ -319,21 +375,23 @@ struct TerminalPanel: View {
                 }
             }
         }
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(Theme.editorBackground)
     }
 
     private var header: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
+                HStack(spacing: 0) {
                     ForEach(code.terminals) { terminal in
                         TerminalTab(terminal: terminal,
                                     isActive: terminal.id == code.activeTerminalID,
-                                    select: { code.activeTerminalID = terminal.id },
+                                    select: {
+                                        terminal.wantsFocus = true
+                                        code.activeTerminalID = terminal.id
+                                    },
                                     close: { code.closeTerminal(terminal.id) })
                     }
                 }
-                .padding(.horizontal, 6)
             }
             Spacer(minLength: 0)
             Button { code.newTerminal() } label: { Image(systemName: "plus") }
@@ -347,38 +405,54 @@ struct TerminalPanel: View {
                 .buttonStyle(.plain)
                 .help("Hide the terminal")
         }
-        .font(.system(size: 11))
+        .font(Theme.paneHeaderFont)
         .foregroundStyle(.secondary)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.trailing, 10)
+        .frame(height: Theme.paneHeaderHeight)
         .background(.bar)
     }
 }
 
+/// A terminal tab, styled like the editor's: an accent underline when active, × on hover.
 private struct TerminalTab: View {
     let terminal: TerminalSession
     let isActive: Bool
     let select: () -> Void
     let close: () -> Void
+    @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 5) {
             Image(systemName: terminal.isRunning ? "apple.terminal.fill" : "apple.terminal")
                 .font(.system(size: 9))
             Text(terminal.title)
-                .font(.system(size: 11))
+                .font(Theme.paneHeaderFont)
                 .lineLimit(1)
-            Button(action: close) {
-                Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+            Group {
+                if hovering {
+                    Button(action: close) {
+                        Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Close this terminal")
+                } else {
+                    Color.clear.frame(width: 6, height: 6)
+                }
             }
-            .buttonStyle(.plain)
+            .frame(width: 12)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(isActive ? Theme.surfaceStrong : .clear, in: RoundedRectangle(cornerRadius: 5))
+        .padding(.horizontal, 10)
+        .frame(height: Theme.paneHeaderHeight)
+        .background(isActive ? Theme.editorBackground : Color.clear)
         .foregroundStyle(isActive ? .primary : .secondary)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(isActive ? Theme.accent : .clear)
+                .frame(height: 2)
+        }
         .contentShape(Rectangle())
         .onTapGesture(perform: select)
+        .onHover { hovering = $0 }
         .help(terminal.cwd.path)
     }
 }
