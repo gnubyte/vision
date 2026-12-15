@@ -33,6 +33,10 @@ struct TranscriptFollow: Equatable {
         case userScrollEnded(Position)
         /// The content grew or shrank: a streamed chunk, a new row, a row folding, the window resizing.
         case contentChanged
+        /// Content grew by itself right after the person clicked in the transcript (they opened a tool card's output,
+        /// expanded a group): what they opened is what they want to read, so it stays where it is instead of the end
+        /// jumping up past it. If it pushed the end out of reach that's a break-away, as if they had scrolled.
+        case userExpanded(Position)
         /// We scrolled the transcript ourselves.
         case programmaticScroll
         /// The person sent a message (or steered the running turn).
@@ -81,6 +85,11 @@ struct TranscriptFollow: Equatable {
             return following
         case .contentChanged:
             return following && gesture == nil
+        case .userExpanded(let position):
+            following = position.distanceFromBottom <= Self.threshold
+            // The click's gesture (if still open) is measured from here, by the rule for the state it left us in.
+            if gesture != nil { gesture = Gesture(start: position, wasFollowing: following) }
+            return false
         case .programmaticScroll:
             return false
         case .userSent, .jumpRequested, .chatSwitched, .appeared:

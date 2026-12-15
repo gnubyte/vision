@@ -174,6 +174,26 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertFalse(TranscriptFollow.isAutomaticPrompt("round 2 please"))
     }
 
+    func testOpeningSomethingNearTheEndKeepsItInPlaceAndBreaksAway() {
+        var follow = TranscriptFollow()
+        // A click starts a gesture at the end; the tool card it opened pushes the end 600pt down.
+        follow.handle(.userScrollBegan(at(0)))
+        XCTAssertFalse(follow.handle(.userExpanded(at(600, height: 2_600))))
+        XCTAssertFalse(follow.following)
+        // The click's gesture ending where it is doesn't snap back to the end.
+        XCTAssertFalse(follow.handle(.userScrollEnded(at(600, height: 2_600))))
+        XCTAssertFalse(follow.following)
+        // More output after that leaves the reader where they are.
+        XCTAssertFalse(follow.handle(.contentChanged))
+    }
+
+    func testASmallExpansionNearTheEndKeepsFollowingWithoutAJump() {
+        var follow = TranscriptFollow()
+        XCTAssertFalse(follow.handle(.userExpanded(at(30))))
+        XCTAssertTrue(follow.following)
+        XCTAssertTrue(follow.handle(.contentChanged))
+    }
+
     func testAStrayEndChangesNothing() {
         var follow = TranscriptFollow()
         XCTAssertFalse(follow.handle(.userScrollEnded(at(900))))

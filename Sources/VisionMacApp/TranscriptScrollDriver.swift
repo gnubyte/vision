@@ -46,6 +46,13 @@ final class TranscriptScrollDriver {
     /// The mouse went down inside the transcript (a text selection dragged past its edge, the scroller's track):
     /// the person's scroll lasts while the button is held.
     private var mouseGesture = false
+    /// When the mouse last went down in the transcript, and how tall the content was then: growth soon after is
+    /// something the person opened (`TranscriptFollow.Event.userExpanded`), not new output.
+    private var clickAt: CFTimeInterval = 0
+    private var heightAtClick: CGFloat = 0
+    private var expansionHandled = true
+    /// How soon after a click growth still counts as the click's doing.
+    static let expansionWindow: CFTimeInterval = 1.0
     /// A pin turned away by `maxPinsPerSecond`, to try once the second has passed (so the end is never left behind).
     private var throttledRetryScheduled = false
     /// Recent pin times: a guard against a layout that never settles (each pin changing the height again).
@@ -165,6 +172,7 @@ final class TranscriptScrollDriver {
         documentView = nil
         liveScrolling = false
         mouseGesture = false
+        expansionHandled = true
         quietDeadline = 0
         quietGeneration += 1
     }
@@ -243,6 +251,9 @@ final class TranscriptScrollDriver {
             guard scroll.visibleRect.contains(point) else { return }
             // Ends once the button is up (a drag's own tracking loop never shows us the mouse-up).
             mouseGesture = true
+            clickAt = CACurrentMediaTime()
+            heightAtClick = documentView?.frame.height ?? 0
+            expansionHandled = false
             quiet = Self.quietInterval
         default:
             return
@@ -291,6 +302,14 @@ final class TranscriptScrollDriver {
         if let scroll = scrollView, scroll.documentView !== documentView {
             // SwiftUI put a new document view in: watch that one instead.
             attach(scroll)
+            return
+        }
+        // A jump in height (a card opening, not a streamed chunk) right after a click in the transcript: theirs.
+        if !expansionHandled, CACurrentMediaTime() - clickAt < Self.expansionWindow,
+           let doc = documentView, doc.frame.height - heightAtClick >= TranscriptFollow.threshold,
+           let position = position() {
+            expansionHandled = true
+            send(.userExpanded(position))
             return
         }
         send(.contentChanged)
