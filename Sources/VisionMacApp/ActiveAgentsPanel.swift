@@ -127,10 +127,12 @@ struct ActiveAgentsPanel: View {
     }
 }
 
-/// One working agent: what it is, on which model, what it is doing, for how long; click opens its chat.
-private struct ActiveAgentRow: View {
+/// One working agent: what it is, on which model, what it is doing, for how long; click opens its chat. (The
+/// menu-bar launcher lists the same rows, bringing the window forward with `onOpen`.)
+struct ActiveAgentRow: View {
     @Environment(AppModel.self) private var model
     let agent: ActiveAgent
+    var onOpen: (() -> Void)?
     @State private var hovering = false
 
     var body: some View {
@@ -173,7 +175,10 @@ private struct ActiveAgentRow: View {
         .padding(.vertical, 3)
         .background(hovering ? Color.primary.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 6))
         .contentShape(Rectangle())
-        .onTapGesture { model.reveal(agent) }
+        .onTapGesture {
+            model.reveal(agent)
+            onOpen?()
+        }
         .onHover { hovering = $0 }
         .help(tooltip)
     }

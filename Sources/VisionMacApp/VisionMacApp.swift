@@ -18,11 +18,18 @@ enum VisionLauncher {
 }
 
 struct VisionMacApp: App {
-    @State private var model = AppModel()
+    @State private var model: AppModel
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
+    init() {
+        let model = AppModel()
+        _model = State(initialValue: model)
+        // Siri, Shortcuts, vision:// links and the menu-bar launcher reach the model through here.
+        AgentLauncher.attach(model)
+    }
+
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: MainWindow.id) {
             RootView()
                 .environment(model)
                 // The warm accent (Theme) on buttons, toggles and selections.
@@ -42,14 +49,15 @@ struct VisionMacApp: App {
 
         // The daemon's handle: even with no window open (the queue,
         // automations, background agents and the API server keep working),
-        // this menu shows state and brings the window back.
+        // the launcher starts agents, shows what's working and brings the window back.
         MenuBarExtra {
-            MenuBarExtraContent()
+            TrayLauncherView()
                 .environment(model)
+                .tint(Theme.accent)
         } label: {
-            Image(systemName: model.anythingRunning ? "brain.fill" : "brain")
+            TrayIcon(running: model.anythingRunning)
         }
-        .menuBarExtraStyle(.menu)
+        .menuBarExtraStyle(.window)
     }
 }
 
@@ -70,10 +78,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     static func openMainWindow() {
-        if let window = NSApp.windows.first(where: { $0.canBecomeKey && !$0.isSheet }) ?? NSApp.windows.first {
-            window.makeKeyAndOrderFront(nil)
-        }
-        NSApp.activate(ignoringOtherApps: true)
+        // The dock's reopen makes a window itself when there is none.
+        MainWindow.open(makingOneIfNeeded: false)
+    }
+
+    /// vision:// links are taken here, before launch finishes, so one that launched the app isn't missed.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        MainActor.assumeIsolated { URLCommandHandler.shared.install() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -107,39 +118,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppTransport.waitForDraftWrites()
         PromptHistoryStore.waitForWrites()
         GoalCheckpointStore.waitForWrites()
-    }
-}
-
-@MainActor
-struct MenuBarExtraContent: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        VStack {
-            Button("Open \(AppIdentity.name)") { AppDelegate.openMainWindow() }
-            Divider()
-            let running = model.transport.runningSessions.count
-            Text(running == 0 ? "No agents running" : running == 1 ? "1 agent running" : "\(running) agents running")
-            let queue = model.transport.queue.stats()
-            Text("Queue: \(queue.queued) waiting · \(queue.completed) done")
-                .disabled(true)
-            if model.apiServerRunning {
-                Text("API server :\(model.apiServerPort ?? model.config.apiServerPort)")
-                    .disabled(true)
-            }
-            Divider()
-            if model.transport.queueRunningNow {
-                Button("Stop Task Queue") { model.transport.stopQueue() }
-            } else if queue.queued > 0 {
-                Button("Start Task Queue") { model.transport.startQueue() }
-            }
-            if !model.automations.currentStore().automations.filter(\.enabled).isEmpty {
-                Text("\(model.automations.currentStore().automations.filter(\.enabled).count) automations scheduled")
-                    .disabled(true)
-            }
-            Divider()
-            Button("Quit \(AppIdentity.name)") { NSApp.terminate(nil) }
-        }
     }
 }
 

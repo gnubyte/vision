@@ -922,9 +922,53 @@ the model in the app and the next request follows. The socket is bound to loopba
 ## Daemon mode
 
 Closing the window doesn't quit the app: the task queue, automations, background agents, and the
-API server keep working (Settings ▸ General can turn this off). A brain icon in the menu bar shows
-what's running and brings the window back; so does clicking the dock icon. Unsent prompts are
-drafted to disk every couple of seconds, so even a force-quit loses nothing typed.
+API server keep working (Settings ▸ General can turn this off). The brain in the menu bar (filled while
+anything works) opens the launcher below and brings the window back; so does clicking the dock icon.
+Unsent prompts are drafted to disk every couple of seconds, so even a force-quit loses nothing typed.
+
+### The menu-bar launcher
+
+Click the brain for a small panel: type a task and **Return** starts an agent, **⌘Return** starts it as a
+`/goal`. It runs in its own new chat, in the background — the window stays where it was, and nothing comes
+forward. Pick **Chat**, **Code** or **Agent** and one of the recent projects (it opens on the window's mode and
+project; **No project** is a plain chat). Under it are the agents working now — the same rows as the sidebar's
+Active Agents, a click opens the chat, the stop button stops it, Stop All stops everything — then the task
+queue with Start or Stop, and Open Vision, Settings and Quit. When dictation is set up, a mic in the prompt
+field types for you. Closed, the panel does nothing: the list only follows the chats while it is open.
+
+### Siri and Shortcuts
+
+Vision's actions are in Shortcuts and Spotlight, and Siri knows them without any setup: "Start an agent in
+Vision", "Start an agent on *website* in Vision", "Run a goal in Vision", "What is Vision working on",
+"Stop all agents in Vision", "Show Vision". **Start Agent** asks for the task and takes an optional project
+(one of the recent ones) and mode; it starts the agent in the background and answers "Started ‘fix the
+tests’ on vision in Vision." **Run Goal** does the same as a `/goal`. **Show Active Agents** says what is
+working, **Stop All Agents** stops it, **Open Vision** brings the window back. Vision opens to answer if it
+isn't running.
+
+An agent started this way only gets its prompt: everything it then does goes through the permission preset
+new chats start with, just as if you had typed it. A slash command other than `/goal` isn't accepted from
+outside, and a project has to be one of the recent ones.
+
+Siri and Shortcuts find these actions through `Metadata.appintents` in the app's Resources. Xcode makes it;
+SwiftPM doesn't, so `bundle.sh` does: it collects the constant values the compiler writes for the intents
+(Swift Build, SwiftPM's default build system, writes them anyway; with the native one it asks with
+`-emit-const-values`) and runs Xcode's `appintentsmetadataprocessor`. It checks the result lists the actions,
+and only warns if Xcode's tool isn't there — the app then works without the Siri actions.
+
+**vision:// links** work whatever happens to the metadata, from a Shortcuts **Open URL** action (so "Hey Siri,
+*that shortcut's name*"), a script, or a link:
+
+```
+vision://agent?prompt=fix%20the%20tests&project=vision&mode=code    start an agent (mode: chat, code, agent)
+vision://goal?text=ship%20the%20release&project=website              start a /goal
+vision://agents                                                      the window, with Active Agents unfolded
+vision://                                                            the window
+```
+
+`project` is a recent project's folder name or path; without one, code mode uses the open project. Links
+from Shortcuts and Siri start straight away; any other app — a browser, where a web page could open one —
+gets a confirmation showing the task and where it would run.
 
 ## Guardian
 
@@ -1109,6 +1153,10 @@ VisionHarnessCore/         the harness. No AppKit, no SwiftUI — headlessly tes
 
 VisionMacApp/              SwiftUI
   VisionMacApp.swift       @main, menus, the daemon (window-close stays up), menu-bar brain
+  TrayLauncher.swift       the menu-bar launcher: start an agent or a /goal, the active agents, the queue
+  SiriIntents.swift        Siri and Shortcuts: Start Agent, Run Goal, Show Active Agents, Stop All, Open
+  URLCommands.swift        vision:// links, checked; who may start an agent without a confirmation
+  AgentLauncher.swift      the one way in for all three: a new chat in the background, sent its prompt
   AppModel.swift           project + extra folders, modes, the automation tick, the API server
   AppTransport.swift       engine per session, events → timeline, git sync, drafts, auto-naming
   GuardianService.swift    Guardian sign-in → ordinary routes (token in the Keychain)
