@@ -475,6 +475,9 @@ public final class SessionVM: Identifiable {
         if let streamingID,
            let index = entries.lastIndex(where: { $0.id == streamingID }),
            case .message(var body) = entries[index].kind, body.role == .assistant {
+            // Let go of the row's copy of the text first, so `+=` appends in place instead of copying the whole
+            // reply on every chunk.
+            entries[index].kind = .todos([])
             body.text += chunk
             entries[index].kind = .message(body)
             touchWhileStreaming()
