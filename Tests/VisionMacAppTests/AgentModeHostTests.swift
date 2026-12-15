@@ -302,6 +302,7 @@ final class AgentModeHostTests: XCTestCase {
         transport.archiveSession(id, reason: "Done")
         XCTAssertFalse(transport.sessions.contains { $0.id == id })
         XCTAssertEqual(transport.archive.chats.first?.id, id)
+        await transport.archive.pendingWrite?.value
         XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("support/archive/\(id).md").path))
 
         transport.restoreArchived(id)

@@ -40,6 +40,17 @@ public final class ChatArchive {
         var items: [Item]
     }
 
+    /// Just what the index needs from a chat file: the session row and when its rows happened — not the message
+    /// text and tool output, so building the index at launch doesn't decode the whole archive.
+    private struct Header: Decodable {
+        struct Item: Decodable { var at: Date? }
+        var session: LogSession
+        var items: [Item]?
+    }
+
+    /// The Markdown copy of the chat archived last, still being written (tests wait on it).
+    @ObservationIgnored private(set) var pendingWrite: Task<Void, Never>?
+
     init(directory: URL) {
         self.directory = directory
         try? FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
@@ -59,21 +70,24 @@ public final class ChatArchive {
         let urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         return urls.filter { $0.pathExtension == "json" }.compactMap { url -> ArchivedChat? in
             guard let data = try? Data(contentsOf: url),
-                  let file = try? JSONDecoder().decode(File.self, from: data) else { return nil }
-            return Self.row(file, url: url)
+                  let header = try? JSONDecoder().decode(Header.self, from: data) else { return nil }
+            return Self.row(header.session, firstAt: header.items?.first?.at, url: url)
         }
         .sorted { $0.archivedAt > $1.archivedAt }
     }
 
     nonisolated private static func row(_ file: File, url: URL) -> ArchivedChat {
-        let session = file.session
+        row(file.session, firstAt: file.items.first?.at, url: url)
+    }
+
+    nonisolated private static func row(_ session: LogSession, firstAt: Date?, url: URL) -> ArchivedChat {
         let projectPath = session.worktree?.repoPath ?? session.cwd
         return ArchivedChat(id: session.id, title: session.title,
                             project: projectPath.map { URL(fileURLWithPath: $0).lastPathComponent },
                             branch: session.worktree?.branch, reason: session.archiveReason,
                             archivedAt: session.archivedAt ?? session.updatedAt,
                             updatedAt: session.updatedAt,
-                            startedAt: TranscriptStamp.known(session.startedAt ?? file.items.first?.at), file: url)
+                            startedAt: TranscriptStamp.known(session.startedAt ?? firstAt), file: url)
     }
 
     func archive(_ id: String, from log: ConversationLog, reason: String) {
@@ -81,20 +95,39 @@ public final class ChatArchive {
             $0.archivedAt = .now
             $0.archiveReason = reason
         }
+        // (When the session row has no start time, the file's first row gives it once the file is read back below.)
+        let session = log.session(id)
         guard let source = log.releaseForArchive(id) else { return }
         let target = directory.appendingPathComponent(source.lastPathComponent)
         let fm = FileManager.default
         do {
             try? fm.removeItem(at: target)
             try fm.moveItem(at: source, to: target)
-            if let data = try? Data(contentsOf: target), let file = try? JSONDecoder().decode(File.self, from: data) {
-                try? Self.markdown(file).write(to: target.deletingPathExtension().appendingPathExtension("md"),
-                                               atomically: true, encoding: .utf8)
-                chats.insert(Self.row(file, url: target), at: 0)
-            }
         } catch {
             // The file stays with the live chats, so nothing is lost; it comes back next launch.
             _ = log.adopt(fileAt: source)
+            return
+        }
+        // The row goes in now, from the session the log held; the file is read back and its Markdown copy written
+        // off the main thread.
+        if let session { chats.insert(Self.row(session, firstAt: nil, url: target), at: 0) }
+        let previous = pendingWrite
+        pendingWrite = Task.detached(priority: .utility) { [weak self] in
+            await previous?.value
+            guard let data = try? Data(contentsOf: target), let file = try? JSONDecoder().decode(File.self, from: data) else { return }
+            let copy = target.deletingPathExtension().appendingPathExtension("md")
+            try? Self.markdown(file).write(to: copy, atomically: true, encoding: .utf8)
+            // Restored or deleted while the copy was being written: it goes too.
+            if !FileManager.default.fileExists(atPath: target.path) { try? FileManager.default.removeItem(at: copy) }
+            let row = Self.row(file, url: target)
+            await MainActor.run {
+                guard let self else { return }
+                if let index = self.chats.firstIndex(where: { $0.id == row.id }) {
+                    if self.chats[index] != row { self.chats[index] = row }
+                } else if session == nil {
+                    self.chats.insert(row, at: 0)
+                }
+            }
         }
     }
 
@@ -129,6 +162,7 @@ public final class ChatArchive {
     }
 
     private func removeFiles(_ id: String) {
+        Self.textCache.forget(directory.appendingPathComponent("\(id).json"))
         let fm = FileManager.default
         try? fm.removeItem(at: directory.appendingPathComponent("\(id).json"))
         try? fm.removeItem(at: directory.appendingPathComponent("\(id).md"))
@@ -142,12 +176,49 @@ public final class ChatArchive {
         return markdown(file)
     }
 
-    /// Chats whose title or text contains every word of `query`.
+    /// Chats whose title or text contains every word of `query`. Stops early (with what it has) when the calling
+    /// task is cancelled; a chat's text is read and lowercased once, then kept for later searches.
     nonisolated static func search(_ query: String, in chats: [ArchivedChat]) -> [ArchivedChat] {
-        chats.filter { chat in
-            if ModelSearch.matches(query: query, fields: [chat.title, chat.project ?? "", chat.branch ?? ""]) { return true }
-            guard let data = try? Data(contentsOf: chat.file), let file = try? JSONDecoder().decode(File.self, from: data) else { return false }
-            return ModelSearch.matches(query: query, fields: file.items.compactMap(\.text))
+        let words = query.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        var found: [ArchivedChat] = []
+        for chat in chats {
+            if Task.isCancelled { break }
+            if ModelSearch.matches(query: query, fields: [chat.title, chat.project ?? "", chat.branch ?? ""]) {
+                found.append(chat)
+                continue
+            }
+            guard !words.isEmpty, let text = textCache.text(for: chat.file, read: { url in
+                guard let data = try? Data(contentsOf: url), let file = try? JSONDecoder().decode(File.self, from: data) else { return nil }
+                return file.items.compactMap(\.text).joined(separator: " ").lowercased()
+            }) else { continue }
+            if words.allSatisfy({ text.contains($0) }) { found.append(chat) }
+        }
+        return found
+    }
+
+    /// The same, off the main thread; cancelling the calling task stops the search.
+    nonisolated static func matching(_ query: String, in chats: [ArchivedChat]) async -> [ArchivedChat] {
+        let task = Task.detached(priority: .userInitiated) { search(query, in: chats) }
+        return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
+    /// Archived chats' lowercased message text by file, filled by searches. An archived file doesn't change; a
+    /// restored or deleted one drops out.
+    nonisolated private static let textCache = TextCache()
+
+    private final class TextCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var texts: [URL: String] = [:]
+
+        func text(for url: URL, read: (URL) -> String?) -> String? {
+            if let cached = lock.withLock({ texts[url] }) { return cached }
+            guard let text = read(url) else { return nil }
+            lock.withLock { texts[url] = text }
+            return text
+        }
+
+        func forget(_ url: URL) {
+            lock.withLock { texts[url] = nil }
         }
     }
 
