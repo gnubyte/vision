@@ -13,7 +13,20 @@ struct ActiveAgentsPanel: View {
     var body: some View {
         let agents = registry.agents
         VStack(spacing: 0) {
-            header(count: agents.count)
+            HStack(spacing: 2) {
+                header(count: agents.count)
+                // Folded, Stop All stays one click away, as the running bar this list replaced had it.
+                if collapsed, !agents.isEmpty {
+                    Button { model.stopAll() } label: {
+                        Image(systemName: "stop.circle.fill").font(.system(size: 12))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.errorTint)
+                    .help("Stop every agent, the queue included (⇧⌘.)")
+                    .accessibilityLabel("Stop all agents")
+                    .padding(.trailing, 6)
+                }
+            }
             if !collapsed {
                 list(agents)
                     .transition(.opacity)

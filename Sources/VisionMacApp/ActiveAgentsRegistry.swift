@@ -24,7 +24,10 @@ final class ActiveAgentsRegistry {
     /// When each running chat was first seen running: the elapsed clock for a turn that doesn't say when it began.
     @ObservationIgnored private var runningSince: [String: Date] = [:]
     @ObservationIgnored private var pending: Task<Void, Never>?
-    @ObservationIgnored private var lastRefresh = Date.distantPast
+    /// System uptime at the last refresh: a monotonic clock, so a wall clock set back can't stall the refreshes.
+    @ObservationIgnored private var lastRefresh: TimeInterval = -.infinity
+    /// When this registry began watching: a chat already running then may have started any time before.
+    @ObservationIgnored private var watchingSince = Date.distantPast
     /// Bumped by `stop()`, so a change notice from before it can't restart the refreshes.
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var isRunning = false
@@ -35,6 +38,7 @@ final class ActiveAgentsRegistry {
         guard !isRunning else { return }
         isRunning = true
         generation += 1
+        watchingSince = Date()
         refresh()
     }
 
@@ -48,13 +52,15 @@ final class ActiveAgentsRegistry {
     /// Read the chats now (and track them for the next change).
     func refresh() {
         guard isRunning, let transport else { return }
-        lastRefresh = Date()
+        lastRefresh = ProcessInfo.processInfo.systemUptime
         let generation = generation
         let sources = withObservationTracking {
             Self.sources(sessions: transport.sessions,
                          queueTask: { transport.queue.runningTask },
                          model: { transport.modelInUse(for: $0) },
-                         runningSince: trackRunning)
+                         runningSince: trackRunning,
+                         watchingSince: watchingSince,
+                         slack: minimumInterval + 2)
         } onChange: { [weak self] in
             Task { @MainActor in self?.changed(generation: generation) }
         }
@@ -66,7 +72,8 @@ final class ActiveAgentsRegistry {
     /// after the last one, and only once however many changes arrive meanwhile.
     private func changed(generation: Int) {
         guard isRunning, generation == self.generation, pending == nil else { return }
-        let wait = max(0.05, minimumInterval - Date().timeIntervalSince(lastRefresh))
+        let sinceLast = ProcessInfo.processInfo.systemUptime - lastRefresh
+        let wait = min(minimumInterval, max(0.05, minimumInterval - sinceLast))
         pending = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
@@ -92,7 +99,8 @@ final class ActiveAgentsRegistry {
     /// Each chat as `ActiveAgents` sees it. Reads as little as it can: an idle chat costs three properties, and the
     /// queue is only looked at once a chat is running.
     static func sources(sessions: [SessionVM], queueTask: () -> QueueTask?, model: (String) -> String?,
-                        runningSince: (String, Bool) -> Date?) -> [ActiveAgentSource] {
+                        runningSince: (String, Bool) -> Date?, watchingSince: Date = .distantPast,
+                        slack: TimeInterval = 3) -> [ActiveAgentSource] {
         var queue: QueueTask??
         var sources: [ActiveAgentSource] = []
         for vm in sessions {
@@ -106,7 +114,15 @@ final class ActiveAgentsRegistry {
             if running {
                 if queue == nil { queue = .some(queueTask()) }
                 let waiting = !vm.pendingGates.isEmpty
-                let phase = vm.turnPhase.flatMap { $0.phase == .results ? nil : $0 }
+                // A turn that was stopped keeps its phases (they close out only when a turn completes), and some
+                // runs — `/compact`, `/skill new` — begin no phases of their own: a phase that started well before
+                // this run was seen starting is the last turn's, not this one's.
+                let phase = vm.turnPhase.flatMap { state -> TurnPhaseState? in
+                    guard state.phase != .results else { return nil }
+                    if let since, since > watchingSince.addingTimeInterval(slack),
+                       let start = state.startedAt, start < since.addingTimeInterval(-slack) { return nil }
+                    return state
+                }
                 source.startedAt = vm.goal?.started ?? phase?.startedAt ?? since
                 source.phase = ActiveAgents.phase(waitingForPermission: waiting, stopping: vm.stopping,
                                                   retryAttempt: vm.retry?.attempt, activity: vm.activity,

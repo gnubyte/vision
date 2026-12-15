@@ -56,6 +56,32 @@ final class ActiveAgentsRegistryTests: XCTestCase {
         XCTAssertEqual(result[1].phase, "Goal round 2")
     }
 
+    /// A stopped turn keeps its phases; a later run that begins none (`/compact`) must not take its clock.
+    func testAStaleTurnPhaseDoesNotSetTheClock() {
+        let vm = SessionVM(id: "c", title: "Chat", cwd: nil)
+        vm.running = true
+        vm.turnPlanned = true
+        let seen = Date(timeIntervalSince1970: 10_000)
+        let watching = Date(timeIntervalSince1970: 1_000)
+        func run(phaseStart: Date) -> ActiveAgentSource {
+            var state = TurnPhaseState()
+            state.beginPlanning(prompt: "p", kind: .openEnded, scope: 1, at: phaseStart)
+            vm.turnPhase = state
+            return ActiveAgentsRegistry.sources(sessions: [vm], queueTask: { nil }, model: { _ in nil },
+                                                runningSince: { _, _ in seen }, watchingSince: watching)[0]
+        }
+        let stale = run(phaseStart: Date(timeIntervalSince1970: 100))
+        XCTAssertEqual(stale.startedAt, seen, "the last turn's phase start is not this run's")
+        XCTAssertEqual(stale.phase, "Working", "nor is its phase")
+        let fresh = run(phaseStart: seen.addingTimeInterval(-1))
+        XCTAssertEqual(fresh.startedAt, seen.addingTimeInterval(-1), "this turn's phases give its real start")
+        XCTAssertEqual(fresh.phase, "Planning")
+        // Already running when the registry began watching: any earlier start may be this turn's.
+        let early = ActiveAgentsRegistry.sources(sessions: [vm], queueTask: { nil }, model: { _ in nil },
+                                                 runningSince: { _, _ in watching }, watchingSince: watching)[0]
+        XCTAssertEqual(early.startedAt, seen.addingTimeInterval(-1))
+    }
+
     func testQueueTaskAndAutomationRunsAreRecognised() {
         let queued = SessionVM(id: "q", title: "Task", cwd: nil)
         queued.running = true

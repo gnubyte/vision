@@ -650,7 +650,8 @@ listed after that chat's own turn ends. Each row has its title, the model (a sub
 what it is doing ("Execution · Running bash", "Waiting for your permission") and how long it has been at it.
 Click a row to open its chat, switching to Chat, Code or Agent mode if it lives there; a subagent opens the chat
 that started it. The stop button stops a chat's turn, a background agent on its own, or the task queue (its task
-goes back in line); a foreground subagent stops with its chat. **Stop All** is at the bottom. The list reads what
+goes back in line); a foreground subagent stops with its chat. **Stop All** is at the bottom (folded, a stop beside
+the button does the same). The list reads what
 the chats already track and refreshes at most about once a second, so a streaming answer doesn't redraw the
 sidebar on every token (`ActiveAgents` in the core, `ActiveAgentsRegistry` in the app).
 
