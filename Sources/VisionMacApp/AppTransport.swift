@@ -357,6 +357,14 @@ public final class AppTransport {
 
     public var runningSessions: [SessionVM] { sessions.filter(\.running) }
 
+    /// Newest activity first. Assigns only when the order really changes: every view that reads `sessions` (the
+    /// sidebar, the toolbar, the menus) redraws on an assignment, and a turn ending in a chat already on top
+    /// changes nothing.
+    func resortSessions() {
+        let sorted = sessions.sorted { $0.updatedAt > $1.updatedAt }
+        if !sorted.elementsEqual(sessions, by: ===) { sessions = sorted }
+    }
+
     /// Steps one turn of a chat may take before it pauses for the user ("continue"). Work on the screen costs two
     /// steps an action — act, then look — so the engine's own default of 30 paused a GUI task after about a dozen
     /// clicks, which read as the model giving up. A run that goes in circles is still caught by the repeated-failure
@@ -914,7 +922,7 @@ public final class AppTransport {
         if let taskID, queueActiveTaskID == taskID { queueActiveTaskID = nil }
         log.touch(vm.id)
         vm.updatedAt = .now
-        sessions.sort { $0.updatedAt > $1.updatedAt }
+        resortSessions()
         if let taskID, queue.task(taskID)?.status == .running {
             queue.markStopped(taskID)
         }
@@ -1042,7 +1050,7 @@ public final class AppTransport {
             return vm
         }
         sessions = stored + sessions
-        sessions.sort { $0.updatedAt > $1.updatedAt }
+        resortSessions()
         if selectedID == nil { selectedID = sessions.first(where: { !$0.isAgent })?.id }
         if let selected { hydrate(selected) }
     }
@@ -1071,7 +1079,7 @@ public final class AppTransport {
         let replayed = Self.replayEntries(log.loadItems(vm.id))
         guard !replayed.isEmpty else { return }
         vm.entries.append(contentsOf: replayed)
-        if replayed.contains(where: { $0.message != nil }) { vm.updatedAt = .now }
+        // (Opening a chat is not activity: it keeps its date, and its place in the list.)
         vm.rebuildFileEdits()
         showKeptAttachments(in: vm)
     }
@@ -1815,14 +1823,14 @@ public final class AppTransport {
         case .queue:
             if queueRunningNow {
                 let s = queue.stats()
-                vm.note("Queue is running — \(s.queued) waiting, \(s.completed) done so far. ⌘⇧Q shows the panel; Stop there (or ⌘.) halts it.")
+                vm.note("Queue is running — \(s.queued) waiting, \(s.completed) done so far. ⇧⌘U shows the panel; Stop there (or ⌘.) halts it.")
             } else {
                 let s = queue.stats()
                 if s.queued > 0 {
                     vm.note("Starting the queue: \(s.queued) task\(s.queued == 1 ? "" : "s") to go, one at a time, unattended.")
                     startQueue()
                 } else {
-                    vm.note("The queue is empty. Add tasks from the Task Queue panel (⌘⇧Q), then press Start — or /queue again.")
+                    vm.note("The queue is empty. Add tasks from the Task Queue panel (⇧⌘U), then press Start — or /queue again.")
                 }
             }
 
@@ -2275,7 +2283,7 @@ public final class AppTransport {
             runTasks[sessionID] = nil
             log.touch(sessionID)
             vm.updatedAt = .now
-            sessions.sort { $0.updatedAt > $1.updatedAt }
+            resortSessions()
             if vm.worktree != nil {
                 Task { [weak self] in await self?.refreshWorktreeStatus(vm) }
             }
@@ -3673,6 +3681,27 @@ public final class AppTransport {
     /// Anything working — a turn, a queue task, or a background agent.
     public var anythingRunning: Bool {
         !runningSessions.isEmpty || sessions.contains { !$0.runningBackgroundJobs.isEmpty }
+    }
+
+    /// `anythingRunning`, kept: it changes only when the answer flips. The menu-bar icon and the menus read this,
+    /// so a background agent's job list updating doesn't rebuild the menu bar (or the app's scene) each time.
+    /// Follows a moment after the change (one main-actor hop); code that needs the answer right now reads
+    /// `anythingRunning`.
+    public private(set) var anyWorkRunning = false
+    @ObservationIgnored private var watchingWork = false
+
+    /// Start keeping `anyWorkRunning` (once; the app model does this at launch).
+    public func watchAnyWorkRunning() {
+        guard !watchingWork else { return }
+        watchingWork = true
+        trackAnyWorkRunning()
+    }
+
+    private func trackAnyWorkRunning() {
+        let now = withObservationTracking { anythingRunning } onChange: { [weak self] in
+            Task { @MainActor [weak self] in self?.trackAnyWorkRunning() }
+        }
+        if anyWorkRunning != now { anyWorkRunning = now }
     }
 
     /// The model a chat is running on: a retry's backup, else what its engine was built with, else (no engine

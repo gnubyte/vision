@@ -196,6 +196,8 @@ final class AppModel {
         transport.modelServerDescribe = { request in spark.describe(request) }
         transport.modelServerPerform = { request in await spark.perform(request) }
         spark.startMonitoring()
+        // The menu-bar icon and the menus follow whether anything works, not every change behind it.
+        transport.watchAnyWorkRunning()
 
         // The agent's scheduling tools work on the same store as the calendar.
         transport.scheduleFromAgent = { [weak self] automation in self?.saveAutomation(automation) }
