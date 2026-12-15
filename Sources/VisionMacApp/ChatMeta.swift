@@ -6,22 +6,48 @@ import VisionHarnessCore
 
 /// When a prompt was sent or a reply came, in the user's own time zone ("Dec 15, 2:41 PM"); the full date and time,
 /// to the second, on hover. Nothing for a row stored without a time.
-struct MessageStamp: View {
+struct MessageStamp: View, Equatable {
     let at: Date
 
     var body: some View {
         if let date = TranscriptStamp.known(at) {
-            Text(TranscriptStamp.short(date))
-                .font(.system(size: 10))
+            let text = StampText.texts(for: date)
+            Text(text.short)
+                .font(Theme.stampFont)
                 .foregroundStyle(.tertiary)
-                .help(TranscriptStamp.full(date))
+                .help(text.full)
+        }
+    }
+}
+
+/// A row's two stamp texts, formatted once per time shown: a transcript draws them for every visible row, and each
+/// one builds a calendar and two format styles. Keyed by the second (the hover text shows seconds) and the current
+/// year (the short form adds the year when it isn't this one).
+enum StampText {
+    struct Key: Hashable, Sendable {
+        let second: Int
+        let year: Int
+    }
+
+    struct Texts: Sendable, Equatable {
+        let short: String
+        let full: String
+    }
+
+    private static let cache = BoundedCache<Key, Texts>(capacity: 2_000)
+
+    static func texts(for date: Date, now: Date = .now) -> Texts {
+        let key = Key(second: Int(date.timeIntervalSince1970.rounded(.down)),
+                      year: Calendar.current.component(.year, from: now))
+        return cache.value(for: key) {
+            Texts(short: TranscriptStamp.short(date, now: now), full: TranscriptStamp.full(date))
         }
     }
 }
 
 /// Under a reply: when it came and, on a turn's last answer, what the turn took — output tokens, decode speed, time
 /// to the first token, and the whole turn's duration.
-struct ReplyFooter: View {
+struct ReplyFooter: View, Equatable {
     let at: Date
     let stats: GenerationStats?
 
@@ -30,11 +56,11 @@ struct ReplyFooter: View {
             MessageStamp(at: at)
             if let stats {
                 if TranscriptStamp.known(at) != nil {
-                    Text("·").font(.system(size: 10)).foregroundStyle(.tertiary)
+                    Text("·").font(Theme.stampFont).foregroundStyle(.tertiary)
                 }
                 Label(stats.summary, systemImage: "gauge.with.dots.needle.67percent")
                     .labelStyle(.titleAndIcon)
-                    .font(.system(size: 10).monospacedDigit())
+                    .font(Theme.stampFont.monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .help(stats.explanation)
             }
@@ -103,7 +129,7 @@ struct ChangedFilesPanel: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "doc.badge.gearshape")
                     .font(.system(size: 14))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(Theme.accent)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Changed Files").font(.headline)
                     Text(session?.title ?? "No chat open")
@@ -273,7 +299,7 @@ private struct OperationBadge: View {
     private var tint: Color {
         switch operation {
         case .created: .green
-        case .modified: .accentColor
+        case .modified: Theme.accent
         case .deleted: .red
         }
     }
@@ -392,7 +418,7 @@ enum ChangedFileDiff {
         }
         if line.hasPrefix("+") { return .green }
         if line.hasPrefix("-") { return .red }
-        if line.hasPrefix("@@") { return .accentColor }
+        if line.hasPrefix("@@") { return Theme.accent }
         return .primary
     }
 }

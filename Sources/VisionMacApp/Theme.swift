@@ -57,6 +57,21 @@ enum Theme {
     static func mono(_ size: CGFloat) -> Font { .system(size: size, design: .monospaced) }
     static var codeFont: Font { .system(.callout, design: .monospaced) }
     static var metaFont: Font { .system(size: 11) }
+    /// 10.5pt: the small print under a bubble or inside a card (a steer's state, a masked chip, a phase's steps).
+    static var captionFont: Font { .system(size: 10.5) }
+    /// 10pt: the time and figures under a message.
+    static var stampFont: Font { .system(size: 10) }
+    /// 9.5pt monospaced: the times beside a phase's steps and evidence.
+    static var microMono: Font { .system(size: 9.5, design: .monospaced) }
+    /// 10pt semibold: small badges (a subagent's type, a phase name).
+    static var badgeFont: Font { .system(size: 10, weight: .semibold) }
+    /// A small glyph beside a row's label (a tool's icon, a card's symbol).
+    static var glyphFont: Font { .system(size: 11) }
+    /// The disclosure chevron on an expandable row.
+    static var chevronFont: Font { .system(size: 9, weight: .semibold) }
+    /// The side of the slot a row's spinner, chevron or status mark sits in: the same whether it spins or not, so
+    /// a row keeps its height when its work finishes.
+    static let statusSlot: CGFloat = 14
 
     // MARK: Tool vocabulary
 
@@ -182,7 +197,7 @@ extension PermissionPreset {
 
     var tint: Color {
         switch self {
-        case .workspaceWrite: .accentColor
+        case .workspaceWrite: Theme.accent
         case .plan: .purple
         case .fullAccess: .red
         }
@@ -225,7 +240,7 @@ extension TodoItem.Status {
     var tint: Color {
         switch self {
         case .pending: .secondary
-        case .inProgress: .accentColor
+        case .inProgress: Theme.accent
         case .completed: .green
         }
     }
@@ -243,7 +258,7 @@ extension FileChange.Kind {
     var tint: Color {
         switch self {
         case .created: .green
-        case .modified: .accentColor
+        case .modified: Theme.accent
         case .deleted: .red
         }
     }
@@ -266,6 +281,42 @@ struct Card<Content: View>: View {
                 RoundedRectangle(cornerRadius: Theme.corner)
                     .strokeBorder(Theme.hairline, lineWidth: 1)
             )
+    }
+}
+
+/// The look every bar above the composer shares (a model switching, the folders and worktree, a goal, subagents,
+/// voice input, the prompt being recalled): one fill, one corner, one hairline, one padding, the meta font. `tint`
+/// colours the fill faintly for a bar that wants attention.
+struct StatusStripStyle: ViewModifier {
+    var tint: Color?
+
+    func body(content: Content) -> some View {
+        content
+            .font(Theme.metaFont)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(tint.map { $0.opacity(0.08) } ?? Theme.surface,
+                        in: RoundedRectangle(cornerRadius: Theme.corner, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.corner, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 1))
+    }
+}
+
+extension View {
+    /// Styled as one of the bars above the composer (see `StatusStripStyle`).
+    func statusStrip(tint: Color? = nil) -> some View {
+        modifier(StatusStripStyle(tint: tint))
+    }
+}
+
+/// A row's small spinner, in the same square a finished row's mark takes (`Theme.statusSlot`). `scaleEffect` would
+/// shrink the drawing but not the space, so a running row stood taller than a finished one and jumped when it ended.
+struct StatusSpinner: View {
+    var body: some View {
+        ProgressView()
+            .controlSize(.mini)
+            .frame(width: Theme.statusSlot, height: Theme.statusSlot)
     }
 }
 
@@ -311,9 +362,7 @@ extension View {
 extension Date {
     /// "14:32" — used for transcript timestamps.
     var clockLabel: String {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f.string(from: self)
+        Self.clockFormatter.string(from: self)
     }
 
     /// "2m ago", "yesterday" — used in the sidebar.
@@ -323,8 +372,19 @@ extension Date {
         if seconds < 3600 { return "\(Int(seconds / 60))m ago" }
         if seconds < 86_400 { return "\(Int(seconds / 3600))h ago" }
         if seconds < 172_800 { return "yesterday" }
+        return Self.dayMonthFormatter.string(from: self)
+    }
+
+    // Made once: a DateFormatter is costly to build, and these labels are drawn for every row of a list.
+    // (DateFormatter is thread-safe for formatting.)
+    private static let clockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+    private static let dayMonthFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "d MMM"
-        return f.string(from: self)
-    }
+        return f
+    }()
 }
