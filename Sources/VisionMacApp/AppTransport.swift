@@ -1059,12 +1059,7 @@ public final class AppTransport {
     /// a long session list stays cheap to open.
     public func hydrate(_ vm: SessionVM) {
         if !vm.loaded {
-            // Anything added while the timeline was unloaded (a notice) goes after it.
-            let added = vm.entries
-            vm.entries = []
-            replayLog(into: vm)
-            vm.entries.append(contentsOf: added)
-            vm.loaded = true
+            finishLoading(vm, replayed: Self.replayEntries(log.loadItems(vm.id)))
         }
         // A hydrated (or evicted) session has no live transcript; rebuild it
         // so a follow-up turn keeps the conversation rather than starting over.
@@ -1073,19 +1068,70 @@ public final class AppTransport {
         }
     }
 
-    private func replayLog(into vm: SessionVM) {
-        // Built aside and added in one change: appending row by row rewrote the observed list (and told every view
-        // watching it) once per row of a long chat.
-        let replayed = Self.replayEntries(log.loadItems(vm.id))
-        guard !replayed.isEmpty else { return }
-        vm.entries.append(contentsOf: replayed)
-        // (Opening a chat is not activity: it keeps its date, and its place in the list.)
-        vm.rebuildFileEdits()
-        showKeptAttachments(in: vm)
+    /// Chats being read in the background right now (see `hydrateAsync`).
+    @ObservationIgnored private var hydrating: Set<String> = []
+    /// A chat file at least this big is read off the main thread; a smaller one is read at once (a few
+    /// milliseconds), so the transcript is there in the same frame as the click.
+    static let backgroundReadThreshold = 192 * 1024
+
+    /// `hydrate`, for a chat the user just opened: a long chat's file is read, decoded and replayed off the main
+    /// thread, and its timeline arrives in one change when ready, so the click (and the other chats streaming)
+    /// never waits on it. Anything that needs the timeline at once — sending, a queue task — still calls
+    /// `hydrate`, and a background read that finds the chat already loaded just steps aside.
+    public func hydrateAsync(_ vm: SessionVM) {
+        guard !vm.loaded, !hydrating.contains(vm.id) else {
+            if vm.loaded { hydrate(vm) }
+            return
+        }
+        let id = vm.id
+        let file = log.storedFile(id)
+        guard log.itemsInMemory(id) == nil, file.size >= Self.backgroundReadThreshold else {
+            hydrate(vm)
+            return
+        }
+        hydrating.insert(id)
+        Task { [weak self] in
+            let read = await Task.detached(priority: .userInitiated) { () -> (rows: [LogItemRow], entries: [ChatEntry], transcript: [LLMMessage])? in
+                guard let rows = ConversationLog.readRows(at: file.url, sessionID: id) else { return nil }
+                let entries = AppTransport.replayEntries(rows)
+                return (rows, entries, AppTransport.replayMessages(entries))
+            }.value
+            guard let self else { return }
+            self.hydrating.remove(id)
+            // Loaded meanwhile (a message sent, a queue task), or deleted: nothing to do.
+            guard !vm.loaded, self.sessions.contains(where: { $0 === vm }) else { return }
+            guard let read, self.log.itemsInMemory(id) == nil else {
+                // Unreadable here, or rows were recorded while it was read: the ordinary way sorts it out.
+                self.hydrate(vm)
+                return
+            }
+            self.log.adoptRead(id, read.rows)
+            let hadAdded = !vm.entries.isEmpty
+            self.finishLoading(vm, replayed: read.entries)
+            if self.transcripts[id] == nil, !vm.entries.isEmpty {
+                self.transcripts[id] = hadAdded ? Self.replayMessages(vm.entries) : read.transcript
+            }
+        }
+    }
+
+    /// Put a replayed timeline in place: as one change, then anything added while the chat was unloaded (a notice)
+    /// after it.
+    private func finishLoading(_ vm: SessionVM, replayed: [ChatEntry]) {
+        let added = vm.entries
+        if !replayed.isEmpty {
+            // Built aside and set in one change: appending row by row rewrote the observed list (and told every view
+            // watching it) once per row of a long chat.
+            vm.entries = replayed
+            // (Opening a chat is not activity: it keeps its date, and its place in the list.)
+            vm.rebuildFileEdits()
+            showKeptAttachments(in: vm)
+            if !added.isEmpty { vm.entries.append(contentsOf: added) }
+        }
+        vm.loaded = true
     }
 
     /// A stored timeline's rows as transcript entries.
-    static func replayEntries(_ rows: [LogItemRow]) -> [ChatEntry] {
+    nonisolated static func replayEntries(_ rows: [LogItemRow]) -> [ChatEntry] {
         var entries: [ChatEntry] = []
         entries.reserveCapacity(rows.count)
         func message(_ role: MessageBody.Role, _ text: String, _ at: Date) {
@@ -1121,7 +1167,7 @@ public final class AppTransport {
     /// Reconstruct a model-facing transcript from a rendered one. Tool calls
     /// are folded into the assistant text: replaying their exact call ids is
     /// not worth persisting, and the model only needs to know what happened.
-    static func replayMessages(_ entries: [ChatEntry]) -> [LLMMessage] {
+    nonisolated static func replayMessages(_ entries: [ChatEntry]) -> [LLMMessage] {
         var out: [LLMMessage] = []
         var pendingTools: [String] = []
 

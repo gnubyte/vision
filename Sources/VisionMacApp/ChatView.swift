@@ -188,7 +188,7 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Theme.rowSpacing) {
-                    if session.entries.isEmpty {
+                    if session.entries.isEmpty, session.loaded {
                         ChatStarterView(session: session) { text in
                             model.send(text, in: session)
                         }

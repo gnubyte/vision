@@ -127,6 +127,76 @@ final class ShellResponsivenessTests: XCTestCase {
         try await waitUntil { !transport.anyWorkRunning }
     }
 
+    // MARK: Opening chats
+
+    /// A chat file big enough to be read in the background.
+    private static func longRows(_ count: Int) -> String {
+        let filler = String(repeating: "x", count: 400)
+        let rows = (0..<count).map { i in
+            #"{"seq":\#(i),"kind":"\#(i % 2 == 0 ? "user" : "assistant")","text":"row \#(i) \#(filler)","isError":false,"at":\#(900 + i)}"#
+        }
+        return "[" + rows.joined(separator: ",") + "]"
+    }
+
+    func testALongChatLoadsInTheBackgroundInOneChange() async throws {
+        let transport = try transport(chats: [("long", 1000, Self.longRows(600))])
+        let vm = try XCTUnwrap(transport.sessions.first { $0.id == "long" })
+        if vm.loaded { vm.entries = []; vm.loaded = false; transport.log.release("long") }   // (selected at launch)
+        XCTAssertGreaterThan(transport.log.storedFile("long").size, AppTransport.backgroundReadThreshold)
+        transport.hydrateAsync(vm)
+        XCTAssertFalse(vm.loaded, "the click doesn't wait for the file")
+        try await waitUntil { vm.loaded }
+        XCTAssertEqual(vm.entries.count, 600)
+        XCTAssertEqual(transport.log.itemsInMemory("long")?.count, 600)
+    }
+
+    func testABackgroundLoadStepsAsideWhenTheChatWasLoadedMeanwhile() async throws {
+        let transport = try transport(chats: [("long", 1000, Self.longRows(600))])
+        let vm = try XCTUnwrap(transport.sessions.first { $0.id == "long" })
+        if vm.loaded { vm.entries = []; vm.loaded = false; transport.log.release("long") }
+        transport.hydrateAsync(vm)
+        transport.hydrate(vm)   // a message sent before the read finished
+        XCTAssertTrue(vm.loaded)
+        vm.note("after")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(vm.entries.count, 601, "nothing replayed twice, nothing added lost")
+    }
+
+    func testASmallChatLoadsAtOnce() throws {
+        let transport = try transport(chats: [("new", 3000, "[]"), ("small", 1000, Self.twoRows)])
+        let vm = try XCTUnwrap(transport.sessions.first { $0.id == "small" })
+        transport.hydrateAsync(vm)
+        XCTAssertTrue(vm.loaded)
+        XCTAssertEqual(vm.entries.count, 2)
+    }
+
+    // MARK: The conversation log
+
+    func testRowsOnTheirWayToDiskReadBackWithoutTheFile() throws {
+        let dir = root.appendingPathComponent("c")
+        let log = ConversationLog(dir: dir)
+        log.writeDelay = 0
+        log.upsert(id: "a", cwd: nil, title: "A", preset: nil)
+        log.recordItem("a", kind: "user", text: "one", toolName: nil, argSummary: nil, output: nil, isError: false)
+        log.release("a")   // handed to the writer, dropped from memory
+        XCTAssertEqual(log.loadItems("a").map(\.text), ["one"])
+        log.flush(wait: true)
+        XCTAssertEqual(ConversationLog(dir: dir).loadItems("a").map(\.text), ["one"])
+    }
+
+    func testChangingAnUnloadedChatsDetailsKeepsItsRows() throws {
+        let dir = root.appendingPathComponent("d")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try #"{"session":{"id":"s","title":"T","updatedAt":1000},"items":\#(Self.twoRows)}"#
+            .write(to: dir.appendingPathComponent("s.json"), atomically: true, encoding: .utf8)
+        let log = ConversationLog(dir: dir)
+        log.touch("s", title: "Renamed")   // timeline never loaded
+        log.flush(wait: true)
+        let again = ConversationLog(dir: dir)
+        XCTAssertEqual(again.session("s")?.title, "Renamed")
+        XCTAssertEqual(again.loadItems("s").map(\.text), ["hi", "hello"])
+    }
+
     private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() {
