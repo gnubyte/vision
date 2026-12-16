@@ -102,4 +102,24 @@ final class MemoryTimelineTests: XCTestCase {
         XCTAssertTrue(entry.matches("2026-12"))
         XCTAssertFalse(entry.matches("kubernetes"))
     }
+
+    func testAnUnreadableTimelineIsSetAsideNotReplaced() throws {
+        try memory.setUp()
+        try FileManager.default.createDirectory(at: memory.memoryDirectory, withIntermediateDirectories: true)
+        try Data("{not a list".utf8).write(to: memory.timelineFile)
+        memory.append("New fact.", durable: true)
+        let names = try FileManager.default.contentsOfDirectory(atPath: memory.memoryDirectory.path)
+        XCTAssertTrue(names.contains { $0.hasPrefix("timeline.unreadable-") }, "\(names)")
+        XCTAssertEqual(memory.readTimelineRecords().count, 1)
+    }
+
+    func testAMemoryFileThatIsNotTextIsSetAsideBeforeALineIsAdded() throws {
+        try memory.setUp()
+        try Data([0xFF, 0xFE, 0x00, 0xD8]).write(to: memory.memoryFile)
+        memory.append("Kept apart.", durable: true)
+        let names = try FileManager.default.contentsOfDirectory(at: memory.memoryFile.deletingLastPathComponent(),
+                                                                includingPropertiesForKeys: nil).map(\.lastPathComponent)
+        XCTAssertTrue(names.contains { $0.hasPrefix("MEMORY.unreadable-") && $0.hasSuffix(".md") }, "\(names)")
+        XCTAssertTrue(try String(contentsOf: memory.memoryFile, encoding: .utf8).contains("Kept apart."))
+    }
 }

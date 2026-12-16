@@ -93,6 +93,13 @@ extension HarnessMemory {
 
     func writeTimelineRecords(_ records: [MemoryTimelineRecord]) {
         try? FileManager.default.createDirectory(at: memoryDirectory, withIntermediateDirectories: true)
+        // Reading an unreadable file (damaged, or a newer build's) gives no records, so a save would replace every
+        // earlier date and source with one record: set it aside first. (Only checked when there is next to nothing
+        // to write, which is the only time that can happen.)
+        if records.count <= 1, let data = try? Data(contentsOf: timelineFile),
+           (try? Self.recordDecoder.decode([MemoryTimelineRecord].self, from: data)) == nil {
+            Self.setAside(timelineFile)
+        }
         guard let data = try? Self.recordEncoder.encode(records) else { return }
         try? data.write(to: timelineFile, options: .atomic)
     }

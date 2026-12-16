@@ -112,6 +112,23 @@ public struct HarnessMemory: Sendable {
 
     // MARK: Writing
 
+    /// A memory file's text before a line is added to it; nil when there is none yet. One that is there but can't be
+    /// read as text is set aside first, so writing the new line doesn't replace everything it held.
+    static func textForAppending(_ url: URL) -> String? {
+        if let text = try? String(contentsOf: url, encoding: .utf8) { return text }
+        setAside(url)
+        return nil
+    }
+
+    /// Move a file this build can't read out of the way (`<name>.unreadable-<time>.<ext>`), so it can be recovered.
+    static func setAside(_ url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let aside = url.deletingPathExtension().appendingPathExtension("unreadable-\(stamp)")
+            .appendingPathExtension(url.pathExtension)
+        try? FileManager.default.moveItem(at: url, to: aside)
+    }
+
     /// Append a fact. `durable: true` writes into `MEMORY.md` (facts that
     /// should outlive the day); otherwise the daily log. Returns the file written.
     /// The moment it was saved, and the chat it came from (`source`), go to
@@ -124,7 +141,7 @@ public struct HarnessMemory: Sendable {
         // The same lock as the timeline's edits and deletes, so an edit can't write over a line saved meanwhile.
         Self.timelineLock.lock()
         defer { Self.timelineLock.unlock() }
-        var body = (try? String(contentsOf: target, encoding: .utf8)) ?? ""
+        var body = Self.textForAppending(target) ?? ""
         let entry = "- [\(Self.dayStamp(date))] \(clean.replacingOccurrences(of: "\n", with: " "))"
         if body.isEmpty {
             body = durable ? "# Harness memory\n\n\(entry)\n" : "# \(Self.dayStamp(date))\n\n\(entry)\n"
@@ -225,7 +242,7 @@ public struct HarnessMemory: Sendable {
                     let day = file.url.deletingPathExtension().lastPathComponent
                     let target = memoryDirectory.appendingPathComponent("\(day).md")
                     try? FileManager.default.createDirectory(at: memoryDirectory, withIntermediateDirectories: true)
-                    var log = (try? String(contentsOf: target, encoding: .utf8)) ?? "# \(day)\n\n"
+                    var log = Self.textForAppending(target) ?? "# \(day)\n\n"
                     if !log.hasSuffix("\n") { log += "\n" }
                     log += entry + "\n"
                     try? log.write(to: target, atomically: true, encoding: .utf8)
@@ -237,7 +254,7 @@ public struct HarnessMemory: Sendable {
                     report.target = memoryFile
                 } else {
                     let target = dailyFile()
-                    var log = (try? String(contentsOf: target, encoding: .utf8)) ?? ""
+                    var log = Self.textForAppending(target) ?? ""
                     if !log.hasSuffix("\n") { log += "\n" }
                     log += entry + "\n"
                     try? log.write(to: target, atomically: true, encoding: .utf8)

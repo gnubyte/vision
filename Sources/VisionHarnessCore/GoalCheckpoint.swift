@@ -168,11 +168,26 @@ public final class GoalCheckpointStore: @unchecked Sendable {
     public func save(_ checkpoint: GoalCheckpoint) {
         let target = url(checkpoint.chatID)
         let directory = self.directory
+        let onError = onWriteError
         io.async {
-            guard let data = try? Self.encoder.encode(checkpoint) else { return }
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try? data.write(to: target, options: .atomic)
+            do {
+                let data = try Self.encoder.encode(checkpoint)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try data.write(to: target, options: .atomic)
+            } catch {
+                // Not silent: a checkpoint that isn't on disk can't bring the goal back after a crash.
+                onError?(error.localizedDescription)
+            }
         }
+    }
+
+    private let errorLock = NSLock()
+    private var writeErrorHandler: (@Sendable (String) -> Void)?
+
+    /// Called (on a background queue) when a checkpoint couldn't be written, with the reason.
+    public var onWriteError: (@Sendable (String) -> Void)? {
+        get { errorLock.withLock { writeErrorHandler } }
+        set { errorLock.withLock { writeErrorHandler = newValue } }
     }
 
     /// Forget a chat's checkpoint (its goal completed, or the chat is gone).
