@@ -39,6 +39,11 @@ public struct OpenAIClient: LLMClient {
         // URLSession with the request timer running. Servers that can only run a few requests at a time are
         // queued in the app instead (see `ModelRequestGate`).
         cfg.httpMaximumConnectionsPerHost = Self.maxConnectionsPerHost
+        // No disk cache. A model reply is never served twice, but the default configuration's shared URLCache still
+        // stored replies in its SQLite database and fsCachedData folder (the soak test caught it: more disk
+        // writes than the chat logs themselves, from twenty chats streaming).
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         // Deliberately NOT waitsForConnectivity: a server that refuses (the
         // Spark asleep, a wrong port) must fail at once so the engine's retry
         // policy can back off properly — waitsForConnectivity would park the

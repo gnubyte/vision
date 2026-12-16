@@ -136,6 +136,10 @@ final class ModelRequestsTests: XCTestCase {
         XCTAssertLessThan(client.probeSession.configuration.timeoutIntervalForResource,
                           client.session.configuration.timeoutIntervalForResource)
         XCTAssertNil(client.probeSession.configuration.urlCache)
+        // Replies are never read back from a cache, so none may be written to one: the shared disk cache stored
+        // every streamed reply (the soak test measured it as more disk writes than the chat logs).
+        XCTAssertNil(client.session.configuration.urlCache, "model replies must not go to the disk cache")
+        XCTAssertEqual(client.session.configuration.requestCachePolicy, .reloadIgnoringLocalAndRemoteCacheData)
         // The same sessions for every client (one pair per pin), and both reachable by cancelAllInFlight.
         let again = OpenAIClient(profile: route("other.conn.test"))
         XCTAssertTrue(again.session === client.session)
