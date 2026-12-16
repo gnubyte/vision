@@ -447,24 +447,24 @@ see on the screen. The separate look at a picture and several of the rules below
 
 ### Since 0.21
 
-- **Pick a goal back up** (0.21). A `/goal` saves its progress after every round — the rounds done, its
+- **Pick a goal back up** (0.22). A `/goal` saves its progress after every round — the rounds done, its
   plan's steps and which are ticked off, and the end of its last reply — so stopping it by accident, a
   block, an error, quitting or a crash doesn't lose the thread. **`/goal-resume`** (or **Resume Goal** on the
   banner above the composer and in the plan panel) restarts it with a prompt that tells the model what was
   already done and where it said it was, and the round count carries on. The checkpoint goes when the goal
   completes; the banner's ✕ forgets it. (One small file per chat in `goals/` under app support.)
-- **Memory timeline** (0.21). **Memory & Skills ▸ Timeline** shows every memory the harness has saved,
+- **Memory timeline** (0.22). **Memory & Skills ▸ Timeline** shows every memory the harness has saved,
   newest first and grouped by day, with the time it was saved and the chat it came from (click to open it).
   Search it, edit a line, or delete it — the change lands in `MEMORY.md` or the day's log, which is what the
   model reads, and their text is otherwise untouched. Memories from before the timeline still show, dated by
   their `[YYYY-MM-DD]` stamp or their log's name, or as undated.
-- **Auto-merge a worktree chat** (0.21). The worktree bar above the composer has an **Auto-merge** checkbox
+- **Auto-merge a worktree chat** (0.22). The worktree bar above the composer has an **Auto-merge** checkbox
   (per chat, off by default). With it on, every turn or goal that finishes merges the branch's commits into
   the branch it was cut from — a fast-forward when it can, a merge commit when the base has moved on — and
   says so in the chat. The same rules as **Finish…** hold: the main checkout must be on that branch and
   clean, and a conflict is aborted with the files named, leaving the base unchanged. Uncommitted edits wait
   for a commit; untracked build output doesn't hold it up. It never forces and never pushes.
-- **Re-request permissions** (0.21). macOS keys Screen Recording, Accessibility and Automation to the app's
+- **Re-request permissions** (0.22). macOS keys Screen Recording, Accessibility and Automation to the app's
   signature, so after reinstalling an ad-hoc-signed build System Settings can show Vision as allowed while the
   new copy is refused. **Settings ▸ Computer ▸ Permissions** (or **Help ▸ Re-request Permissions…**) shows
   each with a status dot and an **Open System Settings** button — the Microphone and Speech Recognition that
@@ -508,7 +508,7 @@ see on the screen. The separate look at a picture and several of the rules below
   right, and a status bar with the folder, the branch (the chat's worktree branch, or the project's), the
   caret's line and column, the file's language, the model and the context meter. The choice is remembered;
   the same keys switch back to the chat-first layout.
-- **Keeper import and one-time codes in the vault** (0.21). In the Credentials Vault (**⌘⇧K**) the ⤓ menu
+- **Keeper import and one-time codes in the vault** (0.22). In the Credentials Vault (**⌘⇧K**) the ⤓ menu
   has **Import from Keeper…**: choose the `.json` Keeper's Export made (its CSV
   works too) and a preview shows how many records there are, how many carry a scanned two-factor code, which
   are already in the vault (same password and login — left out), which were skipped (nothing to store) and

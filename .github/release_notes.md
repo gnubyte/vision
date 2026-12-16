@@ -9,6 +9,61 @@ prompt on first launch — right-click the app and choose **Open**, or run:
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.22.0 — voice, Siri, every agent at a glance, a smoother app, and a new face
+
+- **A new logo.** The skull is Vision's icon on the Mac and on iPhone.
+- **Every agent at a glance.** **Active Agents** in the sidebar, in every mode,
+  lists what is working — chats, code agents, agent threads, the queue and
+  automations, subagents and background jobs — with the model, what it is doing
+  and how long it has run. Click one to open it, stop one, or Stop All.
+- **Talk to it.** **⇧⌘S** (Edit ▸ Start Voice Input, or the mic beside +) types
+  what you say into the prompt as you speak; ⇧⌘S again or Esc stops. Optional:
+  send when you stop talking, or end with "send it". Replies can be read aloud —
+  the speaker under a reply, or **Settings ▸ General ▸ Voice ▸ Read replies
+  aloud**.
+- **Siri, Shortcuts and the menu bar.** "Start an agent in Vision", "Run a goal
+  in Vision", "What is Vision working on", "Stop all agents in Vision".
+  `vision://agent?prompt=…` links start agents from a Shortcut (a link from
+  anywhere else asks first). The menu-bar brain opens a launcher: type a task,
+  pick the project and mode, ↩ to start it, ⌘↩ to start it as a goal.
+- **Use worktree, like Claude Code.** Tick **Use worktree** above a new code
+  chat (remembered per repository) and each code chat gets its own branch and
+  folder, named from your first message, so chats running side by side never
+  touch the same files. **Auto-merge** merges it back when a turn finishes.
+- **The chat follows the latest output** until you scroll away yourself, and
+  picks it up again when you come back to the end or press **Jump to Latest**.
+  New output, images loading or a panel opening never pull you down.
+- **Smoother, especially with several agents running.** A chat working in the
+  background no longer redraws the one you are reading; typing no longer
+  redraws the transcript; streamed text arrives in ~30 batches a second, its
+  Markdown parsed as it settles; big chats load off the main thread. Runs of
+  finished tool calls fold into one line ("Used 9 tools · Read ×4"), one steady
+  "working" row replaces the spinners, and the toolbar is shorter.
+- **Attachments as cards.** Files sit above the prompt as cards with their type
+  and size, pictures as thumbnails. A recalled prompt (⌃↑, Prompt History, a
+  reopened draft) writes them out as `Attached image: /path` and
+  `Attached file: /path` lines — still shown as thumbnails — and sending it
+  again attaches them again. Right-click a picture to copy or save it; ⌘V and
+  right-click Paste take pictures.
+- **Times and speed.** Every prompt and reply shows its local time, and each
+  turn ends with its output tokens, tok/s, time to first token and duration.
+- **Changed files.** **⇧⌘E** opens a panel of every file the agent created,
+  edited or deleted — for the latest prompt or the whole chat — with ± counts
+  and the diff.
+- **Fireworks AI and DigitalOcean** join the API plans (setup wizard and
+  Settings ▸ AI Models ▸ Add), with models read live from `/models`.
+  **Duplicate** copies a model setup, key included, and opens the copy to edit.
+- **Keeper import.** The vault imports a Keeper JSON (or CSV) export, one-time
+  codes included, and shows live 6-digit codes.
+- **Pick a goal back up** with `/goal-resume`, and a **memory timeline** in
+  Memory & Skills.
+- **Re-request permissions** after a reinstall: **Settings ▸ Computer ▸
+  Permissions** shows Screen Recording, Accessibility, Automation, Microphone
+  and Speech Recognition, with **Reset & Re-request**.
+- **Changed:** the Task Queue shortcut moved from ⇧⌘Q (macOS's Log Out) to
+  ⇧⌘U, and the toolbar's Stop button went (⌘., the composer, the sidebar and
+  Active Agents still stop a turn).
+
 ## What's new in 0.21.0 — talk to the agent while it works, browser tools, earlier prompts on a key, a new look
 
 - **Send while the agent works.** ↩ while a turn runs sends into it: the agent
