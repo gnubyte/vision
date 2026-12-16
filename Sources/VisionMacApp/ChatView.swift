@@ -55,27 +55,80 @@ struct ChatView: View {
 /// (then they are left where they are, reading), and again once they scroll back down, send, jump to the end or
 /// switch chats. `following` is observed, but read only by the jump button, so scrolling redraws nothing else; the
 /// rules are `TranscriptFollow`'s, and the driver applies them to the scroll view behind the transcript.
+///
+/// It also moves the shown chat's window (`TranscriptWindow`): back to the newest page whenever the end comes back
+/// into view, one page earlier when the person scrolls up near the top.
 @MainActor @Observable
 final class TranscriptScroll {
     private(set) var following = true
     @ObservationIgnored let driver = TranscriptScrollDriver()
+    /// The chat the transcript shows: the one whose window these move.
+    @ObservationIgnored private(set) weak var session: SessionVM?
 
     init() {
         driver.onFollowingChanged = { [weak self] following in
             guard let self, self.following != following else { return }
             self.following = following
         }
+        driver.onNearTop = { [weak self] in self?.loadEarlier() }
+    }
+
+    /// The transcript shows `session`. The chat it showed before lets its window go (see `letTranscriptWindowGo`).
+    func show(_ session: SessionVM) {
+        if let previous = self.session, previous !== session { previous.letTranscriptWindowGo() }
+        self.session = session
     }
 
     /// The person's own message: the end comes into view (animated) and following resumes.
-    func userSent() { driver.send(.userSent) }
+    func userSent() {
+        session?.showLatestTranscriptPage()
+        driver.send(.userSent)
+    }
     /// "Jump to Latest": back to the end (animated), following again.
-    func jumpToEnd() { driver.send(.jumpRequested) }
-    /// The transcript's content changed: pinned to the end while following.
-    func contentChanged() { driver.send(.contentChanged) }
+    func jumpToEnd() {
+        session?.showLatestTranscriptPage()
+        driver.send(.jumpRequested)
+    }
+    /// The transcript's content changed: pinned to the end while following. A reply streaming in after the person
+    /// came back down to the end lets pages read earlier go too, without waiting for the next new row.
+    func contentChanged() {
+        driver.send(.contentChanged)
+        boundWhileFollowing()
+    }
+    /// Entries came or went: pinned to the end while following, and the window found again. Following at the end
+    /// (no scroll of the person's under way), pages read earlier are let go once the window has grown past two.
+    func rowsChanged() {
+        driver.send(.contentChanged)
+        guard let session else { return }
+        // Rows can arrive before the transcript has placed the window (a chat loading as it is shown): placed now,
+        // so rows after these don't move its start.
+        if session.transcriptWindow.placed {
+            session.repairTranscriptWindow()
+        } else {
+            session.showLatestTranscriptPage()
+        }
+        boundWhileFollowing()
+    }
+    /// Following at the end, with no scroll of the person's under way: earlier pages go once the window has grown
+    /// past two newest pages.
+    private func boundWhileFollowing() {
+        guard driver.state.following, !driver.state.isUserScrolling else { return }
+        session?.boundTranscriptWindowWhileFollowing()
+    }
     /// Another chat is shown, or the shown one finished loading: its end, following.
-    func chatSwitched() { driver.chatSwitched() }
-    func appeared() { driver.send(.appeared) }
+    func chatSwitched() {
+        session?.showLatestTranscriptPage()
+        driver.chatSwitched()
+    }
+    func appeared() {
+        session?.showLatestTranscriptPage()
+        driver.send(.appeared)
+    }
+    /// The page before the window, put in above what the person is looking at without moving it.
+    func loadEarlier() {
+        guard let session, session.hasEarlierTranscriptPage else { return }
+        driver.preservingTopAnchor { session.showEarlierTranscriptPage() }
+    }
 }
 
 /// The newest permission question, answered inline above the composer.
@@ -115,6 +168,14 @@ private struct TranscriptView: View {
         let planPanelOpen = model.config.planPanelOpen
         let workspaceURL = session.workspaceURL
         let lastID = entries.last?.id
+        // Only the window's rows are laid out (and diffed on each streamed chunk): a page or two, not the whole chat.
+        let start = session.transcriptWindow.start(in: entries)
+        let items = TranscriptLayout.items(entries[start...], keepOut: session.openToolCards)
+        // With pages above, rows carry a marker, so the one on screen stays where it is when the page above goes in.
+        // Every row, not only the window's first ones: a short window is scrolled up from its end, far from its
+        // first rows. Only rows the lazy stack lays out make one, so it's a screenful of tiny views, whatever the
+        // window's size, and no set of ids built on every streamed chunk.
+        let marking = start > 0 || scroll.driver.isHoldingRows
         // A turn that ended in an error leaves the way back right under it.
         let retryPrompt: String? = {
             guard !running, entries.last?.message?.role == .error,
@@ -130,22 +191,32 @@ private struct TranscriptView: View {
                         }
                         .padding(.top, 40)
                     }
-                    ForEach(TranscriptLayout.items(entries, keepOut: session.openToolCards)) { item in
-                        switch item.kind {
-                        case .entry(let entry):
-                            EntryRow(entry: entry, session: session,
-                                     isStreaming: entry.id == streamingID,
-                                     masked: entry.message == nil ? nil : session.masked[entry.id],
-                                     retryPrompt: entry.id == lastID ? retryPrompt : nil,
-                                     planPanelOpen: planPanelOpen,
-                                     workspaceURL: workspaceURL)
-                                .equatable()
-                                .padding(.top, item.gap)
-                        case .tools(let group):
-                            ToolGroupRow(entries: group, workspaceURL: workspaceURL)
-                                .equatable()
-                                .padding(.top, item.gap)
+                    if start > 0 {
+                        LoadEarlierRow(hidden: start) { scroll.loadEarlier() }
+                            .equatable()
+                    }
+                    ForEach(items) { item in
+                        Group {
+                            switch item.kind {
+                            case .entry(let entry):
+                                EntryRow(entry: entry, session: session,
+                                         isStreaming: entry.id == streamingID,
+                                         masked: entry.message == nil ? nil : session.masked[entry.id],
+                                         retryPrompt: entry.id == lastID ? retryPrompt : nil,
+                                         planPanelOpen: planPanelOpen,
+                                         workspaceURL: workspaceURL)
+                                    .equatable()
+                            case .tools(let group):
+                                ToolGroupRow(entries: group, workspaceURL: workspaceURL)
+                                    .equatable()
+                            }
                         }
+                        .background(alignment: .topLeading) {
+                            if marking {
+                                TranscriptRowMarker(rowID: item.id, driver: scroll.driver).frame(width: 1, height: 1)
+                            }
+                        }
+                        .padding(.top, item.gap)
                     }
                     // The live turn-phase card sits under the newest entry
                     // while a turn runs; the finished one stays until the
@@ -184,7 +255,13 @@ private struct TranscriptView: View {
             .overlay(alignment: .bottom) {
                 JumpToEndButton(session: session, scroll: scroll) { scroll.jumpToEnd() }
             }
-            .onChange(of: entries.count) { _, _ in scroll.contentChanged() }
+            .overlay {
+                // A long chat is read from disk after it's shown: something to look at meanwhile, not a blank pane.
+                if entries.isEmpty, !session.loaded {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .onChange(of: entries.count) { _, _ in scroll.rowsChanged() }
             .onChange(of: lastID) { previous, _ in
                 // Your own message (sent, or steered into the running turn) always comes into view and resumes
                 // following. Only one just added under the previous end: rows the agent adds go above messages still
@@ -202,7 +279,10 @@ private struct TranscriptView: View {
             .onChange(of: Self.lastEntryLength(entries)) { _, _ in scroll.contentChanged() }
             .onChange(of: streamingID) { _, _ in scroll.contentChanged() }
             .onChange(of: running) { _, _ in scroll.contentChanged() }
-            .onChange(of: session.id) { _, _ in scroll.chatSwitched() }
+            .onChange(of: session.id) { _, _ in
+                scroll.show(session)
+                scroll.chatSwitched()
+            }
             // Chats load their rows after they're shown: pin to the end of what arrived.
             .onChange(of: session.loaded) { _, loaded in if loaded { scroll.chatSwitched() } }
             .onAppear {
@@ -213,6 +293,7 @@ private struct TranscriptView: View {
                         proxy.scrollTo(bottomAnchor, anchor: .bottom)
                     }
                 }
+                scroll.show(session)
                 scroll.appeared()
             }
         }
@@ -223,6 +304,30 @@ private struct TranscriptView: View {
         // (utf8.count is constant-time for native strings; `count` walked the whole reply on every token.) A message
         // waiting for the agent to read it stays at the bottom; the reply streaming above it is the one that grows.
         entries.last(where: { $0.message?.steer != .waiting })?.message?.text.utf8.count ?? 0
+    }
+}
+
+/// "Load earlier messages (120 more)" above the transcript's window: the page before it, for anyone who'd rather ask
+/// than scroll (scrolling up near the top brings it in by itself).
+private struct LoadEarlierRow: View, Equatable {
+    let hidden: Int
+    let action: () -> Void
+
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.hidden == b.hidden }
+
+    var body: some View {
+        Button(action: action) {
+            Label("Load earlier messages (\(hidden) more)", systemImage: "arrow.up")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .background(.quaternary.opacity(0.5), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+        .padding(.bottom, Theme.rowSpacing)
+        .help("Show the part of the chat above")
+        .id("transcript-load-earlier")
     }
 }
 
@@ -301,7 +406,8 @@ enum TranscriptLayout {
 
     /// `keepOut`: tool calls whose card the user opened, which stay on their own rather than fold into a run under
     /// the reader (their open card would be torn down and hidden in a closed line).
-    static func items(_ entries: [ChatEntry], keepOut: Set<String> = []) -> [Item] {
+    static func items<Entries: Collection>(_ entries: Entries, keepOut: Set<String> = []) -> [Item]
+    where Entries.Element == ChatEntry {
         var items: [Item] = []
         items.reserveCapacity(entries.count)
         var run: [ChatEntry] = []

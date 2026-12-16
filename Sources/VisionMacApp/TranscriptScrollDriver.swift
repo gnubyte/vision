@@ -18,6 +18,9 @@ final class TranscriptScrollDriver {
     var onFollowingChanged: ((Bool) -> Void)?
     /// Used only if the scroll view behind the transcript couldn't be found: SwiftUI's own scroll to the end.
     var fallbackScrollToEnd: ((_ animated: Bool) -> Void)?
+    /// The person's own scrolling brought the top of the content within a screenful: time for the page before it.
+    /// Called on a later turn of the run loop, never while a scroll notification is being handled.
+    var onNearTop: (() -> Void)?
 
     private(set) var state = TranscriptFollow()
     private(set) weak var scrollView: NSScrollView?
@@ -81,6 +84,31 @@ final class TranscriptScrollDriver {
     private var throttledRetryScheduled = false
     /// Recent pin times: a guard against a layout that never settles (each pin changing the height again).
     private var recentPins: [CFTimeInterval] = []
+    /// An earlier page going in above what the person is looking at (`preservingTopAnchor`): the first row on screen,
+    /// how far its top was below the visible top and where it was in the content; and how far the visible top was
+    /// below the top of the content and how tall the content was, for the first, rough step.
+    private struct TopAnchor {
+        var rowID: String?
+        var rowOffset: CGFloat
+        var rowContentY: CGFloat
+        var offsetFromTop: CGFloat
+        var height: CGFloat
+        /// The rough step (by the content's growth) is made: from here on only the row itself moves the content.
+        var grown = false
+        var generation: Int
+    }
+    private var topAnchor: TopAnchor?
+    private var topAnchorGeneration = 0
+    /// How long what the person is looking at is held in place after an earlier page went in: the lazy stack lays
+    /// the rows around it out over a few passes, each moving it a little (its guesses at rows above becoming
+    /// measurements), and each is put right.
+    static let topAnchorWait: TimeInterval = 0.4
+    private var nearTopScheduled = false
+    /// The laid-out rows' markers (`TranscriptRowMarker`), so the one on screen can be found.
+    private let rowMarkers = NSHashTable<TranscriptRowMarker.MarkerView>.weakObjects()
+    /// Rows are being held in place while an earlier page goes in: the transcript keeps its row markers meanwhile,
+    /// even once no page is left above.
+    var isHoldingRows: Bool { topAnchor != nil }
 
     /// How long after the last trackpad event or scrolling key the person counts as done scrolling.
     static let quietInterval: TimeInterval = 0.25
@@ -106,6 +134,12 @@ final class TranscriptScrollDriver {
         // A jump or a send after a click (the Jump button is itself a click over the transcript): what grows next is
         // rows loading on the way to the end, not something the person opened.
         if event == .jumpRequested || event == .userSent { expansionHandled = true }
+        // Back to the end (or a chat shown afresh): rows held in place for a page that just came in above would pull
+        // the transcript back from where it is going.
+        switch event {
+        case .userSent, .jumpRequested, .chatSwitched, .appeared: endTopAnchor()
+        default: break
+        }
         let wasFollowing = state.following
         let pin = state.handle(event)
         if state.following != wasFollowing { onFollowingChanged?(state.following) }
@@ -211,6 +245,7 @@ final class TranscriptScrollDriver {
         unexplainedMove = nil
         quietDeadline = 0
         quietGeneration += 1
+        endTopAnchor()
     }
 
     // MARK: The person scrolling
@@ -285,6 +320,7 @@ final class TranscriptScrollDriver {
     private func userMoved() {
         guard state.isUserScrolling, let position = position() else { return }
         send(.userScrolled(position))
+        checkNearTop(position)
     }
 
     private func endUserScroll() {
@@ -293,6 +329,7 @@ final class TranscriptScrollDriver {
         mouseGesture = false
         guard let position = position() else { return }
         send(.userScrollEnded(position))
+        checkNearTop(position)
     }
 
     /// Wheel events over the transcript, scrolling keys inside it and the mouse going down in it: the person
@@ -375,6 +412,12 @@ final class TranscriptScrollDriver {
             send(.programmaticScroll)
             return
         }
+        if state.isUserScrolling, var anchor = topAnchor {
+            // The person moved on while their rows were held in place: what they see now is what is held.
+            if let offset = anchorRowOffset() { anchor.rowOffset = offset }
+            if !anchor.grown, let current { anchor.offsetFromTop = current.offsetFromTop }
+            topAnchor = anchor
+        }
         if state.isUserScrolling {
             // The person's scroll moving the transcript (a wheel's smooth scroll, a key's animated page).
             userMoved()
@@ -438,6 +481,17 @@ final class TranscriptScrollDriver {
                 MainActor.assumeIsolated { self?.sizeChangedThisTurn = false }
             }
         }
+        // An earlier page laid out above what the person is looking at: put it back where it was, before anything is
+        // drawn. The growth is ours, not something they opened, nor them scrolling.
+        if topAnchor != nil {
+            restoreTopAnchor()
+            // And once more after this turn's layout, for rows whose place is set after the content's size.
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.restoreTopAnchor() }
+            }
+            send(.earlierRowsAdded)
+            return
+        }
         // A jump in height (a card opening, not a streamed chunk) right after a click in the transcript: theirs.
         if !expansionHandled, !animating, !scrollingProgrammatically,
            CACurrentMediaTime() - clickAt < Self.expansionWindow,
@@ -448,6 +502,180 @@ final class TranscriptScrollDriver {
             return
         }
         send(.contentChanged)
+    }
+
+    // MARK: Earlier rows coming in above
+
+    /// Makes `change` (rows added above what the person is looking at: the page before the transcript's window) and
+    /// keeps what was on screen where it was, as if nothing had come in: the first row on screen is noted with how far
+    /// it is below the visible top, and the visible top follows it as the rows above are laid out (see
+    /// `TranscriptAnchor`). It is the app's change, not the person's: it never breaks away or resumes following, and
+    /// the click on "Load earlier messages" that may have asked for it is not taken for opening something. A scroll
+    /// of theirs under way carries on from the same rows (`earlierRowsShifted`).
+    ///
+    /// Held while following too: the end is pinned on the next turn (which lets the hold go), and until then the
+    /// page above must not show where the person's rows were for a frame; nor may it move what they see in the
+    /// middle of a scroll that started at the end, where nothing is pinned until the scroll ends.
+    func preservingTopAnchor(_ change: () -> Void) {
+        // The click that asked for it (the button is over the transcript) is answered: growth after it is this.
+        expansionHandled = true
+        guard !animating, let scroll = scrollView, let doc = scroll.documentView,
+              let position = position() else {
+            change()
+            return
+        }
+        topAnchorGeneration += 1
+        let generation = topAnchorGeneration
+        let row = firstVisibleRow()
+        topAnchor = TopAnchor(rowID: row?.id, rowOffset: row?.offset ?? 0, rowContentY: row?.contentY ?? 0,
+                              offsetFromTop: position.offsetFromTop, height: doc.frame.height,
+                              generation: generation)
+        change()
+        // Laid out now if SwiftUI can, so the content is put back before anything is drawn. If it lays out later,
+        // the content's new size arrives in `sizeChanged`, still before the frame is drawn.
+        scroll.layoutSubtreeIfNeeded()
+        restoreTopAnchor()
+        watchTopAnchor(generation: generation, turnsLeft: Self.topAnchorTurns)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.topAnchorWait) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.topAnchor?.generation == generation else { return }
+                self.restoreTopAnchor()
+                self.endTopAnchor()
+            }
+        }
+    }
+
+    /// How many turns of the run loop after an earlier page went in the row on screen is checked on, besides each
+    /// change of the content's size: the stack lays the rows around it out once it is scrolled to them.
+    static let topAnchorTurns = 8
+
+    private func watchTopAnchor(generation: Int, turnsLeft: Int) {
+        guard turnsLeft > 0 else { return }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.topAnchor?.generation == generation else { return }
+                self.restoreTopAnchor()
+                self.watchTopAnchor(generation: generation, turnsLeft: turnsLeft - 1)
+            }
+        }
+    }
+
+    /// Puts what the person was looking at back where it was on screen.
+    ///
+    /// The rows that are laid out are the ones around the visible area as it was, so the row held in place is
+    /// usually not among them at first (its place now is a guess of the stack's). The first step moves the visible
+    /// top down by the content's growth, which brings it about back on screen; once the stack has laid it out there,
+    /// the row itself says exactly where it is, and every pass after that is put right by it.
+    private func restoreTopAnchor() {
+        guard var anchor = topAnchor else { return }
+        guard let scroll = scrollView, let doc = scroll.documentView else {
+            endTopAnchor()
+            return
+        }
+        let clip = scroll.contentView
+        var target = clip.bounds
+        if anchor.rowID != nil, let offset = anchorRowOffset() {
+            target.origin.y = TranscriptAnchor.originY(keepingRowAt: anchor.rowOffset, rowNow: offset,
+                                                       originY: target.origin.y, flipped: doc.isFlipped)
+        } else if !anchor.grown {
+            let height = doc.frame.height
+            // No new height yet (a size change of the visible area): wait for it.
+            guard abs(height - anchor.height) > 0.5 else { return }
+            anchor.grown = true
+            topAnchor = anchor
+            // With no row to go by, this is all there is.
+            if anchor.rowID == nil { endTopAnchor() }
+            let offset = TranscriptAnchor.restoredOffset(offsetFromTop: anchor.offsetFromTop,
+                                                         heightBefore: anchor.height, heightAfter: height)
+            target.origin.y = TranscriptAnchor.originY(offsetFromTop: offset, documentMinY: doc.frame.minY,
+                                                       documentMaxY: doc.frame.maxY, visibleHeight: target.height,
+                                                       flipped: doc.isFlipped)
+        } else {
+            return
+        }
+        let origin = clip.constrainBoundsRect(target).origin
+        guard abs(origin.y - clip.bounds.origin.y) > 0.5 else { return }
+        let before = position()
+        scrollingProgrammatically = true
+        clip.scroll(to: origin)
+        scroll.reflectScrolledClipView(clip)
+        scrollingProgrammatically = false
+        // A scroll of the person's under way is measured from where it started: that place moved with the rows.
+        if state.isUserScrolling, let before, let after = position() {
+            send(.earlierRowsShifted(after.offsetFromTop - before.offsetFromTop))
+        }
+    }
+
+    private func endTopAnchor() {
+        topAnchor = nil
+    }
+
+    /// A row marker came on screen, or went.
+    func rowMarkerMoved(_ marker: TranscriptRowMarker.MarkerView) {
+        if marker.window != nil { rowMarkers.add(marker) } else { rowMarkers.remove(marker) }
+    }
+
+    /// Where `marker`'s row is: how far its top is below the visible top (negative: above it, out of sight), and its
+    /// place in the content. Nothing for a marker the stack has put away (its row is no longer laid out).
+    private func place(of marker: NSView) -> (offset: CGFloat, contentY: CGFloat)? {
+        guard let scroll = scrollView, let doc = scroll.documentView, marker.window === scroll.window,
+              !marker.isHiddenOrHasHiddenAncestor, marker.isDescendant(of: doc) else { return nil }
+        let clip = scroll.contentView
+        let frame = marker.convert(marker.bounds, to: clip)
+        let offset = clip.isFlipped ? frame.minY - clip.bounds.minY : clip.bounds.maxY - frame.maxY
+        return (offset, marker.convert(marker.bounds, to: doc).minY)
+    }
+
+    /// The first row whose top is on screen (or, under a row taller than the screen, that row), by its marker.
+    private func firstVisibleRow() -> (id: String, offset: CGFloat, contentY: CGFloat)? {
+        var onScreen: (id: String, offset: CGFloat, contentY: CGFloat)?
+        var above: (id: String, offset: CGFloat, contentY: CGFloat)?
+        let visible = scrollView?.contentView.bounds.height ?? 0
+        for marker in rowMarkers.allObjects {
+            guard let place = place(of: marker) else { continue }
+            if place.offset >= 0 {
+                if place.offset < visible, place.offset < (onScreen?.offset ?? .infinity) {
+                    onScreen = (marker.rowID, place.offset, place.contentY)
+                }
+            } else if place.offset > (above?.offset ?? -.infinity) {
+                above = (marker.rowID, place.offset, place.contentY)
+            }
+        }
+        return onScreen ?? above
+    }
+
+    /// Where the row held in place is now, if the stack has laid it out since the page above went in. (Until it has,
+    /// its marker still sits where the row was, a place that says nothing about where the row is now.)
+    private func anchorRowOffset() -> CGFloat? {
+        guard let anchor = topAnchor, let id = anchor.rowID else { return nil }
+        // An id can repeat (providers that number tool calls afresh each turn), so of the rows by that id, the one
+        // nearest to where the page's height would have put it.
+        // (A flipped document's y grows down, so rows below what came in move down by its height.)
+        let grown = documentView.map { $0.isFlipped ? $0.frame.height - anchor.height : 0 } ?? 0
+        let expected = anchor.rowContentY + grown
+        var best: (offset: CGFloat, miss: CGFloat)?
+        for marker in rowMarkers.allObjects where marker.rowID == id {
+            guard let place = place(of: marker), abs(place.contentY - anchor.rowContentY) > 0.5 else { continue }
+            let miss = abs(place.contentY - expected)
+            if miss < (best?.miss ?? .infinity) { best = (place.offset, miss) }
+        }
+        return best?.offset
+    }
+
+    /// The person's scroll left the visible top within a screenful of the content's top: asks for the page before.
+    private func checkNearTop(_ position: TranscriptFollow.Position) {
+        // A scroll that ended still following goes back to the end: nothing above is about to be read.
+        guard onNearTop != nil, !nearTopScheduled, topAnchor == nil, !(state.following && !state.isUserScrolling),
+              let clip = scrollView?.contentView,
+              position.offsetFromTop < clip.bounds.height else { return }
+        nearTopScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.nearTopScheduled = false
+                self.onNearTop?()
+            }
+        }
     }
 
     // MARK: Pinning
@@ -493,6 +721,9 @@ final class TranscriptScrollDriver {
     private func pin(animated: Bool) {
         // Following may have stopped since (the person started scrolling): a pin then would snatch it back.
         guard state.following, !state.isUserScrolling else { return }
+        // Following, the end is what stays in view: rows held in place for a page that came in above would pull the
+        // transcript back up after this.
+        endTopAnchor()
         guard let scroll = scrollView, let doc = scroll.documentView else {
             fallbackScrollToEnd?(animated)
             return
@@ -541,6 +772,41 @@ final class TranscriptScrollDriver {
             scroll.reflectScrolledClipView(clip)
             scrollingProgrammatically = false
         }
+    }
+}
+
+/// A tiny view at the top of a row near the window's top, so the driver can find the row on screen when an earlier
+/// page goes in above it, and keep it there (`TranscriptScrollDriver.preservingTopAnchor`). Only the first rows of a
+/// window that has pages above it carry one: the rest never need it.
+struct TranscriptRowMarker: NSViewRepresentable {
+    let rowID: String
+    let driver: TranscriptScrollDriver
+
+    func makeNSView(context: Context) -> MarkerView {
+        let view = MarkerView()
+        view.rowID = rowID
+        view.driver = driver
+        return view
+    }
+
+    func updateNSView(_ view: MarkerView, context: Context) {
+        view.rowID = rowID
+        guard view.driver !== driver else { return }
+        view.driver = driver
+        driver.rowMarkerMoved(view)
+    }
+
+    final class MarkerView: NSView {
+        var rowID = ""
+        weak var driver: TranscriptScrollDriver?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            driver?.rowMarkerMoved(self)
+        }
+
+        // Never in the way of a click or a text selection.
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }
 
