@@ -34,6 +34,7 @@ final class AgentModeHostTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 50_000_000)
         OpenAIClient.protocolClassesForTesting = nil
         ThrowawayDefaults.remove(suite)
+        PromptHistoryStore.waitForWrites()  // a prompt-history write still queued would put the folder back
         try? FileManager.default.removeItem(at: dir)
         transport = nil
     }

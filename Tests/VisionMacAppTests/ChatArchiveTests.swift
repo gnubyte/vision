@@ -16,6 +16,9 @@ final class ChatArchiveTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        // Let writes still in flight land first: one landing mid-removal made it fail and left the folder behind.
+        await archive?.pendingWrite?.value
+        log?.flush(wait: true)
         try? FileManager.default.removeItem(at: root)
     }
 

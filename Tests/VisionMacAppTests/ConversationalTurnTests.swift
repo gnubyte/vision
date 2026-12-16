@@ -38,6 +38,7 @@ final class ConversationalTurnTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 50_000_000)
         OpenAIClient.protocolClassesForTesting = nil
         if let defaultsSuite { ThrowawayDefaults.remove(defaultsSuite) }
+        PromptHistoryStore.waitForWrites()  // a prompt-history write still queued would put the folder back
         try? FileManager.default.removeItem(at: dir)
         transport = nil
         config = nil

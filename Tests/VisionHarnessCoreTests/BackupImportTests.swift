@@ -116,7 +116,12 @@ final class BackupImportTests: XCTestCase {
     func testTheRealKeychainReaderReadsWhatTheWriterWrote() throws {
         let service = "DSHMacTests.\(UUID().uuidString)"
         addTeardownBlock {
-            SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
+            // One delete per account: in the login (file-based) keychain SecItemDelete takes away only the first
+            // match, so deleting by service alone left "two" behind in the real Keychain on every run.
+            for account in ["one", "two"] {
+                SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                               kSecAttrAccount as String: account] as CFDictionary)
+            }
         }
         // A CI runner may have no unlocked Keychain to write to.
         guard BackupImport.secItemWriter(service, "one", Data("1".utf8)) else { throw XCTSkip("No writable Keychain here.") }

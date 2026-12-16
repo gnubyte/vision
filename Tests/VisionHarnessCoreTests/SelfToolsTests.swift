@@ -16,6 +16,8 @@ final class PromptHistoryStoreTests: XCTestCase {
     }
 
     override func tearDown() {
+        // The store writes on a background queue; a write still queued would put the folder back after removeItem.
+        PromptHistoryStore.waitForWrites()
         try? FileManager.default.removeItem(at: dir)
         super.tearDown()
     }

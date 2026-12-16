@@ -69,6 +69,7 @@ final class SwapperBoxControlTests: XCTestCase {
         transport = nil
         SparkSwapperClient.protocolClassesForTesting = nil
         for suite in suites { ThrowawayDefaults.remove(suite) }
+        PromptHistoryStore.waitForWrites()  // a prompt-history write still queued would put the folder back
         try? FileManager.default.removeItem(at: dir)
     }
 

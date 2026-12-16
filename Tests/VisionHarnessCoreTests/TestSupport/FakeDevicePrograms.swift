@@ -9,6 +9,12 @@ final class FakeDevicePrograms: @unchecked Sendable {
     private var answers: [String: [DeviceCommandResult]] = [:]
     private var screens: [String: (width: Int, height: Int)] = [:]
     private var calls: [String] = []
+    /// The scratch folders handed to hubs (screenshots land there): removed when the fake goes.
+    private var scratchFolders: [URL] = []
+
+    deinit {
+        for folder in scratchFolders { try? FileManager.default.removeItem(at: folder) }
+    }
 
     /// Answer `command` with these results, one per call; the last one repeats.
     func answer(_ command: String, _ results: DeviceCommandResult...) {
@@ -101,6 +107,9 @@ final class FakeDevicePrograms: @unchecked Sendable {
              crashReports: URL? = nil) -> DeviceHub {
         let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("vision-device-tests-\(UUID().uuidString)", isDirectory: true)
+        lock.lock()
+        scratchFolders.append(scratch)
+        lock.unlock()
         let toolbox = DeviceToolbox(xcrun: xcrun ? "/usr/bin/xcrun" : nil,
                                     adb: adb ? "/sdk/platform-tools/adb" : nil,
                                     emulator: emulator ? "/sdk/emulator/emulator" : nil,

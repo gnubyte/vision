@@ -337,6 +337,7 @@ final class MachineRegistryWiringTests: XCTestCase {
     func testBuiltinGodotSkillInstallsAndParses() throws {
         let base = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("builtin-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
         let dir = base.appendingPathComponent("skills-builtin", isDirectory: true)  // == locations.builtinSkills
         let changed = try SkillBuiltin.install(into: dir)
         XCTAssertEqual(changed, ["godot-debugging"])

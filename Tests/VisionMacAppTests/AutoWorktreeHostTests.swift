@@ -49,6 +49,7 @@ final class AutoWorktreeHostTests: XCTestCase {
         for suite in [defaultsSuite, prefsSuite].compactMap({ $0 }) {
             ThrowawayDefaults.remove(suite)
         }
+        PromptHistoryStore.waitForWrites()  // a prompt-history write still queued would put the folder back
         try? FileManager.default.removeItem(at: dir)
         transport = nil
     }

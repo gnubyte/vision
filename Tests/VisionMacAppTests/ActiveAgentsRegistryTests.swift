@@ -24,6 +24,7 @@ final class ActiveAgentsRegistryTests: XCTestCase {
 
     override func tearDown() async throws {
         if let defaultsSuite { ThrowawayDefaults.remove(defaultsSuite) }
+        PromptHistoryStore.waitForWrites()  // a prompt-history write still queued would put the folder back
         try? FileManager.default.removeItem(at: dir)
         transport = nil
     }

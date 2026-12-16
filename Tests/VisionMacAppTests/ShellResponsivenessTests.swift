@@ -13,6 +13,7 @@ final class ShellResponsivenessTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        PromptHistoryStore.waitForWrites()  // a prompt-history write still queued would put the folder back
         try? FileManager.default.removeItem(at: root)
     }
 
