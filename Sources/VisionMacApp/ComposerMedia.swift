@@ -239,7 +239,7 @@ struct ComposerTray: View {
 
 extension MessageAttachment {
     /// Identity in a list without hashing the bytes on every redraw.
-    var trayID: String { "\(name)|\(data.count)|\(data.suffix(256).hashValue)" }
+    var trayID: String { "\(name)|\(data.byteFingerprint)" }
 }
 
 // MARK: - The cards
@@ -344,7 +344,7 @@ struct ImageCard: View {
     /// What the thumbnail is of, cheap to compare on every redraw (comparing the bytes themselves is not).
     private var sourceKey: String {
         switch source {
-        case .data(let data): return "\(data.count)|\(data.suffix(256).hashValue)|\(side)"
+        case .data(let data): return "\(data.byteFingerprint)|\(side)"
         case .file(let url): return "\(url.path)|\(side)"
         }
     }

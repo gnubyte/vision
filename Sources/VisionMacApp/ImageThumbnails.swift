@@ -211,13 +211,7 @@ enum ToolThumbnailCache {
         return cache
     }()
 
-    nonisolated static func key(_ data: Data) -> Int {
-        var hasher = Hasher()
-        hasher.combine(data.count)
-        hasher.combine(data.prefix(64))
-        hasher.combine(data.suffix(256))
-        return hasher.finalize()
-    }
+    nonisolated static func key(_ data: Data) -> Int { data.byteFingerprint }
 
     static func image(for key: Int) -> NSImage? { cache.object(forKey: NSNumber(value: key)) }
 
@@ -229,4 +223,17 @@ enum ToolThumbnailCache {
 struct DecodedImage: @unchecked Sendable {
     let image: NSImage?
     init(_ image: NSImage?) { self.image = image }
+}
+
+extension Data {
+    /// A cheap identity for a picture's bytes: its length and its first 64 and last 256 bytes, hashed byte by byte.
+    /// (Not `Data`'s own hash: on the Foundation in macOS 14 and 15 that reads only the first 80 bytes, so hashing
+    /// `suffix(256)` never reached the end and two pictures differing there shared a thumbnail.)
+    nonisolated var byteFingerprint: Int {
+        var hasher = Hasher()
+        hasher.combine(count)
+        prefix(64).withUnsafeBytes { hasher.combine(bytes: $0) }
+        suffix(256).withUnsafeBytes { hasher.combine(bytes: $0) }
+        return hasher.finalize()
+    }
 }
