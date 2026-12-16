@@ -18,6 +18,9 @@ final class TranscriptScrollDriver {
     var onFollowingChanged: ((Bool) -> Void)?
     /// Used only if the scroll view behind the transcript couldn't be found: SwiftUI's own scroll to the end.
     var fallbackScrollToEnd: ((_ animated: Bool) -> Void)?
+    /// Brings a row to the top of the visible area with SwiftUI's own scroll, which lays it out even when the lazy stack
+    /// hasn't (set by the transcript). Used to find the row held in place when the first, rough step missed it.
+    var scrollRowToTop: ((_ rowID: String) -> Void)?
     /// The person's own scrolling brought the top of the content within a screenful: time for the page before it.
     /// Called on a later turn of the run loop, never while a scroll notification is being handled.
     var onNearTop: (() -> Void)?
@@ -95,6 +98,8 @@ final class TranscriptScrollDriver {
         var height: CGFloat
         /// The rough step (by the content's growth) is made: from here on only the row itself moves the content.
         var grown = false
+        /// How many times the row was asked to the top of the visible area (`scrollRowToTop`), to lay it out.
+        var broughtIn = 0
         var generation: Int
     }
     private var topAnchor: TopAnchor?
@@ -103,6 +108,14 @@ final class TranscriptScrollDriver {
     /// the rows around it out over a few passes, each moving it a little (its guesses at rows above becoming
     /// measurements), and each is put right.
     static let topAnchorWait: TimeInterval = 0.4
+    /// The longest a hold lasts: on a slower Mac (or a busy one, twenty chats streaming) the stack can take a good part
+    /// of a second to lay out rows of uneven height around what is held, so the hold ends when the row has stayed put
+    /// for a few frames, not at a fixed time.
+    static let topAnchorLimit: TimeInterval = 2
+    /// How many frames in a row the held row must be found already in place before the hold lets go.
+    static let topAnchorSteadyFrames = 6
+    /// How many frames after the rough step the held row may stay out of sight before it is brought in.
+    static let topAnchorBringInAfter = 2
     private var nearTopScheduled = false
     /// The laid-out rows' markers (`TranscriptRowMarker`), so the one on screen can be found.
     private let rowMarkers = NSHashTable<TranscriptRowMarker.MarkerView>.weakObjects()
@@ -412,6 +425,11 @@ final class TranscriptScrollDriver {
             send(.programmaticScroll)
             return
         }
+        if topAnchor != nil, !state.isUserScrolling {
+            // Rows held in place while an earlier page goes in: the stack laying rows out, or the row brought in. Ours.
+            send(.programmaticScroll)
+            return
+        }
         if state.isUserScrolling, var anchor = topAnchor {
             // The person moved on while their rows were held in place: what they see now is what is held.
             if let offset = anchorRowOffset() { anchor.rowOffset = offset }
@@ -536,17 +554,11 @@ final class TranscriptScrollDriver {
         scroll.layoutSubtreeIfNeeded()
         restoreTopAnchor()
         watchTopAnchor(generation: generation, turnsLeft: Self.topAnchorTurns)
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.topAnchorWait) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.topAnchor?.generation == generation else { return }
-                self.restoreTopAnchor()
-                self.endTopAnchor()
-            }
-        }
+        watchTopAnchorFrames(generation: generation, started: CACurrentMediaTime(), steady: 0, missed: 0)
     }
 
-    /// How many turns of the run loop after an earlier page went in the row on screen is checked on, besides each
-    /// change of the content's size: the stack lays the rows around it out once it is scrolled to them.
+    /// How many turns of the run loop after an earlier page went in the row on screen is checked on at once, besides
+    /// each change of the content's size: the stack lays the rows around it out once it is scrolled to them.
     static let topAnchorTurns = 8
 
     private func watchTopAnchor(generation: Int, turnsLeft: Int) {
@@ -560,27 +572,71 @@ final class TranscriptScrollDriver {
         }
     }
 
+    /// Then once a frame, until the held row has been found in place for `topAnchorSteadyFrames` frames running (and
+    /// at least `topAnchorWait` has gone by), or `topAnchorLimit` is reached. A row still out of sight a couple of
+    /// frames after the rough step (the stack's guesses at the rows above were off by more than it showed) is brought
+    /// to the top, which lays it out; from there it is put exactly where it was.
+    private func watchTopAnchorFrames(generation: Int, started: CFTimeInterval, steady: Int, missed: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.topAnchor?.generation == generation else { return }
+                let result = self.restoreTopAnchor()
+                var missed = result == .notFound ? missed + 1 : 0
+                let steady = result == .inPlace ? steady + 1 : 0
+                let elapsed = CACurrentMediaTime() - started
+                if elapsed >= Self.topAnchorLimit
+                    || (steady >= Self.topAnchorSteadyFrames && elapsed >= Self.topAnchorWait) {
+                    self.endTopAnchor()
+                    return
+                }
+                if missed >= Self.topAnchorBringInAfter, !self.state.isUserScrolling {
+                    self.bringAnchorRowIn()
+                    missed = 0
+                }
+                self.watchTopAnchorFrames(generation: generation, started: started, steady: steady, missed: missed)
+            }
+        }
+    }
+
+    /// Asks SwiftUI to scroll the held row to the top (a few times a hold at most), so the stack lays it out and its
+    /// marker says where it is; then puts it back exactly.
+    private func bringAnchorRowIn() {
+        guard var anchor = topAnchor, anchor.grown, anchor.broughtIn < 3, let id = anchor.rowID,
+              let bring = scrollRowToTop else { return }
+        anchor.broughtIn += 1
+        topAnchor = anchor
+        scrollingProgrammatically = true
+        bring(id)
+        scrollView?.layoutSubtreeIfNeeded()
+        scrollingProgrammatically = false
+        restoreTopAnchor()
+    }
+
     /// Puts what the person was looking at back where it was on screen.
     ///
     /// The rows that are laid out are the ones around the visible area as it was, so the row held in place is
     /// usually not among them at first (its place now is a guess of the stack's). The first step moves the visible
     /// top down by the content's growth, which brings it about back on screen; once the stack has laid it out there,
     /// the row itself says exactly where it is, and every pass after that is put right by it.
-    private func restoreTopAnchor() {
-        guard var anchor = topAnchor else { return }
+    /// Says whether the held row was found already in place, found and moved back, or not found (not laid out).
+    @discardableResult
+    private func restoreTopAnchor() -> AnchorRestore {
+        guard var anchor = topAnchor else { return .notFound }
         guard let scroll = scrollView, let doc = scroll.documentView else {
             endTopAnchor()
-            return
+            return .notFound
         }
+        var foundRow = false
         let clip = scroll.contentView
         var target = clip.bounds
         if anchor.rowID != nil, let offset = anchorRowOffset() {
+            foundRow = true
             target.origin.y = TranscriptAnchor.originY(keepingRowAt: anchor.rowOffset, rowNow: offset,
                                                        originY: target.origin.y, flipped: doc.isFlipped)
         } else if !anchor.grown {
             let height = doc.frame.height
             // No new height yet (a size change of the visible area): wait for it.
-            guard abs(height - anchor.height) > 0.5 else { return }
+            guard abs(height - anchor.height) > 0.5 else { return .notFound }
             anchor.grown = true
             topAnchor = anchor
             // With no row to go by, this is all there is.
@@ -591,10 +647,10 @@ final class TranscriptScrollDriver {
                                                        documentMaxY: doc.frame.maxY, visibleHeight: target.height,
                                                        flipped: doc.isFlipped)
         } else {
-            return
+            return .notFound
         }
         let origin = clip.constrainBoundsRect(target).origin
-        guard abs(origin.y - clip.bounds.origin.y) > 0.5 else { return }
+        guard abs(origin.y - clip.bounds.origin.y) > 0.5 else { return foundRow ? .inPlace : .notFound }
         let before = position()
         scrollingProgrammatically = true
         clip.scroll(to: origin)
@@ -604,7 +660,10 @@ final class TranscriptScrollDriver {
         if state.isUserScrolling, let before, let after = position() {
             send(.earlierRowsShifted(after.offsetFromTop - before.offsetFromTop))
         }
+        return foundRow ? .moved : .notFound
     }
+
+    enum AnchorRestore { case inPlace, moved, notFound }
 
     private func endTopAnchor() {
         topAnchor = nil

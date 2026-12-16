@@ -364,6 +364,7 @@ final class TranscriptWindowTests: XCTestCase {
         var body: some View {
             let entries = session.entries
             let start = session.transcriptWindow.start(in: entries)
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if start > 0 {
@@ -392,6 +393,8 @@ final class TranscriptWindowTests: XCTestCase {
             }
             .coordinateSpace(name: "visible")
             .onChange(of: entries.count) { _, _ in scroll.rowsChanged() }
+            .onAppear { scroll.driver.scrollRowToTop = { id in proxy.scrollTo(id, anchor: .top) } }
+            }
         }
     }
 
@@ -408,6 +411,42 @@ final class TranscriptWindowTests: XCTestCase {
             return XCTFail("the row on top is laid out", file: file, line: line)
         }
         XCTAssertEqual(now, before.top, accuracy: 1, "\(before.id) stays where it was on screen", file: file, line: line)
+    }
+
+    /// How far the laid-out row `id`'s top is below the visible top, read off its marker view (nil while the stack
+    /// hasn't laid it out). Unlike the recorded frames, never stale.
+    private func liveOffset(of id: String, in scrollView: NSScrollView) -> CGFloat? {
+        let clip = scrollView.contentView
+        var found: CGFloat?
+        func walk(_ view: NSView) {
+            if let marker = view as? TranscriptRowMarker.MarkerView, marker.rowID == id, marker.window != nil,
+               !marker.isHiddenOrHasHiddenAncestor {
+                let frame = marker.convert(marker.bounds, to: clip)
+                found = clip.isFlipped ? frame.minY - clip.bounds.minY : clip.bounds.maxY - frame.maxY
+            }
+            view.subviews.forEach(walk)
+        }
+        scrollView.documentView.map(walk)
+        return found
+    }
+
+    /// The first laid-out row whose top is on screen, by the marker views.
+    private func firstLiveRow(in scrollView: NSScrollView) -> (id: String, offset: CGFloat)? {
+        let clip = scrollView.contentView
+        var best: (id: String, offset: CGFloat)?
+        func walk(_ view: NSView) {
+            if let marker = view as? TranscriptRowMarker.MarkerView, marker.window != nil,
+               !marker.isHiddenOrHasHiddenAncestor {
+                let frame = marker.convert(marker.bounds, to: clip)
+                let offset = clip.isFlipped ? frame.minY - clip.bounds.minY : clip.bounds.maxY - frame.maxY
+                if offset >= 0, offset < clip.bounds.height, offset < (best?.offset ?? .infinity) {
+                    best = (marker.rowID, offset)
+                }
+            }
+            view.subviews.forEach(walk)
+        }
+        scrollView.documentView.map(walk)
+        return best
     }
 
     private func spin(_ seconds: TimeInterval = 0.3) {
@@ -524,13 +563,23 @@ final class TranscriptWindowTests: XCTestCase {
         let doc = try XCTUnwrap(scrollView.documentView)
         let before = try XCTUnwrap(driver.position())
         let heightBefore = doc.frame.height
-        let onTop = topRow(frames)
+        let onTop = try XCTUnwrap(firstLiveRow(in: scrollView), "a row on screen has a marker")
+        let heldID = onTop.id
+        let heldBefore = onTop.offset
         scroll.loadEarlier()
+        // On a slow machine the stack lays rows of uneven height out over a good part of a second: wait for the hold
+        // to settle (it lets go once the row has stayed put), then look.
+        let settle = Date().addingTimeInterval(TranscriptScrollDriver.topAnchorLimit + 0.5)
         spin()
+        while driver.isHoldingRows, Date() < settle { spin(0.05) }
+        spin(0.1)
+        XCTAssertFalse(driver.isHoldingRows, "the hold lets go once what is on screen is steady")
         XCTAssertEqual(session.transcriptWindow.start(in: session.entries), 700)
         XCTAssertFalse(scroll.following)
-        // Whatever the stack made of the rows above (estimated or measured), what was on screen stays there.
-        assertSameRowOnTop(onTop, frames)
+        // Whatever the stack made of the rows above (estimated or measured), what was on screen stays there: the
+        // row is laid out (on screen) and exactly where it was.
+        let heldAfter = try XCTUnwrap(liveOffset(of: heldID, in: scrollView), "\(heldID) is laid out on screen")
+        XCTAssertEqual(heldAfter, heldBefore, accuracy: 1, "\(heldID) stays where it was on screen")
         XCTAssertGreaterThan(try XCTUnwrap(driver.position()).offsetFromTop, before.offsetFromTop + 1_000)
         XCTAssertGreaterThan(doc.frame.height, heightBefore)
     }

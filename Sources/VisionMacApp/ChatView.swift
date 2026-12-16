@@ -293,6 +293,9 @@ private struct TranscriptView: View {
                         proxy.scrollTo(bottomAnchor, anchor: .bottom)
                     }
                 }
+                // Rows are identified by their item ids (the ForEach's), so the row held in place while an earlier
+                // page goes in can be brought in and laid out when the stack's guesses at the rows above miss it.
+                scroll.driver.scrollRowToTop = { id in proxy.scrollTo(id, anchor: .top) }
                 scroll.show(session)
                 scroll.appeared()
             }
