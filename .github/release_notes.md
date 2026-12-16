@@ -9,7 +9,7 @@ prompt on first launch — right-click the app and choose **Open**, or run:
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
-## What's new in 0.22.1
+## What's new in 0.22.1 — DeepSeek, up-to-date plans, ElevenLabs and Meshy, chats that name themselves
 
 **Model providers**
 
@@ -27,6 +27,11 @@ xattr -d com.apple.quarantine /Applications/Vision.app
   Moonshot's keys come from platform.kimi.ai. The Qwen Coding Plan lists only the
   models it supports today, and Fireworks adds Kimi K3.1 Pro and DeepSeek V4.1
   Flash and drops gpt-oss-120b.
+- **Routes on retired models keep working.** A saved route on a model its service
+  has retired — Kimi Code's k3 and k3-256k (retiring December 18), Moonshot's
+  K2, the Qwen Coding Plan's qwen3-coder models, Fireworks' gpt-oss-120b — moves
+  to its replacement when Vision opens, and keeps its key and its place as the
+  main model.
 - **Qwen Token Plan.** Alibaba's newer credit-based plan joins the guide. Like
   the Coding Plan it is for interactive use only.
 - **The GLM Coding Plan's terms, plainly.** Z.ai limits the plan to the coding
