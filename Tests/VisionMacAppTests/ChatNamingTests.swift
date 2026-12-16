@@ -308,6 +308,36 @@ final class ChatNamingHostTests: XCTestCase {
         XCTAssertTrue(request.lastUser.contains("⟦EMAIL_1⟧"))
     }
 
+    func testARenameWhileRenameWithAIIsAskingStands() async throws {
+        let vm = transport.newSession(cwd: nil)
+        try await ask("look at the parser", in: vm)
+        try await waitUntil("the first name") { vm.title == "Parser Refactor Plan" }
+        FakeModelServer.reset { seen, _ in Self.isNaming(seen) ? .slow(0.4, "Lexer Cleanup Work") : .text(Self.reply) }
+        transport.renameWithAI(vm.id)
+        try await waitUntil("the request at the model") { !self.namingRequests.isEmpty }
+        transport.renameSession(vm.id, to: "Mine Now")
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertEqual(vm.title, "Mine Now", "the title the user typed while the model thought stands")
+        XCTAssertEqual(vm.titleSource, .user)
+    }
+
+    func testARouteMadeMaskedSinceTheLastTurnIsMaskedForNaming() async throws {
+        config.chatNaming = .off
+        var route = try XCTUnwrap(config.activeProvider)
+        route.isPrivate = true
+        config.activate(route)
+        ProviderClients.shield = ShieldPolicy()
+        let vm = transport.newSession(cwd: nil)
+        try await ask("Please email ann@example.com about the parser", in: vm)
+        // The route is no longer private: what goes to it is masked from now on, naming included.
+        route.isPrivate = false
+        config.activate(route)
+        transport.renameWithAI(vm.id)
+        try await waitUntil("the name") { vm.title == "Parser Refactor Plan" }
+        let request = try XCTUnwrap(namingRequests.first)
+        XCTAssertFalse(request.messages.contains { ($0["content"] ?? "").contains("ann@example.com") })
+    }
+
     func testFixedTitlesStay() async throws {
         transport.namingRule = .init(turnsBetween: 1, minimumInterval: 0)
         let vm = transport.newSession(cwd: nil)

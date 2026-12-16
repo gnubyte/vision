@@ -87,8 +87,9 @@ public final class AppTransport {
     /// request only clears its own entry (see `scheduleNaming`).
     @ObservationIgnored private var namingTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     /// Chats whose naming request has gone to the model (past waiting for the chat to be idle): a turn starting
-    /// stops it, since a naming request never runs beside the chat's own turn.
-    @ObservationIgnored private var namingAsking: Set<String> = []
+    /// stops it, since a naming request never runs beside the chat's own turn. Keyed to the request's token, so a
+    /// cancelled request finishing late can't clear the flag of the one that replaced it.
+    @ObservationIgnored private var namingAsking: [String: UUID] = [:]
     /// How often a title that only drifts is looked at again (tests shorten it).
     @ObservationIgnored var namingRule = ChatNaming.Rule.standard
     /// How long a waiting naming request sleeps between looks at whether its chat is idle (tests shorten it).
@@ -969,6 +970,7 @@ public final class AppTransport {
 
         vm.running = true
         vm.stopping = false
+        cancelNaming(sessionID, onlyIfAsking: true)
         let runner = Task { [weak self] in
             guard let self else { return }
             await self.runTaskGoal(vm: vm, taskID: taskID, resuming: resuming)
@@ -2109,6 +2111,7 @@ public final class AppTransport {
     private func compactNow(_ vm: SessionVM, focus: String?) async {
         let sessionID = vm.id
         vm.running = true
+        cancelNaming(sessionID, onlyIfAsking: true)
         defer {
             vm.running = false
             vm.activity = nil
@@ -3704,6 +3707,7 @@ public final class AppTransport {
     /// `/skill new …`: write a skill from this chat and queue it for approval.
     private func generateSkillFromChat(_ vm: SessionVM, goal: String) async {
         vm.running = true
+        cancelNaming(vm.id, onlyIfAsking: true)
         vm.activity = "Writing a skill…"
         defer { vm.running = false; vm.activity = nil; runTasks[vm.id] = nil }
         do {
@@ -3905,8 +3909,7 @@ public final class AppTransport {
     /// is the harness's, so it keeps up with the chat from then on.
     public func renameWithAI(_ id: String) {
         guard let vm = sessions.first(where: { $0.id == id }) else { return }
-        if let pending = namingTasks.removeValue(forKey: id) { pending.task.cancel() }
-        namingAsking.remove(id)
+        cancelNaming(id)
         scheduleNaming(vm, manual: true)
     }
 
@@ -3917,10 +3920,10 @@ public final class AppTransport {
         guard namingTasks[id] == nil else { return }
         let token = UUID()
         let task = Task { [weak self] in
-            await self?.runNaming(id, manual: manual)
+            await self?.runNaming(id, manual: manual, token: token)
             guard let self, self.namingTasks[id]?.token == token else { return }
             self.namingTasks[id] = nil
-            self.namingAsking.remove(id)
+            if self.namingAsking[id] == token { self.namingAsking[id] = nil }
         }
         namingTasks[id] = (token, task)
     }
@@ -3928,15 +3931,15 @@ public final class AppTransport {
     /// Stop a chat's naming request (the chat went, or its turn started while the model was being asked). What the
     /// chat did since the last look is kept, so the next turn that finishes asks again.
     private func cancelNaming(_ id: String, onlyIfAsking: Bool = false) {
-        guard !onlyIfAsking || namingAsking.contains(id) else { return }
+        guard !onlyIfAsking || namingAsking[id] != nil else { return }
         namingTasks.removeValue(forKey: id)?.task.cancel()
-        namingAsking.remove(id)
+        namingAsking[id] = nil
     }
 
     /// One naming request: wait until the chat is idle, ask the chat's own model (through the same client — and so
     /// the same sensitive-data shield — its turns use), and apply the answer if the title is still the harness's.
     /// Best-effort: a failure leaves the title as it is.
-    private func runNaming(_ id: String, manual: Bool) async {
+    private func runNaming(_ id: String, manual: Bool, token: UUID) async {
         var vm: SessionVM?
         while true {
             guard !Task.isCancelled, let current = sessions.first(where: { $0.id == id }) else { return }
@@ -3948,7 +3951,9 @@ public final class AppTransport {
         }
         guard let vm else { return }
         if !manual {
+            // The setting may have changed while it waited: Off names nothing, From the first reply names once.
             guard config.chatNaming != .off, titleSource(of: vm) == .auto else { return }
+            if config.chatNaming == .firstReply, vm.titleCheckedAt != nil { return }
         }
         guard let profile = namingRoute(for: vm) else {
             if manual { banner = "Couldn't name “\(vm.title)”: it has no model to ask." }
@@ -3960,7 +3965,11 @@ public final class AppTransport {
             currentTitle: vm.title, prompts: Self.recentPrompts(of: vm), reply: Self.latestReply(of: vm),
             files: vm.namingActivity.files, goal: vm.namingActivity.goal ?? vm.lastGoal)
         let request = ChatNaming.request(context, canKeep: canKeep, model: profile.model)
-        namingAsking.insert(id)
+        // What the title was when the model was asked: if anything renames the chat meanwhile (the user's Rename…,
+        // a queue task taking it over), that title stands — Rename with AI included.
+        let askedTitle = vm.title
+        let askedSource = titleSource(of: vm)
+        namingAsking[id] = token
         var answer = ""
         var failed = false
         do {
@@ -3970,9 +3979,10 @@ public final class AppTransport {
         } catch {
             failed = true
         }
-        namingAsking.remove(id)
+        if namingAsking[id] == token { namingAsking[id] = nil }
         guard !Task.isCancelled, sessions.contains(where: { $0 === vm }) else { return }
-        // The user renamed it while the model was thinking: their title stands.
+        // Renamed while the model was thinking (by the user, or by what took the chat over): that title stands.
+        guard vm.title == askedTitle, titleSource(of: vm) == askedSource else { return }
         if !manual, titleSource(of: vm) != .auto { return }
         // Asked and answered (or failed): the counting starts again, so a model that can't name the chat isn't
         // asked after every turn.
@@ -3994,7 +4004,17 @@ public final class AppTransport {
     /// conversation doesn't already go). None for a person's thread or a route Guardian holds the conversation of.
     private func namingRoute(for vm: SessionVM) -> ProviderProfile? {
         guard vm.person == nil else { return nil }
-        let route = engineKeys[vm.id]?.profile ?? config.activeProvider
+        // The route as it is set up now (its privacy — and so whether the shield masks — and its key), not the copy
+        // the chat's engine was built with: a route made masked since the last turn is masked here too. A route
+        // that is gone falls back to the active one, where the chat's next turn would go.
+        var route = config.activeProvider.map(effective)
+        if let last = engineKeys[vm.id]?.profile,
+           let stored = config.providers.first(where: { $0.routeID == last.routeID || effective($0).routeID == last.routeID }) {
+            var resolved = stored
+            let key = config.apiKey(for: stored)
+            resolved.apiKey = key.isEmpty ? nil : key
+            route = effective(resolved)
+        }
         guard let route, !route.isGuardianChatOnly else { return nil }
         return route
     }
