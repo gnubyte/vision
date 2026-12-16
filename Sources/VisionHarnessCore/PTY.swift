@@ -279,6 +279,29 @@ public final class PTY: @unchecked Sendable {
                                   maxCapture: Int = 200_000,
                                   onOutput: (@Sendable (Data) -> Void)? = nil)
                                   async -> (output: Data, exitStatus: Int32, timedOut: Bool) {
+        let report = await runCommandReport(command, cwd: cwd, cols: cols, rows: rows, timeout: timeout,
+                                            idleLimit: idleLimit, maxCapture: maxCapture, onOutput: onOutput)
+        return (report.output, report.exitStatus, report.timedOut)
+    }
+
+    /// How a one-shot command ended. `timedOut` covers both limits; `stoppedAtPrompt` says it was the idle one —
+    /// silent at what looked like a prompt — rather than the full timeout running out on a command that was
+    /// still at work, which must not be reported as waiting for input.
+    public struct CommandReport: Sendable {
+        public let output: Data
+        public let exitStatus: Int32
+        public let timedOut: Bool
+        public let stoppedAtPrompt: Bool
+    }
+
+    /// `runCommand`, also saying which limit stopped it.
+    public static func runCommandReport(_ command: String,
+                                        cwd: URL,
+                                        cols: UInt16 = 220, rows: UInt16 = 50,
+                                        timeout: TimeInterval,
+                                        idleLimit: TimeInterval? = nil,
+                                        maxCapture: Int = 200_000,
+                                        onOutput: (@Sendable (Data) -> Void)? = nil) async -> CommandReport {
         let job = CommandJob(timeout: timeout, idleLimit: idleLimit ?? Self.idleLimit(timeout),
                              maxCapture: maxCapture, onOutput: onOutput)
         // Cancelling the task (the user pressed Stop, or the engine's watchdog fired) kills the command: without
@@ -377,7 +400,7 @@ public final class PTY: @unchecked Sendable {
     /// measured with the uptime clock, which stops while the Mac sleeps — a lid closed mid-build must not make
     /// every command look hours late on wake.
     private final class CommandJob: @unchecked Sendable {
-        typealias Result = (output: Data, exitStatus: Int32, timedOut: Bool)
+        typealias Result = CommandReport
 
         private let queue = DispatchQueue(label: "vision.pty.runcommand", qos: .userInitiated)
         private let timeoutNanos: UInt64
@@ -400,6 +423,8 @@ public final class PTY: @unchecked Sendable {
         private var lastCPU: UInt64?
         private var sawOutput = false
         private var timedOut = false
+        /// The idle limit (silent at a prompt) stopped it, not the full timeout.
+        private var stoppedAtPrompt = false
         private var cancelled = false
         private var killed = false
         private var exited = false
@@ -409,7 +434,7 @@ public final class PTY: @unchecked Sendable {
         private var status: Int32?
 
         /// How often the limits are checked.
-        private static let tick: DispatchTimeInterval = .milliseconds(250)
+        private static var tick: DispatchTimeInterval { .milliseconds(250) }
         private static let tickNanos: UInt64 = 250_000_000
 
         init(timeout: TimeInterval, idleLimit: TimeInterval, maxCapture: Int,
@@ -596,6 +621,7 @@ public final class PTY: @unchecked Sendable {
             guard now &- quietSince > idleNanos else { return }
             guard PTY.looksLikePrompt(tail: tail, echoOff: echoIsOff()) else { return }
             timedOut = true
+            stoppedAtPrompt = true
             killChild()
         }
 
@@ -645,7 +671,8 @@ public final class PTY: @unchecked Sendable {
         private func complete(output: Data, status: Int32) {
             guard let completion else { return }
             self.completion = nil
-            completion((output, status, timedOut))
+            completion(CommandReport(output: output, exitStatus: status, timedOut: timedOut,
+                                     stoppedAtPrompt: stoppedAtPrompt))
         }
     }
 

@@ -316,6 +316,25 @@ final class ProcessHygieneTests: XCTestCase {
         XCTAssertTrue(String(decoding: result.output, as: UTF8.self).contains("finished"))
     }
 
+    /// A command still printing when its time runs out is slow, not stuck at a prompt: telling the model it
+    /// "appears to be waiting for interactive input" sends it looking for a prompt that isn't there.
+    func testATimeoutWhileStillPrintingIsNotReportedAsAPrompt() async {
+        let result = await RunShellCommandTool().execute(
+            args: JSONString(#"{"command":"while :; do echo tick; sleep 0.5; done","timeout":5}"#), in: context(owner: nil))
+        XCTAssertTrue(result.output.contains("timed out after 5s"), result.output)
+        XCTAssertFalse(result.output.contains("interactive input"), result.output)
+        XCTAssertTrue(result.output.contains("tick"), result.output)
+    }
+
+    func testAnIdleStopAtAPromptSaysSo() async {
+        let report = await PTY.runCommandReport("printf 'Continue? [y/N] '; sleep 8", cwd: tmp, timeout: 10, idleLimit: 1)
+        XCTAssertTrue(report.timedOut)
+        XCTAssertTrue(report.stoppedAtPrompt)
+        let slow = await PTY.runCommandReport("echo start; sleep 8", cwd: tmp, timeout: 2, idleLimit: 1)
+        XCTAssertTrue(slow.timedOut)
+        XCTAssertFalse(slow.stoppedAtPrompt, "the full timeout ran out; no prompt was seen")
+    }
+
     func testPromptHeuristic() {
         XCTAssertTrue(PTY.looksLikePrompt(tail: Data("Password: ".utf8), echoOff: false))
         XCTAssertTrue(PTY.looksLikePrompt(tail: Data("Compiling 50%\r".utf8), echoOff: false))
@@ -349,6 +368,25 @@ final class ProcessHygieneTests: XCTestCase {
         XCTAssertEqual(ProcessHygiene.fileLimitTarget(current: 256, hard: unlimited, perProcess: nil), 10_240)
         XCTAssertNil(ProcessHygiene.fileLimitTarget(current: 20_000, hard: unlimited, perProcess: 61_440),
                      "a bigger limit the app was launched with is kept")
+    }
+
+    /// The launch step really raises this process's soft limit (put back afterwards, so other tests see the
+    /// limit they started with).
+    func testRaisingTheFileLimitTakesEffectAndNeverLowersIt() throws {
+        var original = rlimit()
+        XCTAssertEqual(getrlimit(RLIMIT_NOFILE, &original), 0)
+        defer { var restore = original; _ = setrlimit(RLIMIT_NOFILE, &restore) }
+
+        var lowered = original
+        lowered.rlim_cur = min(original.rlim_cur, 256)
+        XCTAssertEqual(setrlimit(RLIMIT_NOFILE, &lowered), 0)
+        let expected = try XCTUnwrap(ProcessHygiene.fileLimitTarget(current: lowered.rlim_cur, hard: original.rlim_max,
+                                                                    perProcess: ProcessHygiene.maxFilesPerProcess()))
+        XCTAssertEqual(ProcessHygiene.raiseFileLimit(), expected)
+        var now = rlimit()
+        getrlimit(RLIMIT_NOFILE, &now)
+        XCTAssertEqual(now.rlim_cur, expected)
+        XCTAssertEqual(ProcessHygiene.raiseFileLimit(), expected, "a second call changes nothing")
     }
 
     func testChildCloseBoundIsSane() {

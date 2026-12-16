@@ -30,8 +30,8 @@ public struct RunShellCommandTool: ToolExecutor {
         // The pty is the controlling terminal; output streams straight into a
         // bounded tail. A prompt-block (silent at a prompt for ~45s) or the total
         // deadline stops the run and `timedOut` is set.
-        let result = await PTY.runCommand(command, cwd: context.workspace,
-                                          timeout: TimeInterval(timeoutSec), idleLimit: idle)
+        let result = await PTY.runCommandReport(command, cwd: context.workspace,
+                                                timeout: TimeInterval(timeoutSec), idleLimit: idle)
         // The terminal's control bytes (colours, cursor moves, a progress bar redrawn a thousand times) are noise
         // to a model and crowd out the error at the end: clean first, then fit.
         let text = PTYText.clean(String(decoding: result.output, as: UTF8.self))
@@ -45,8 +45,12 @@ public struct RunShellCommandTool: ToolExecutor {
             let note: String
             if text.isEmpty {
                 note = "Command timed out after \(timeoutSec)s (it produced no output)."
+            } else if result.stoppedAtPrompt {
+                note = "Stopped — the command appears to be waiting for interactive input (silent at a prompt for ~\(idle)s). Rerun with flags that answer the prompt, or tell the user what input it needs."
             } else {
-                note = "Stopped after \(timeoutSec)s limit — the command appears to be waiting for interactive input (silent for ~\(idle)s). Rerun with flags that answer the prompt, or tell the user what input it needs."
+                // The full limit ran out on a command that was still going (or quiet without looking like a
+                // prompt): calling that a prompt would send the model hunting for one that isn't there.
+                note = "Command timed out after \(timeoutSec)s while still running. If it needs longer, rerun with a larger timeout (up to 600), or start it with process_start and follow it with process_read."
             }
             return .init(output: "\(note)\n\(Self.terminalText(text))")
         }
