@@ -209,6 +209,17 @@ final class ImagePipelineInProcessTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
     }
 
+    func testASmallCaptureIsNeverEnlarged() throws {
+        // Re-encoding a capture smaller than the limit keeps its size: an enlarged frame costs tokens and says nothing
+        // new.
+        let url = temp("small.png")
+        try makeTestImage(width: 300, height: 120).write(to: url)
+        let out = try XCTUnwrap(ImagePipeline.prepare(pngAt: url, longEdge: 1600))
+        let dims = try XCTUnwrap(ImageSize.dimensions(of: out))
+        XCTAssertEqual(dims.width, 300)
+        XCTAssertEqual(dims.height, 120)
+    }
+
     func testNotAnImageFallsBackToTheBytesAndAMissingFileIsNil() throws {
         let url = temp("noise.png")
         let bytes = Data((0..<200).map { UInt8($0) })

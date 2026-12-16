@@ -36,7 +36,8 @@ enum ToolWatchdog {
         }
         let timer = Task {
             do {
-                try await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
+                // Capped at a year: a huge (or infinite) limit must not trap converting to nanoseconds.
+                try await Task.sleep(nanoseconds: UInt64(min(max(0, timeout), 31_536_000) * 1_000_000_000))
             } catch {
                 return  // the work finished, or the call was cancelled: nothing to time out
             }

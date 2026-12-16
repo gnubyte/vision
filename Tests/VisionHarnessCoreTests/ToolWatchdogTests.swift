@@ -41,6 +41,14 @@ final class ToolWatchdogTests: XCTestCase {
         XCTAssertEqual(result.output, "done")
     }
 
+    func testAnUnboundedLimitDoesNotTrap() async {
+        let result = await ToolWatchdog.run(timeout: .infinity) {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            return ToolResult(output: "done")
+        }
+        XCTAssertEqual(result.output, "done")
+    }
+
     func testTimesOutEvenWhenTheToolIgnoresCancellation() async {
         let gate = Gate()
         defer { gate.release() }
