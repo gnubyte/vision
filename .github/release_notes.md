@@ -23,7 +23,7 @@ xattr -d com.apple.quarantine /Applications/Vision.app
   thinking off, Kimi K3.1 Pro always thinks, and Fireworks tops out at `high`.
 - **The plans are up to date.** GLM-5.4 leads Z.ai's plan and API, and a China
   Coding Plan key comes from the Coding Plan page. K3.1 Pro leads Kimi Code and
-  the Moonshot API (Kimi's K3 and the K2 models retire this month), and
+  the Moonshot API (Kimi Code's k3 models and Moonshot's K2 models retire this month), and
   Moonshot's keys come from platform.kimi.ai. The Qwen Coding Plan lists only the
   models it supports today, and Fireworks adds Kimi K3.1 Pro and DeepSeek V4.1
   Flash and drops gpt-oss-120b.
