@@ -83,7 +83,7 @@ final class PlanGuideModelTests: XCTestCase {
         XCTAssertEqual(backend.calls, ["ping:qwen3.7-plus"], "the Coding Plan's /models isn't relied on")
         guide.next()
         XCTAssertEqual(guide.selectedModel, "qwen3.7-plus", "the recommended model is picked")
-        guide.pick("qwen3-coder-plus")
+        guide.pick("glm-5")
         guide.next()
         guide.next()
         try await waitUntil("the hello") { guide.hello != nil }
@@ -91,7 +91,7 @@ final class PlanGuideModelTests: XCTestCase {
         XCTAssertEqual(route.kind, .openAICompat)
         XCTAssertEqual(route.name, "Qwen Coding Plan (China)")
         XCTAssertEqual(route.baseURL, "https://coding.dashscope.aliyuncs.com/v1")
-        XCTAssertEqual(route.model, "qwen3-coder-plus")
+        XCTAssertEqual(route.model, "glm-5")
         XCTAssertEqual(route.interactiveOnly, true, "the plan's terms")
         XCTAssertNil(route.isPrivate, "the default (not private) isn't stored as a choice")
         XCTAssertFalse(route.isPrivateRoute)
@@ -132,8 +132,38 @@ final class PlanGuideModelTests: XCTestCase {
         second.go(.check)
         try await waitUntil("the check") { second.checked || second.checkError != nil }
         XCTAssertTrue(second.checked)
-        XCTAssertEqual(fallback.calls.last, "ping:kimi-k2.7-code")
-        XCTAssertEqual(second.models.map(\.id), ["kimi-k2.7-code"])
+        XCTAssertEqual(fallback.calls.last, "ping:kimi-k3.1-pro")
+        XCTAssertEqual(second.models.map(\.id), ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"])
+    }
+
+    func testDeepSeeksAPIEndToEnd() async throws {
+        let backend = FakePlanBackend()
+        backend.listResult = .success(["deepseek-flash", "deepseek-v4-pro"])
+        let c = config()
+        let guide = PlanGuideModel(backend: backend, config: c)
+        guide.choose("deepseek-api")
+        XCTAssertFalse(guide.isPrivate, "an online service")
+        guide.next()
+        guide.openKeyPage()
+        XCTAssertEqual(backend.opened.first?.absoluteString, "https://platform.deepseek.com/api_keys")
+        guide.next()
+        guide.key = "fw_wrong"
+        XCTAssertNotNil(guide.keyProblem)
+        guide.key = "sk-deep"
+        XCTAssertNil(guide.keyProblem)
+        guide.next()
+        try await waitUntil("the check") { guide.checked }
+        XCTAssertEqual(backend.calls, ["list:https://api.deepseek.com:sk-deep"])
+        XCTAssertEqual(guide.models.map(\.id), ["deepseek-v4-pro", "deepseek-flash"])
+        guide.go(.done)
+        try await waitUntil("the hello") { guide.hello != nil }
+        let route = try XCTUnwrap(guide.saved)
+        XCTAssertEqual(route.name, "DeepSeek")
+        XCTAssertEqual(route.model, "deepseek-v4-pro")
+        XCTAssertEqual(route.baseURL, "https://api.deepseek.com")
+        XCTAssertFalse(route.isPrivateRoute)
+        XCTAssertNil(route.interactiveOnly)
+        XCTAssertEqual(c.apiKey(for: route), "sk-deep")
     }
 
     func testAWrongKeyIsExplainedAndTheUserCanTurnPrivacyOn() async throws {
