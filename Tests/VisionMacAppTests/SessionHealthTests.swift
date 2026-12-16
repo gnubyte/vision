@@ -322,7 +322,7 @@ final class SessionHealthHostTests: XCTestCase {
         XCTAssertEqual(stateMentioning(vm.id), [])
     }
 
-    func testReleasingATimelineLetsTheTranscriptGoAndKeepsTheShieldChips() async throws {
+    func testReleasingATimelineKeepsTheTranscriptAndTheShieldChips() async throws {
         let vm = transport.newSession(cwd: nil)
         try await ask("first", in: vm)
         try await ask("second", in: vm)
@@ -340,15 +340,16 @@ final class SessionHealthHostTests: XCTestCase {
         XCTAssertTrue(transport.releaseTimeline(vm))
         XCTAssertFalse(vm.loaded)
         XCTAssertTrue(vm.entries.isEmpty)
-        XCTAssertFalse(holds("transcripts", for: vm.id), "the next message rebuilds it from the timeline")
-        XCTAssertFalse(holds("engines", for: vm.id))
+        let transcript = transport.transcriptForTesting(vm.id)
+        XCTAssertNotNil(transcript, "the agent keeps exactly what it saw (tool output, pictures), not a replay of the timeline")
+        XCTAssertFalse(holds("engines", for: vm.id), "the engine is rebuilt as it was")
 
         transport.hydrate(vm)
         let reloaded = vm.entries.filter { $0.message?.role == .assistant }
         XCTAssertEqual(reloaded.count, 2)
         XCTAssertEqual(vm.masked[reloaded[1].id], report, "the chip comes back on the same answer")
         XCTAssertNil(vm.masked[reloaded[0].id])
-        XCTAssertTrue(holds("transcripts", for: vm.id), "and the transcript is rebuilt from it")
+        XCTAssertEqual(transport.transcriptForTesting(vm.id)?.count, transcript?.count, "reopening doesn't replace it")
 
         // Carrying on works as before.
         try await ask("third", in: vm)
@@ -417,8 +418,22 @@ final class SessionHealthHostTests: XCTestCase {
         let onScreen = transport.newSession(cwd: nil)
         try await ask("hello", in: onScreen)
         XCTAssertEqual(transport.selectedID, onScreen.id)
+        transport.log.flush(wait: true)
+        let file = transport.log.storedFile(background.id).url
+        let before = try Data(contentsOf: file)
+
+        // A chat clicked past (its timeline let go, its transcript kept) gives that up too.
+        let clickedPast = transport.newSession(cwd: nil)
+        try await ask("hello", in: clickedPast)
+        transport.selectedID = onScreen.id
+        XCTAssertTrue(transport.releaseTimeline(clickedPast))
+        XCTAssertTrue(holds("transcripts", for: clickedPast.id))
+        transport.log.flush(wait: true)
 
         transport.relieveMemoryPressure(critical: false)
+        XCTAssertFalse(holds("transcripts", for: clickedPast.id))
+        transport.log.flush(wait: true)
+        XCTAssertEqual(try Data(contentsOf: file), before, "nothing is re-encoded and rewritten while memory is tight")
         XCTAssertFalse(background.loaded)
         XCTAssertFalse(holds("transcripts", for: background.id))
         XCTAssertTrue(onScreen.loaded, "the chat on screen stays")

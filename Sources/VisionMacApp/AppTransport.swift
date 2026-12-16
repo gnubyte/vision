@@ -795,13 +795,17 @@ public final class AppTransport {
     /// — and, unless the user is looking at it, the displayed timeline too (it is read back from disk when opened).
     /// Finished queue tasks, automation runs and memory pressure all come here. Does nothing to a chat that is
     /// working or waiting on someone. Returns whether it let anything go.
+    ///
+    /// `persistTimeline: false` skips rewriting the chat's file from its timeline. Memory pressure passes it: an
+    /// interactive chat's file already has every row as it happened (the opened-chats limit lets timelines go the
+    /// same way), and re-encoding twenty whole chats is the last thing to do while memory is tight.
     @discardableResult
-    func evictIdle(_ sessionID: String) -> Bool {
+    func evictIdle(_ sessionID: String, persistTimeline: Bool = true) -> Bool {
         guard let vm = sessions.first(where: { $0.id == sessionID }), isIdleForEviction(vm) else { return false }
         // Save the current display timeline (compaction dividers included) so
         // a later re-open / resume starts from the compacted summary. Only a
         // fully loaded timeline may replace what's on disk.
-        if vm.loaded {
+        if persistTimeline, vm.loaded {
             log.resync(sessionID, rows: Self.logRows(for: vm.entries, sessionID: sessionID))
         }
         dropModelState(sessionID)
@@ -826,6 +830,14 @@ public final class AppTransport {
     /// The model-facing state of a chat, which the next turn rebuilds from its timeline.
     private func dropModelState(_ sessionID: String) {
         transcripts[sessionID] = nil
+        dropEngine(sessionID)
+    }
+
+    /// The model transcript held for a chat (tests).
+    func transcriptForTesting(_ sessionID: String) -> [LLMMessage]? { transcripts[sessionID] }
+
+    /// The chat's engine and what it was built from; the next turn builds them again exactly as they were.
+    private func dropEngine(_ sessionID: String) {
         engines[sessionID] = nil
         engineKeys[sessionID] = nil
         systemPrompts[sessionID] = nil
@@ -1344,11 +1356,13 @@ public final class AppTransport {
     }
 
     /// Let a chat's displayed timeline go, if nothing needs it: not open, not working, not waiting on anyone, and no
-    /// message still waiting for the agent to read it. The model's transcript and engine go with it: the next message
-    /// rebuilds them from the timeline, as it does after a queue task is evicted, so a chat clicked past long ago
-    /// holds nothing but its row. Pictures a tool captured are let go too (they are previews; a chat reopened from
-    /// disk never had them either), and the shield's chips are kept aside by their answer's place in the timeline and
-    /// put back when it loads (see `heldMasks`). Returns whether it went.
+    /// message still waiting for the agent to read it. Its engine goes with it (the next turn builds it again as it
+    /// was). The model's transcript stays: rebuilt from the timeline it would keep only a line per tool call and none
+    /// of the pictures, and with a dozen chats open the user clicks past one and back all day — the agent mustn't
+    /// forget what it read each time. (It is bounded by the context window; memory pressure, a finished queue task
+    /// and an automation run's end let it go too, see `evictIdle`.) Pictures a tool captured are let go (they are
+    /// previews; a chat reopened from disk never had them either), and the shield's chips are kept aside by their
+    /// answer's place in the timeline and put back when it loads (see `heldMasks`). Returns whether it went.
     @discardableResult
     func releaseTimeline(_ vm: SessionVM) -> Bool {
         guard vm.loaded, vm.id != selectedID, isIdleForEviction(vm),
@@ -1362,7 +1376,7 @@ public final class AppTransport {
         log.release(vm.id)
         vm.entries = []
         vm.loaded = false
-        dropModelState(vm.id)
+        dropEngine(vm.id)
         return true
     }
 
@@ -4339,7 +4353,7 @@ public final class AppTransport {
         var evicted = 0
         for vm in sessions where vm.id != selectedID {
             guard vm.loaded || transcripts[vm.id] != nil || engines[vm.id] != nil else { continue }
-            if evictIdle(vm.id) { evicted += 1 }
+            if evictIdle(vm.id, persistTimeline: false) { evicted += 1 }
         }
         Markdown.clearCaches()
         ToolThumbnailCache.removeAll()
