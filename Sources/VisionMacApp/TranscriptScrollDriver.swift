@@ -505,7 +505,7 @@ final class TranscriptScrollDriver {
             restoreTopAnchor()
             // And once more after this turn's layout, for rows whose place is set after the content's size.
             DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated { self?.restoreTopAnchor() }
+                MainActor.assumeIsolated { _ = self?.restoreTopAnchor() }
             }
             send(.earlierRowsAdded)
             return
