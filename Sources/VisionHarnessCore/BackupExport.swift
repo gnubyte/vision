@@ -71,7 +71,7 @@ public enum BackupExport {
         to destination: URL,
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         appSupportFolderNames: [String] = ["Vision", "DSHMac"],
-        keychainServices: [String] = ["Vision.vault", "Vision.provider", "Vision.guardian",
+        keychainServices: [String] = ["Vision.vault", "Vision.provider", "Vision.guardian", "Vision.integrations",
                                       "DSHMac.vault", "DSHMac.provider", "DSHMac.guardian"],
         defaultsIDs: [String] = ["com.503cm.vision.mac", "dev.local.dsh.mac"],
         includeOpenClaw: Bool = true,

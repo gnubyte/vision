@@ -234,6 +234,8 @@ public final class AppTransport {
         var imageLimit = ImageBudget.defaultMaxImages
         /// The device tools and what the prompt says about testing on a device (nil = none for this chat).
         var devices: String? = nil
+        /// The integrations whose key is saved: their tools and the prompt's lines about them.
+        var integrations: Set<Integration> = []
     }
 
     /// Everything about skills one turn needs: what exists, what's on, and the prompt text.
@@ -1425,6 +1427,9 @@ public final class AppTransport {
         // A phone app's project, or the Device pane open: the device tools, and how to test on a device.
         let devices = deviceBlock(for: vm)
         if let devices { prompt += "\n\n" + devices }
+        // ElevenLabs and Meshy, when their keys are saved (see `IntegrationRules`).
+        let integrations = config.configuredIntegrations
+        if let block = IntegrationRules.block(for: integrations) { prompt += "\n\n" + block }
         systemPrompts[sessionID] = prompt
 
         let builtins = ToolRegistry.standard(agents: agentCatalog(for: vm), servers: servers.isEmpty ? nil : servers)
@@ -1512,6 +1517,11 @@ public final class AppTransport {
         if devices != nil {
             extra.append(contentsOf: ToolRegistry.deviceTools(hub: deviceHub, grants: deviceGrants(for: sessionID)))
         }
+        // The user's own ElevenLabs and Meshy accounts: a tool each while its key is saved. The key is read from the
+        // Keychain when a call runs and never enters the prompt.
+        extra.append(contentsOf: ToolRegistry.integrationTools(keys: config.integrationKeys,
+                                                               speechDefaults: { ReadAloudSettings.speechDefaults },
+                                                               only: integrations))
         let registry = builtins.adding(extra)
 
         var engineConfig = EngineConfig(maxIterations: Self.chatStepLimit,
@@ -3174,7 +3184,7 @@ public final class AppTransport {
                             backups: backups, servers: subagentServerEntries, unattended: unattended,
                             folders: vm.additionalFolders, agentMode: vm.isAgent,
                             agentSkills: config.agentSavesSkills, imageLimit: imageLimit(for: profile),
-                            devices: deviceBlock(for: vm))
+                            devices: deviceBlock(for: vm), integrations: config.configuredIntegrations)
         if let previous = engineKeys[sessionID], previous.profile.model != profile.model {
             vm.note("The server is now serving `\(profile.model)` (was `\(previous.profile.model)`) — switched to it, \(window.formatted())-token window.")
         }

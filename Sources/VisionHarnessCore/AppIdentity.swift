@@ -43,6 +43,9 @@ public enum AppIdentity {
         /// The Guardian sign-in: session token, email, deployment address
         /// (accounts "token", "email", "address").
         public static let guardian = "Vision.guardian"
+        /// API keys for the services the agent's tools call that aren't model routes: ElevenLabs, Meshy
+        /// (account = the integration's id, see `Integration`).
+        public static let integrations = "Vision.integrations"
     }
 
     /// The app's version from its bundle ("0.15.0"); "dev" in a test run or an unbundled build.

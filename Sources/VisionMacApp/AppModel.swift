@@ -25,7 +25,7 @@ enum WorkspaceMode: String, CaseIterable, Identifiable {
     }
 }
 
-enum SettingsTab: Hashable { case general, models, spark, guardian, skills, computer, plugins, editor, automations }
+enum SettingsTab: Hashable { case general, models, spark, guardian, skills, computer, plugins, editor, automations, integrations }
 enum SkillsAction: Equatable { case generate, importSkills, newManual }
 
 /// A pending "new chat in a worktree", waiting for its name.
@@ -166,10 +166,13 @@ final class AppModel {
                 .init(id: record.id, text: record.text, at: record.at, outcome: outcome, chatID: chatID),
             ]) }
         }
-        // Requests to models that aren't private go through the sensitive-data shield: the user's settings, and
-        // every secret in the Credentials Vault.
+        // Requests to models that aren't private go through the sensitive-data shield: the user's settings, every
+        // secret in the Credentials Vault, and the integrations' API keys (should one ever turn up in a chat).
         let vault = transport.vault
-        let policy = ShieldPolicy(settings: config.shield, vaultValues: { vault.valuesForRedaction().map(\.value) })
+        let integrationKeys = config.integrationKeys
+        let policy = ShieldPolicy(settings: config.shield, vaultValues: {
+            vault.valuesForRedaction().map(\.value) + Integration.allCases.compactMap { integrationKeys.key(for: $0) }
+        })
         ProviderClients.shield = policy
         mode = WorkspaceMode(rawValue: config.lastMode) ?? .chat
         showWizard = !config.wizardCompleted || !config.isConfigured
@@ -193,6 +196,8 @@ final class AppModel {
             // Clients are made with the engines: the next turn makes them again.
             transport.resetRouteCache()
         }
+        // Read Aloud says in the banner when an ElevenLabs voice failed and the system voice took over.
+        SpeechReader.shared.onNotice = { [weak transport] message in transport?.note(message) }
         transport.isServerSwitching = { spark.isSwitchingMainModel }
         transport.onSwapCommand = { arg, vm in
             Task { @MainActor in await spark.handleCommand(arg, in: vm) }
