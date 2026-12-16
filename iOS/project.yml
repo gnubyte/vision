@@ -36,6 +36,8 @@ targets:
         group: VisionHarnessCore
       - path: ../Sources/VisionHarnessCore/Compaction.swift
         group: VisionHarnessCore
+      - path: ../Sources/VisionHarnessCore/ComposerLinks.swift
+        group: VisionHarnessCore
       - path: ../Sources/VisionHarnessCore/IdentityMigration.swift
         group: VisionHarnessCore
       - path: ../Sources/VisionHarnessCore/IsolatedRun.swift

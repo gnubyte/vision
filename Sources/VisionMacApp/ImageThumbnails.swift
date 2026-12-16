@@ -193,8 +193,8 @@ private struct ToolFrameThumbnail: View {
             // Enough pixels for the height on a Retina screen, and for a wide frame's width.
             // (A picture ImageIO can't thumbnail is decoded whole, as the strip always did, rather than never.)
             let decoded = await Task.detached(priority: .utility) {
-                ImageThumbnails.image(from: data, maxEdge: 600) ?? NSImage(data: data)
-            }.value
+                DecodedImage(ImageThumbnails.image(from: data, maxEdge: 600) ?? NSImage(data: data))
+            }.value.image
             guard !Task.isCancelled, let decoded else { return }
             ToolThumbnailCache.insert(decoded, for: key)
             image = decoded
@@ -222,4 +222,11 @@ enum ToolThumbnailCache {
     static func image(for key: Int) -> NSImage? { cache.object(forKey: NSNumber(value: key)) }
 
     static func insert(_ image: NSImage, for key: Int) { cache.setObject(image, forKey: NSNumber(value: key)) }
+}
+
+/// A picture decoded off the main thread, handed back to it. `NSImage` is only `Sendable` in newer SDKs (Swift 6.1's
+/// refuses to send it); a freshly decoded image that nothing else holds is safe to hand over.
+struct DecodedImage: @unchecked Sendable {
+    let image: NSImage?
+    init(_ image: NSImage?) { self.image = image }
 }

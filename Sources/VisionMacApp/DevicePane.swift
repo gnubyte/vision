@@ -282,8 +282,8 @@ struct DevicePane: View {
             let png = shot.png
             let edge = Self.pictureEdge
             let image = await Task.detached(priority: .utility) {
-                ImageThumbnails.image(from: png, maxEdge: edge) ?? NSImage(data: png)
-            }.value
+                DecodedImage(ImageThumbnails.image(from: png, maxEdge: edge) ?? NSImage(data: png))
+            }.value.image
             guard shownID == device.id else { return true }
             picture.show(image, pixels: CGSize(width: shot.width, height: shot.height))
             return true

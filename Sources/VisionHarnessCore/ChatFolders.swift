@@ -11,7 +11,7 @@ import Foundation
 
 public enum ChatFolders {
     /// How a folder is written at the end of a message, before its absolute path.
-    public static let linePrefix = "Attached folder: "
+    public static let linePrefix = ComposerLinks.folderPrefix
 
     /// The line for one folder.
     public static func line(_ folder: String) -> String { linePrefix + folder }

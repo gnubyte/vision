@@ -92,7 +92,9 @@ final class TranscriptScrollDriver {
     /// More pins than this in one second means the layout is feeding itself: stop until the next change.
     static let maxPinsPerSecond = 90
 
-    nonisolated deinit {
+    // (A plain deinit: on Swift 6.1, CI's compiler, `nonisolated deinit` is refused, and either way a main-actor
+    // class's deinit runs without the actor, which the observer and monitor fields allow.)
+    deinit {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
     }

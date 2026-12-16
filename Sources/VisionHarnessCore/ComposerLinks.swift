@@ -48,6 +48,9 @@ public struct ComposerLink: Hashable, Sendable, Codable {
 }
 
 public enum ComposerLinks {
+    /// How a linked folder is written at the end of a message, before its absolute path (`ChatFolders` reads the same
+    /// lines; the text lives here so the iPhone app, which has no folder chips, still parses them).
+    public static let folderPrefix = "Attached folder: "
     /// How a linked file is written at the end of a message, before its absolute path.
     public static let filePrefix = "Attached file: "
     /// How a kept picture is written in a recalled prompt, before its absolute path.
@@ -55,7 +58,7 @@ public enum ComposerLinks {
 
     public static func prefix(for kind: ComposerLink.Kind) -> String {
         switch kind {
-        case .folder: ChatFolders.linePrefix
+        case .folder: folderPrefix
         case .file: filePrefix
         case .image: imagePrefix
         }
