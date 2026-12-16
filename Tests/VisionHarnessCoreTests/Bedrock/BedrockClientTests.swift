@@ -201,6 +201,8 @@ final class BedrockClientTests: XCTestCase {
         session.invalidateAndCancel()
         FakeBedrock.reset(nil)
         BedrockClient.idleTimeout = 600
+        BedrockClient.streamingIdleTimeout = 150
+        BedrockClient.idleLimits.reset()
         BedrockClient.listModelsTimeout = 20
         super.tearDown()
     }
@@ -645,6 +647,20 @@ final class BedrockClientTests: XCTestCase {
         XCTAssertEqual(retry(error), "untilAvailable")
         XCTAssertLessThan(Date().timeIntervalSince(started), 4, "the watchdog fired at the idle limit, not at some later timeout")
         try await waitUntil("the request to be cancelled") { FakeBedrock.stops >= 1 }
+    }
+
+    func testAModelThatPausesLongMidReplyGetsLongerOnTheNextTry() async throws {
+        // A reply that starts, then goes quiet longer than the mid-reply limit (a model that sends its tool call
+        // only once it is whole): the first try is cut, the next one on the same model is given twice as long.
+        BedrockClient.streamingIdleTimeout = 1
+        let pieces = [FakeBedrock.Piece(delay: 0.01, data: Data(EventStreamFrames.messageStart() + EventStreamFrames.textDelta(0, "a"))),
+                      FakeBedrock.Piece(delay: 1.5, data: Data(EventStreamFrames.textDelta(0, "b") + EventStreamFrames.stop("end_turn")))]
+        FakeBedrock.reset { _ in .trickle(status: 200, headers: FakeBedrock.eventStreamHeaders, pieces: pieces) }
+        guard let error = await failure(client()) else { return }
+        guard case .sse(let why) = error else { return XCTFail("\(error)") }
+        XCTAssertEqual(why, "no data from Bedrock for 1 s")
+        let result = try await collect(client())
+        XCTAssertEqual(result.text, "ab")
     }
 
     func testTheIdleLimitIsReportedInWholeSeconds() async {

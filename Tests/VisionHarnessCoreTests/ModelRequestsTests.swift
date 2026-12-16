@@ -345,6 +345,25 @@ final class ModelRequestsTests: XCTestCase {
         XCTAssertEqual(text, "ok")
     }
 
+    func testAUsedUpQuotaHoldsTheOtherChatsOnlyBriefly() async throws {
+        let quota = #"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#
+        StallingServer.reset { _ in .init(status: 429, headers: ["Content-Type": "application/json"], first: quota, rest: "") }
+        let profile = route("quota.test")
+        do {
+            _ = try await collect(OpenAIClient(profile: profile))
+            XCTFail("quota")
+        } catch {
+            XCTAssertEqual(RequestRetry.hint(for: error), RequestRetry.quotaWait, "this chat waits the long wait")
+        }
+        // The others pause a minute, not fifteen: a resend after the account is topped up must get through.
+        let hold = try XCTUnwrap(RouteCooldown.shared.active(RouteCooldown.key(for: profile)))
+        XCTAssertLessThanOrEqual(hold.until.timeIntervalSinceNow, OpenAIClient.quotaHold + 1)
+        // A wait the server named holds everyone that long.
+        let named = OpenAIClient.throttle(status: 429, headers: ["Retry-After": "120"], body: quota)!
+        XCTAssertEqual(OpenAIClient.sharedHold(named, headers: ["Retry-After": "120"]), 120)
+        XCTAssertEqual(RequestRetry.hint(for: named), RequestRetry.quotaWait)
+    }
+
     // MARK: The per-host gate
 
     func testTheGateAdmitsInOrderAndAStoppedWaiterLeavesTheQueue() async throws {

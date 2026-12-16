@@ -426,9 +426,10 @@ public struct OpenAIClient: LLMClient {
                 throw LLMError.overflow(limit: 0, detail: "request too large for the server (HTTP 413)")
             }
             if let throttled = Self.throttle(status: http.statusCode, headers: http.allHeaderFields, body: body) {
-                // Every chat on this route waits as long, not just this one (see `RouteCooldown`).
-                if case .throttled(let status, let wait?, let body) = throttled {
-                    RouteCooldown.shared.hold(RouteCooldown.key(for: profile), for: wait, status: status, body: body)
+                // Every chat on this route waits too, not just this one (see `RouteCooldown`).
+                if case .throttled(let status, _, let body) = throttled,
+                   let hold = Self.sharedHold(throttled, headers: http.allHeaderFields) {
+                    RouteCooldown.shared.hold(RouteCooldown.key(for: profile), for: hold, status: status, body: body)
                 }
                 throw throttled
             }
@@ -536,6 +537,19 @@ public struct OpenAIClient: LLMClient {
 
     /// How long every chat on a route pauses after a plain 429 that named no wait.
     static let plainThrottlePause: TimeInterval = 10
+
+    /// How long every chat on a route pauses after a used-up quota whose server named no wait. Shorter than the
+    /// fifteen minutes this chat waits (`RequestRetry.quotaWait`), which is only a guess: once someone tops the
+    /// account up, a message sent again must not be refused unsent for a quarter of an hour.
+    static let quotaHold: TimeInterval = 60
+
+    /// How long a throttle holds every chat on the route: the wait the server named, else (a used-up quota) a
+    /// short pause.
+    static func sharedHold(_ throttled: LLMError, headers: [AnyHashable: Any], now: Date = Date()) -> TimeInterval? {
+        guard case .throttled(_, let wait?, _) = throttled else { return nil }
+        if let named = RequestRetry.retryAfter(headers: headers, now: now) { return min(named, RequestRetry.longestHint) }
+        return min(wait, quotaHold)
+    }
 
     /// A refused reply as a throttle with a wait, when it is one: a 429 or 503 whose headers name a wait
     /// (Retry-After, a used-up rate limit's reset), or a 429 saying the quota is used up (a long fixed wait, unless

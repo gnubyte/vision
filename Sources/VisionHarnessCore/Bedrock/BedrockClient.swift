@@ -23,6 +23,11 @@ public struct BedrockClient: ProviderClient {
     /// like a working one for the whole `idleTimeout`. Seconds; a test hook as much as a setting.
     nonisolated(unsafe) public static var streamingIdleTimeout: TimeInterval = 150
 
+    /// The mid-reply limit per model: `streamingIdleTimeout`, doubled for a model whose reply had to be cut (one
+    /// that sends a long tool call only once it is whole would otherwise be cut on every try; see
+    /// `StreamIdleLimits`). Never above `idleTimeout`.
+    static let idleLimits = StreamIdleLimits(cap: .infinity)
+
     /// SigV4 signs both the runtime and the control plane as "bedrock".
     public static let signingName = "bedrock"
 
@@ -221,16 +226,20 @@ public struct BedrockClient: ProviderClient {
         var reply = ConverseReply { type, message in
             self.map(BedrockError(status: 0, type: type, message: message), model: model)
         }
-        let idle = IdleClock(limit: Self.idleTimeout)
+        let idleKey = "\(profile.baseURL)|\(profile.awsRegion ?? "")|\(model)"
+        let streamingLimit = min(Self.idleTimeout, Self.idleLimits.limit(for: idleKey, base: Self.streamingIdleTimeout))
+        let idle = IdleClock(limit: Self.idleTimeout, poll: streamingLimit / 4)
         do {
             for try await frame in Self.idleLimited(AWSEventStream.frames(from: bytes), clock: idle) {
                 if let delta = try reply.handle(frame) {
                     // The reply has started: from now on a long silence means a dead stream, not thinking.
-                    idle.started(limit: Self.streamingIdleTimeout)
+                    idle.started(limit: streamingLimit)
                     emit(delta)
                 }
             }
         } catch let idle as IdleTimeout {
+            // Cut mid-reply: the next try on this model may go quiet for longer.
+            if idle.replying { Self.idleLimits.lengthen(idleKey, after: idle.seconds) }
             throw LLMError.sse("no data from Bedrock for \(Int(idle.seconds)) s")
         } catch let error as AWSEventStreamError {
             throw LLMError.sse(error.message)
@@ -245,7 +254,11 @@ public struct BedrockClient: ProviderClient {
 
     // MARK: Watching a stream
 
-    private struct IdleTimeout: Error { let seconds: TimeInterval }
+    private struct IdleTimeout: Error {
+        let seconds: TimeInterval
+        /// The reply had started (the shorter mid-reply limit ran out, not the prefill's).
+        let replying: Bool
+    }
 
     /// When the last frame arrived, and how long a silence is allowed: `idleTimeout` before the reply starts,
     /// `streamingIdleTimeout` after. Wall-clock time, which keeps counting while the Mac sleeps — a stream that was
@@ -254,17 +267,25 @@ public struct BedrockClient: ProviderClient {
         private let lock = NSLock()
         private var last = Date()
         private var limit: TimeInterval
-        init(limit: TimeInterval) { self.limit = limit }
+        private var replying = false
+        /// The longest the watchdog sleeps between looks: a few seconds (so a stream that died during a sleep is
+        /// caught soon after wake), less when the mid-reply limit is short, so the switch to it is noticed in time.
+        let poll: TimeInterval
+        init(limit: TimeInterval, poll: TimeInterval) {
+            self.limit = limit
+            self.poll = min(5, max(poll, 0.05))
+        }
         func touch() { lock.lock(); last = Date(); lock.unlock() }
         /// Output has started: the (shorter) limit for a reply in progress applies from now on.
         func started(limit streaming: TimeInterval) {
             lock.lock(); defer { lock.unlock() }
+            replying = true
             if streaming < limit { limit = streaming }
         }
-        /// Seconds left, and the limit in force.
-        func remaining() -> (left: TimeInterval, limit: TimeInterval) {
+        /// Seconds left, the limit in force, and whether the reply has started.
+        func remaining() -> (left: TimeInterval, limit: TimeInterval, replying: Bool) {
             lock.lock(); defer { lock.unlock() }
-            return (limit - Date().timeIntervalSince(last), limit)
+            return (limit - Date().timeIntervalSince(last), limit, replying)
         }
     }
 
@@ -286,14 +307,13 @@ public struct BedrockClient: ProviderClient {
         }
         let watchdog = Task {
             while !Task.isCancelled {
-                let (remaining, limit) = idle.remaining()
+                let (remaining, limit, replying) = idle.remaining()
                 if remaining <= 0 {
-                    continuation.finish(throwing: IdleTimeout(seconds: limit))
+                    continuation.finish(throwing: IdleTimeout(seconds: limit, replying: replying))
                     return
                 }
-                // Sleep until the deadline (at most a few seconds, so a stream that died during a sleep is caught
-                // soon after wake), then look again: a frame in the meantime moved it.
-                try? await Task.sleep(nanoseconds: UInt64(min(max(remaining, 0.001), 5) * 1_000_000_000))
+                // Sleep until the deadline (at most `poll`), then look again: a frame in the meantime moved it.
+                try? await Task.sleep(nanoseconds: UInt64(min(max(remaining, 0.001), idle.poll) * 1_000_000_000))
             }
         }
         continuation.onTermination = { _ in
