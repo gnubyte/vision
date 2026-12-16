@@ -220,8 +220,19 @@ final class SoakTests: XCTestCase {
                     var stopped = false
                     var retryReasons: Set<String> = []
                     let entriesBefore = t.vm.entries.count
+                    // The gaps in the turn with no visible change over 20 s: a stall, a slow tool, a wait.
+                    var gaps: [Int] = []
+                    var lastSeen = self.signature(t.vm)
+                    var lastChange = Date()
                     try? await Task.sleep(nanoseconds: 50_000_000)
                     while t.vm.running, !Task.isCancelled {
+                        let sig = self.signature(t.vm)
+                        if sig != lastSeen {
+                            let gap = Date().timeIntervalSince(lastChange)
+                            if gap > 20 { gaps.append(Int(gap)) }
+                            lastSeen = sig
+                            lastChange = Date()
+                        }
                         if let r = t.vm.retry { retryReasons.insert(String(r.reason.prefix(80))) }
                         if let stopAfter, !stopped, Date().timeIntervalSince(turnStart) > stopAfter {
                             transport.stopSession(t.vm.id)
@@ -234,11 +245,17 @@ final class SoakTests: XCTestCase {
                     let took = Date().timeIntervalSince(turnStart)
                     t.turnSeconds.append(took)
                     if took > 30 {
-                        let notes = t.vm.entries.suffix(max(0, t.vm.entries.count - entriesBefore))
+                        let turnEntries = t.vm.entries.suffix(max(0, t.vm.entries.count - entriesBefore))
+                        let notes = turnEntries
                             .compactMap { $0.message }.filter { $0.role == .notice || $0.role == .error }
                             .map { String($0.text.prefix(90)) }
-                        self.say(String(format: "slowTurn chat=%d took=%.0fs stopped=%@ retries=%@ notes=%@", t.index, took,
-                                        stopped ? "yes" : "no", retryReasons.sorted().description, notes.description))
+                        let tools = turnEntries.compactMap { entry -> String? in
+                            guard case .tool(let activity) = entry.kind else { return nil }
+                            return "\(activity.name)(\(activity.preview.prefix(40)))"
+                        }
+                        self.say(String(format: "slowTurn chat=%d took=%.0fs stopped=%@ retries=%@ gaps=%@ tools=%@ notes=%@",
+                                        t.index, took, stopped ? "yes" : "no", retryReasons.sorted().description,
+                                        gaps.description, tools.description, notes.description))
                     }
                     scanErrors(t)
                 }
