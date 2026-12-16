@@ -405,7 +405,8 @@ call that names a known tool. Values written as text are typed by the tool's sch
 - **Compaction keeps up with the real window.** The size estimate is corrected by the prompt size the server
   reports, and an overflow error that names no limit (llama.cpp, `context_length_exceeded`) compacts and
   retries instead of ending the run. A long turn keeps compacting for as long as each compaction makes room
-  (it stops after two in a row that don't), and on a small window one tool result keeps at most about 12% of
+  (back under the trigger, or a tenth of the window freed; it stops after two in a row that don't), and on a
+  small window one tool result keeps at most about 12% of
   it, so a 32K route doesn't run out of compactions mid-task.
 
 ### Many chats at once
@@ -414,14 +415,16 @@ call that names a known tool. Values written as text are typed by the tool's sch
   system's 6, and the quick model and window checks have their own connections, so they never queue behind
   long replies.
 - **A stream that stops mid-reply is retried** after 150 s without a byte (the long silence before the first
-  token, while a server reads a big prompt, still gets ten minutes).
+  token, while a server reads a big prompt, still gets ten minutes). A server that keeps a long tool call back
+  until it is whole (Ollama, LM Studio) is given twice as long after each cut, up to those ten minutes.
 - **Servers that run a few requests at a time** (Ollama, llama.cpp `--parallel`): a route with a request
   limit (`maxParallelRequests`, stored with the route; none by default) lets the rest wait in the app, with "Waiting for a free model slot (n ahead)…" in the
   status line, until Stop or their turn — not under a network timer that turns a long queue into retries.
 - **Rate limits are shared.** A 429 or 503's Retry-After (or a rate limit's reset) is honoured, every chat on
   the same route and key waits with the one that heard it, and retries are spread by ±20% so they don't
   arrive together. A used-up quota ("insufficient_quota", a plan's usage limit) is tried again every 15
-  minutes rather than every 30 seconds.
+  minutes rather than every 30 seconds; other chats on that key pause only a minute, so a message sent again
+  after the account is topped up goes through.
 
 ### Staying on task, and seeing the screen right
 

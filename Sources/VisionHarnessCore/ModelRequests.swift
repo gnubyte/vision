@@ -158,7 +158,7 @@ public final class ModelRequestGate: @unchecked Sendable {
     public func acquire(key: String, limit: Int?) async throws -> Slot {
         guard let limit, limit > 0 else { return Slot(nil) }
         try Task.checkCancellation()
-        let reporter = Self.waitObserver.map(WaitReporter.init)
+        let reporter = Self.waitObserver.map { WaitReporter($0) }
         // However the wait ends, the chat hears it is over (when it heard it was waiting).
         defer { reporter?.finish() }
         let id: UInt64 = lock.withLock {
