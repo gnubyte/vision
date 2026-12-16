@@ -7,9 +7,10 @@ import VisionHarnessCore
 /// It keeps no bookkeeping of its own: each refresh reads what the transport and the chats already track (whether
 /// a turn runs, the subagent roster, the background pool, the queue's running task) and hands it to
 /// `ActiveAgents.collect`. The reads are made under observation tracking, so the next change to any of them
-/// schedules the next refresh — no timer. Refreshes are at most about one a second, whatever streams in between,
-/// and `agents` is only assigned when the list actually changed, so a chat streaming its answer doesn't redraw
-/// the sidebar on every token.
+/// schedules the next refresh — no timer of its own. While a chat runs, the app's progress clock is one of those
+/// reads (a chat going quiet changes nothing else), so the list is looked at once a second then. Refreshes are at
+/// most about one a second, whatever streams in between, and `agents` is only assigned when the list actually
+/// changed, so a chat streaming its answer doesn't redraw the sidebar on every token.
 @MainActor
 @Observable
 final class ActiveAgentsRegistry {
@@ -56,13 +57,17 @@ final class ActiveAgentsRegistry {
         guard isRunning, let transport else { return }
         lastRefresh = ProcessInfo.processInfo.systemUptime
         let generation = generation
+        let clock = transport.progressClock
         let sources = withObservationTracking {
             Self.sources(sessions: transport.sessions,
                          queueTask: { transport.queue.runningTask },
                          model: { transport.modelInUse(for: $0) },
                          runningSince: trackRunning,
                          watchingSince: watchingSince,
-                         slack: minimumInterval + 2)
+                         slack: minimumInterval + 2,
+                         // Read only while a chat runs: then the progress clock's tick refreshes the list too, so a
+                         // chat that goes quiet (which changes nothing observed) is noticed within a second.
+                         now: { max(clock.now, Date()) })
         } onChange: { [weak self] in
             Task { @MainActor in self?.changed(generation: generation) }
         }
@@ -102,7 +107,7 @@ final class ActiveAgentsRegistry {
     /// queue is only looked at once a chat is running.
     static func sources(sessions: [SessionVM], queueTask: () -> QueueTask?, model: (String) -> String?,
                         runningSince: (String, Bool) -> Date?, watchingSince: Date = .distantPast,
-                        slack: TimeInterval = 3) -> [ActiveAgentSource] {
+                        slack: TimeInterval = 3, now: () -> Date = { Date() }) -> [ActiveAgentSource] {
         var queue: QueueTask??
         var sources: [ActiveAgentSource] = []
         for vm in sessions {
@@ -134,6 +139,9 @@ final class ActiveAgentsRegistry {
                                                   thinking: vm.reasoningStarted != nil)
                 source.model = model(vm.id)
                 source.waitingForPermission = waiting
+                // Only set once the quiet is long enough to mention, so the list changes when a chat crosses that
+                // line, not every time a token arrives.
+                if vm.quietFor(now: now(), threshold: SessionVM.inactiveAfter) != nil { source.quietSince = vm.lastProgressAt }
                 if let task = queue ?? nil, task.sessionID == vm.id { source.queueTaskTitle = task.title }
                 // An automation's run is named "⏰ <automation>" when it starts (see `AppTransport.runAutomation`).
                 source.isAutomation = vm.title.hasPrefix("⏰")

@@ -2453,13 +2453,16 @@ struct ContextGauge: View {
 /// Shown while the agent works between replies: what it's doing (the tool running, a retry, thinking), and — for
 /// reasoning models — a live tail of its thinking. One steady row that changes its words as tools come and go,
 /// instead of appearing and vanishing with each. The icon is steady (a bouncing "working" icon reads as motion the
-/// user didn't ask for); the headline redraws once a second only while it shows a count (a retry's countdown,
-/// seconds of thinking).
+/// user didn't ask for); the headline redraws once a second, from the app's one progress clock, while a turn runs
+/// (a retry's countdown, seconds of thinking, and how long the model has been quiet when nothing has arrived for a
+/// while — a stalled stream otherwise looked exactly like a working one).
 private struct ThinkingRow: View {
     let session: SessionVM
+    private var clock: ProgressClock { .shared }
 
     var body: some View {
         let counting = session.retry != nil || (!session.reasoning.isEmpty && session.reasoningStarted != nil)
+            || session.running
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 10) {
                 Image(systemName: session.reasoning.isEmpty ? "sparkle" : "brain")
@@ -2467,9 +2470,9 @@ private struct ThinkingRow: View {
                     .frame(width: 18)
                 Group {
                     if counting {
-                        TimelineView(.periodic(from: .now, by: 1)) { context in
-                            Text(headline(now: context.date))
-                        }
+                        // Reading the clock is what redraws the row each tick; it only ticks while something runs,
+                        // so a stale tick never shows an older time than now.
+                        Text(headline(now: max(clock.now, Date())))
                     } else {
                         Text(headline(now: Date()))
                     }
@@ -2506,10 +2509,11 @@ private struct ThinkingRow: View {
         if let tool = TranscriptLayout.runningTool(in: session.entries) {
             return "\(Theme.toolLabel(tool.name)) \(tool.preview)"
         }
+        let quiet = session.quietFor(now: now).map { " · model quiet for \($0.formattedDuration)" } ?? ""
         if !session.reasoning.isEmpty, let start = session.reasoningStarted {
-            return "Thinking… \(Int(now.timeIntervalSince(start)))s"
+            return "Thinking… \(Int(now.timeIntervalSince(start)))s" + quiet
         }
-        return "Working…"
+        return "Working…" + quiet
     }
 
     /// The last few lines of reasoning, flattened.

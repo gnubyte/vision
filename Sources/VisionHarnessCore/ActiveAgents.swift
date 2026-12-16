@@ -57,10 +57,13 @@ public struct ActiveAgent: Identifiable, Hashable, Sendable {
     public var stop: Stop?
     /// It is waiting for a yes or no.
     public var needsAttention: Bool
+    /// Set when its turn has shown no sign of life for a while (nothing streamed, no tool, no retry): when the last
+    /// one came. The row says "no activity for N min" from it.
+    public var quietSince: Date?
 
     public init(id: String, group: Group, title: String, detail: String? = nil, model: String? = nil,
                 startedAt: Date? = nil, phase: String? = nil, sessionID: String, stop: Stop? = nil,
-                needsAttention: Bool = false) {
+                needsAttention: Bool = false, quietSince: Date? = nil) {
         self.id = id
         self.group = group
         self.title = title
@@ -71,6 +74,14 @@ public struct ActiveAgent: Identifiable, Hashable, Sendable {
         self.sessionID = sessionID
         self.stop = stop
         self.needsAttention = needsAttention
+        self.quietSince = quietSince
+    }
+
+    /// "no activity for 3 min", once the turn has been quiet for at least a minute at `now`; nil otherwise.
+    public func inactivity(now: Date) -> String? {
+        guard let quietSince else { return nil }
+        let minutes = Int(now.timeIntervalSince(quietSince) / 60)
+        return minutes >= 1 ? "no activity for \(minutes) min" : nil
     }
 }
 
@@ -93,6 +104,8 @@ public struct ActiveAgentSource: Sendable {
     /// The chat is an automation's run.
     public var isAutomation: Bool
     public var waitingForPermission: Bool
+    /// When the turn last showed a sign of life, once it has been quiet for a while (see `ActiveAgent.quietSince`).
+    public var quietSince: Date?
     /// The chat's subagent roster (running and finished; only the running ones are listed).
     public var runs: [AgentRun]
     /// The chat's background pool (running and finished).
@@ -203,7 +216,7 @@ public enum ActiveAgents {
         }
         return ActiveAgent(id: source.id, group: group, title: source.title, detail: detail, model: source.model,
                            startedAt: source.startedAt, phase: source.phase, sessionID: source.id, stop: stop,
-                           needsAttention: source.waitingForPermission)
+                           needsAttention: source.waitingForPermission, quietSince: source.quietSince)
     }
 
     /// The chat's running subagents, then any running background agent the roster doesn't know about.

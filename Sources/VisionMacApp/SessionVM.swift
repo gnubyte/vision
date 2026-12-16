@@ -200,9 +200,41 @@ public final class SessionVM: Identifiable {
     @ObservationIgnored private var pendingFileChanges: [FileChange] = []
 
     public var running: Bool = false {
-        // A turn that ended (or was stopped mid-tool) leaves nothing in flight for the next one to report.
-        didSet { if !running, oldValue { clearToolsInFlight() } }
+        didSet {
+            // A turn that ended (or was stopped mid-tool) leaves nothing in flight for the next one to report.
+            if !running, oldValue { clearToolsInFlight() }
+            // A run that starts is its own first sign of life; one that ended has nothing to be quiet about.
+            if running, !oldValue { lastProgressAt = .now } else if !running { lastProgressAt = nil }
+        }
     }
+
+    // MARK: Signs of life
+
+    /// When the running turn last showed a sign of life: a streamed delta, a tool starting or finishing, a retry
+    /// (`AppTransport.apply` stamps it for every event the run sends). Nil while nothing runs. Not observed: it
+    /// changes many times a second while a reply streams, and what shows it ("model quiet for 40s") redraws from the
+    /// app's one progress clock instead (`ProgressClock`).
+    @ObservationIgnored public private(set) var lastProgressAt: Date?
+
+    public func noteProgress(at now: Date = .now) {
+        if running { lastProgressAt = now }
+    }
+
+    /// How long the chat's model has been quiet, when that's worth saying: a turn is running, nothing has arrived
+    /// for at least `threshold` seconds, and nothing else explains the silence — no tool running (its own line
+    /// says what is happening), no retry (it has a countdown), no question waiting for the user, not stopping.
+    /// A silent stream looked exactly like a working one; this is what tells them apart.
+    public func quietFor(now: Date, threshold: TimeInterval = SessionVM.quietAfter) -> TimeInterval? {
+        guard running, !stopping, retry == nil, runningToolName == nil, pendingGates.isEmpty,
+              let last = lastProgressAt else { return nil }
+        let quiet = now.timeIntervalSince(last)
+        return quiet >= threshold ? quiet : nil
+    }
+
+    /// After this many seconds without a sign of life, the working row says the model is quiet.
+    public static let quietAfter: TimeInterval = 30
+    /// After this many, Active Agents says the chat has shown no activity.
+    public static let inactiveAfter: TimeInterval = 60
     public var stopping: Bool = false
     /// The running turn takes messages while it works (an ordinary turn or a `/goal`; not a queue task or a
     /// compaction): Return in the composer sends into it.

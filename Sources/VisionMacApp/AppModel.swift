@@ -208,6 +208,8 @@ final class AppModel {
         spark.startMonitoring()
         // The menu-bar icon and the menus follow whether anything works, not every change behind it.
         transport.watchAnyWorkRunning()
+        // Sleep and wake, memory pressure, a stuck main thread, hang reports (see `AppHealth`).
+        if !Snapshot.isActive { transport.startHealthMonitoring() }
 
         // The agent's scheduling tools work on the same store as the calendar.
         transport.scheduleFromAgent = { [weak self] automation in self?.saveAutomation(automation) }

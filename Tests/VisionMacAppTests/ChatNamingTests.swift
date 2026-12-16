@@ -148,7 +148,7 @@ final class ChatNamingHostTests: XCTestCase {
                              skillLocations: SkillLocations(home: dir, appSupport: dir.appendingPathComponent("support")),
                              vault: CredentialVault(directory: dir.appendingPathComponent("vault"), store: MemoryBlobStore()))
         t.retryPolicy = RetryPolicy(delay: { _ in 0.02 })
-        t.namingIdlePoll = 0.02
+        t.namingIdleDelay = 0.02
         return t
     }
 
@@ -336,6 +336,41 @@ final class ChatNamingHostTests: XCTestCase {
         try await waitUntil("the name") { vm.title == "Parser Refactor Plan" }
         let request = try XCTUnwrap(namingRequests.first)
         XCTAssertFalse(request.messages.contains { ($0["content"] ?? "").contains("ann@example.com") })
+    }
+
+    func testANamingRequestWaitsForTheChatToSettle() async throws {
+        transport.namingIdleDelay = 0.6
+        let vm = transport.newSession(cwd: nil)
+        try await ask("look at the parser", in: vm)
+        // The next message comes before the chat has been idle long enough: nothing is asked beside it.
+        try await ask("and the lexer", in: vm)
+        XCTAssertTrue(namingRequests.isEmpty, "a chat that carries on at once isn't asked about yet")
+        try await waitUntil("the name once the chat settles") { vm.title == "Parser Refactor Plan" }
+        XCTAssertEqual(namingRequests.count, 1)
+    }
+
+    func testARequestCutOffByTheNextTurnBacksOff() async throws {
+        transport.namingRule = .init(turnsBetween: 1, minimumInterval: 0)
+        transport.namingCancelBackoff = 2
+        FakeModelServer.reset { seen, _ in Self.isNaming(seen) ? .slow(0.6, "Parser Refactor Plan") : .text(Self.reply) }
+        let vm = transport.newSession(cwd: nil)
+        try await ask("look at the parser", in: vm)
+        try await waitUntil("the request at the model") { !self.namingRequests.isEmpty }
+        // The user carries on while the model is still thinking about the name: the request is cut off...
+        try await ask("and the lexer", in: vm)
+        let cutOff = Date()
+        try await ask("and the tests", in: vm)
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertLessThan(Date().timeIntervalSince(cutOff), 2, "still within the wait (the machine is very slow otherwise)")
+        XCTAssertEqual(namingRequests.count, 1, "...and the chat isn't asked again on every turn for a while")
+        XCTAssertEqual(vm.title, "look at the parser")
+
+        // Once the wait is over, the next finished turn asks again (what the chat did meanwhile still counts).
+        let rest = 2.1 - Date().timeIntervalSince(cutOff)
+        if rest > 0 { try await Task.sleep(nanoseconds: UInt64(rest * 1_000_000_000)) }
+        FakeModelServer.reset { seen, _ in Self.isNaming(seen) ? .text("Parser Refactor Plan") : .text(Self.reply) }
+        try await ask("one more", in: vm)
+        try await waitUntil("the name") { vm.title == "Parser Refactor Plan" }
     }
 
     func testFixedTitlesStay() async throws {
