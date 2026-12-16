@@ -251,6 +251,9 @@ final class ModelRequestsTests: XCTestCase {
         XCTAssertEqual(long, RequestRetry.quotaWait)
         XCTAssertTrue(RequestRetry.isQuotaExhausted("Usage limit reached for the 5-hour window. Resets at 14:00."))
         XCTAssertFalse(RequestRetry.isQuotaExhausted("Rate limit exceeded: too many requests per minute"))
+        XCTAssertFalse(RequestRetry.isQuotaExhausted("Quota exceeded for tokens per minute; resets in 20 s"),
+                       "a per-minute quota heals in seconds")
+        XCTAssertFalse(RequestRetry.isQuotaExhausted("Bedrock is throttling requests (Too many tokens, please wait)"))
     }
 
     func testTheRetryWaitHonoursTheServerAndStaysWithinTheJitter() {

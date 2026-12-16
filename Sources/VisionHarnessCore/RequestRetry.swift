@@ -106,12 +106,15 @@ public enum RequestRetry {
     }
 
     /// Whether a 429's body says the quota or plan allowance is used up (as opposed to "slow down"): OpenAI's
-    /// `insufficient_quota`, "You exceeded your current quota", a coding plan's "usage limit … resets …".
+    /// `insufficient_quota`, "You exceeded your current quota", a coding plan's "usage limit … resets …". A
+    /// per-minute or per-second quota (Bedrock's tokens-per-minute, "quota exceeded for requests per minute")
+    /// heals in seconds and is not one.
     public static func isQuotaExhausted(_ body: String) -> Bool {
         let text = body.lowercased()
         if text.contains("insufficient_quota") || text.contains("exceeded your current quota") { return true }
-        let saysLimit = text.contains("usage limit") || text.contains("quota")
-        return saysLimit && (text.contains("reset") || text.contains("exceeded") || text.contains("exhausted"))
+        let shortWindow = ["per minute", "per second", "per-minute", "per-second", "/min", "tokens per", "requests per"]
+        if shortWindow.contains(where: text.contains) { return false }
+        return (text.contains("usage limit") || text.contains("quota")) && text.contains("reset")
     }
 
     /// The seconds a Retry-After header asks for: a number of seconds, or an HTTP date. Nil when there is none or
