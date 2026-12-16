@@ -407,6 +407,8 @@ private struct ChatComposer: View {
     @State private var keptTray: [String: String] = [:]
     /// Pictures the prompt names by path are being read to go with it (see `send`).
     @State private var sendingPictures = false
+    /// The run has been stopping for a while: the hourglass becomes Force Stop (see `stopButton`).
+    @State private var offerForceStop = false
 
     private var transport: AppTransport { model.transport }
 
@@ -727,18 +729,45 @@ private struct ChatComposer: View {
                     .help("Send to the agent while it works — it reads this at its next step (↩)")
                     .accessibilityLabel("Send to the agent while it works")
             }
-            RoundButton(symbol: session.stopping ? "hourglass" : "stop.fill", fill: .primary, glyph: Theme.canvas) {
-                transport.stopSession(session.id)
-                SpeechReader.shared.stop(hushing: session.id)
-            }
-            .disabled(session.stopping)
-            .help(session.stopping ? "Stopping…" : "Stop the agent (⌘.)")
-            .accessibilityLabel(session.stopping ? "Stopping" : "Stop the agent")
+            stopButton
         } else {
             RoundButton(symbol: "arrow.up", fill: canSend ? Theme.accent : Theme.accent.opacity(0.4), action: send)
                 .disabled(!canSend)
                 .help("Send (↩) · ⌃↑ ⌃↓ or ⌥⌘↑ ⌥⌘↓ for earlier prompts")
                 .accessibilityLabel("Send")
+        }
+    }
+
+    /// Stop, then the hourglass while the run winds down. A run still stopping after `AppTransport.forceStopDelay`
+    /// has something in it that ignores Stop: the hourglass becomes Force Stop, which lets the chat go now rather than
+    /// leave it stuck until the app quits.
+    @ViewBuilder
+    private var stopButton: some View {
+        Group {
+            if session.stopping, offerForceStop {
+                RoundButton(symbol: "xmark.octagon.fill", fill: Theme.errorTint) {
+                    transport.forceStopSession(session.id)
+                }
+                .help("Still stopping — Force Stop lets this chat go now. Whatever is stuck may finish in the background; "
+                      + "nothing it does after that reaches the chat.")
+                .accessibilityLabel("Force stop the agent")
+            } else {
+                RoundButton(symbol: session.stopping ? "hourglass" : "stop.fill", fill: .primary, glyph: Theme.canvas) {
+                    transport.stopSession(session.id)
+                    SpeechReader.shared.stop(hushing: session.id)
+                }
+                .disabled(session.stopping)
+                .help(session.stopping ? "Stopping…" : "Stop the agent (⌘.)")
+                .accessibilityLabel(session.stopping ? "Stopping" : "Stop the agent")
+            }
+        }
+        .task(id: session.stopping) {
+            offerForceStop = false
+            guard session.stopping else { return }
+            let waited = Date().timeIntervalSince(session.stopRequestedAt ?? Date())
+            let wait = max(0, AppTransport.forceStopDelay - waited)
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            if !Task.isCancelled, session.stopping { offerForceStop = true }
         }
     }
 

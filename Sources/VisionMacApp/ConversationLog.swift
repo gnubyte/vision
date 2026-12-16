@@ -74,6 +74,9 @@ public struct LogSession: Identifiable, Hashable, Codable, Sendable {
     public var titleSource: String?
     /// When the model last named the chat, or looked at its name and kept it. Nil: never.
     public var titleCheckedAt: Date?
+    /// Set while a turn works in the chat, cleared when it ends. Still set at launch means the app quit or crashed
+    /// mid-turn: the chat then says so (`AppTransport.markInterruptedTurns`) instead of looking finished.
+    public var turnStartedAt: Date?
 }
 
 /// One row as it is stored. Fields added later are optional, so older files still read.
