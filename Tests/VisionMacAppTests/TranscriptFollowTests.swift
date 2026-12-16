@@ -208,11 +208,14 @@ final class TranscriptFollowTests: XCTestCase {
     struct Transcript: View {
         let rows: Rows
         let scroll: TranscriptScroll
+        /// Rows of uneven height, so the lazy stack's estimates for rows not yet laid out are wrong (as a real chat's
+        /// are: a one-line message, then a long reply, then a tool card).
+        var uneven = false
         var body: some View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(0..<rows.count, id: \.self) { index in
-                        Text("Row \(index)").frame(height: 20)
+                        Text("Row \(index)").frame(height: uneven ? CGFloat(12 + (index * 37) % 140) : 20)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -286,11 +289,11 @@ final class TranscriptFollowTests: XCTestCase {
     }
 
     /// Hosts the test transcript with `count` rows in a window, pinned to the end.
-    private func hosted(_ count: Int) throws -> (Rows, TranscriptScroll, NSScrollView, NSWindow) {
+    private func hosted(_ count: Int, uneven: Bool = false) throws -> (Rows, TranscriptScroll, NSScrollView, NSWindow) {
         let rows = Rows()
         rows.count = count
         let scroll = TranscriptScroll()
-        let host = NSHostingView(rootView: Transcript(rows: rows, scroll: scroll))
+        let host = NSHostingView(rootView: Transcript(rows: rows, scroll: scroll, uneven: uneven))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -581,5 +584,34 @@ final class TranscriptFollowTests: XCTestCase {
         rows.count += 10
         spin()
         assertFollowingAtTheEnd(scroll, "growth after the jump")
+    }
+
+    func testJumpToEndFromFarUpReachesTheEndThroughRowsOfUnevenHeight() throws {
+        let (_, scroll, scrollView, window) = try hosted(600, uneven: true)
+        defer { window.close() }
+        let driver = scroll.driver
+        // The person scrolls to the very top.
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: scrollView.documentView!.isFlipped
+                                                  ? 0 : scrollView.documentView!.frame.maxY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: scrollView)
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
+        spin()
+        XCTAssertFalse(scroll.following)
+        // Jump to Latest: rows load on the way with heights the stack didn't expect; it still lands at the end. The
+        // button is a click over the transcript, so the click comes first.
+        let point = scrollView.convert(NSPoint(x: scrollView.bounds.midX, y: scrollView.bounds.midY), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            if let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                                              windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                              clickCount: 1, pressure: 1) {
+                NSApp.sendEvent(event)
+            }
+        }
+        scroll.jumpToEnd()
+        spin(1.5)
+        XCTAssertTrue(scroll.following, "rows loading during the jump are not a break-away")
+        XCTAssertLessThan(abs(try XCTUnwrap(driver.position()).distanceFromBottom), 1)
     }
 }

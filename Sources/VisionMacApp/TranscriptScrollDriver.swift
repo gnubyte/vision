@@ -101,6 +101,9 @@ final class TranscriptScrollDriver {
 
     /// Applies an event and pins if the rules say so: animated for a message you sent and the jump button.
     func send(_ event: TranscriptFollow.Event) {
+        // A jump or a send after a click (the Jump button is itself a click over the transcript): what grows next is
+        // rows loading on the way to the end, not something the person opened.
+        if event == .jumpRequested || event == .userSent { expansionHandled = true }
         let wasFollowing = state.following
         let pin = state.handle(event)
         if state.following != wasFollowing { onFollowingChanged?(state.following) }
@@ -434,7 +437,8 @@ final class TranscriptScrollDriver {
             }
         }
         // A jump in height (a card opening, not a streamed chunk) right after a click in the transcript: theirs.
-        if !expansionHandled, CACurrentMediaTime() - clickAt < Self.expansionWindow,
+        if !expansionHandled, !animating, !scrollingProgrammatically,
+           CACurrentMediaTime() - clickAt < Self.expansionWindow,
            let doc = documentView, doc.frame.height - heightAtClick >= TranscriptFollow.threshold,
            let position = position() {
             expansionHandled = true
