@@ -573,6 +573,8 @@ public final class AppTransport {
         }
         runEnds.removeValue(forKey: id)?.finish()
         forgetWaitingSteers(id)
+        steeringInboxes[id] = nil
+        steerSaves[id] = nil
         cancelNaming(id)
         engines[id] = nil
         engineKeys[id] = nil
@@ -1002,7 +1004,7 @@ public final class AppTransport {
         let runner = Task { [weak self] in
             defer { end.finish() }
             guard let self else { return }
-            await self.runTaskGoal(vm: vm, taskID: taskID, resuming: resuming)
+            await self.runTaskGoal(vm: vm, taskID: taskID, resuming: resuming, generation: generation)
         }
         runTasks[sessionID] = runner
         if follow {
@@ -1184,7 +1186,7 @@ public final class AppTransport {
     }
 
     /// Runs the unattended goal loop for a queue task and records the outcome.
-    private func runTaskGoal(vm: SessionVM, taskID: String, resuming: Bool) async {
+    private func runTaskGoal(vm: SessionVM, taskID: String, resuming: Bool, generation: Int) async {
         guard let task = queue.task(taskID) else { return }
         // Queue tasks run the same phases as an interactive turn: the task
         // text is the prompt (unless this is a resume, which keeps its turn).
@@ -1201,10 +1203,11 @@ public final class AppTransport {
             markPlanned(vm)
         }
         do {
-            let outcome = try await goalLoop(vm, goal: task.goalText, auto: true, resuming: resuming,
-                                             attachments: task.attachments ?? [])
-            // Deleted (skipped) while the last round finished: keep that verdict.
-            guard queue.task(taskID)?.status == .running else { return }
+            let outcome = try await goalLoop(vm, generation: generation, goal: task.goalText, auto: true,
+                                             resuming: resuming, attachments: task.attachments ?? [])
+            // Deleted (skipped) while the last round finished: keep that verdict. Let go by Force Stop or deleting
+            // the chat: the task may already be running again in a newer run, whose verdict this isn't.
+            guard isCurrentRun(vm, generation), queue.task(taskID)?.status == .running else { return }
             switch outcome {
             case .complete:
                 phasesAbandon(vm, reason: "The task completed.", completed: true)
@@ -1219,7 +1222,7 @@ public final class AppTransport {
         } catch {
             // Stopped by the user (or the chat was deleted): nothing to record.
             if error is CancellationError || Task.isCancelled { return }
-            guard queue.task(taskID)?.status == .running else { return }
+            guard isCurrentRun(vm, generation), queue.task(taskID)?.status == .running else { return }
             let why = Self.describe(error)
             phasesAbandon(vm, reason: why, completed: false)
             queue.finish(taskID, status: .failed, reason: why, sessionID: vm.id)
@@ -2399,7 +2402,9 @@ public final class AppTransport {
             return .alreadyCompact(before)
         }
         vm.activity = "Compacting conversation…"
-        defer { vm.activity = nil }
+        // A compaction Force Stop let go of doesn't wipe the label of whatever the chat does next.
+        let generation = vm.runGeneration
+        defer { if isCurrentRun(vm, generation) { vm.activity = nil } }
         let client = ProviderClients.make(profile)
         guard let summary = await Compaction.summarize(client: client, plan: plan,
                                                        model: profile.model, focus: focus),
@@ -2759,13 +2764,19 @@ public final class AppTransport {
         }
 
         do {
+            // Force Stop let the run go while it was still getting ready (counting the project, keeping the
+            // pictures): its prompt never reached the chat, so it goes back to the box rather than vanish.
+            guard isCurrentRun(vm, generation) else {
+                if !resumingGoal { returnToBox(goal != nil ? "/goal \(text)" : text, attachments: attachments, in: vm) }
+                throw CancellationError()
+            }
             // Whether the work finished (a goal only when it completed): an auto-merge chat merges it then.
             var finished = true
             if let goal {
-                finished = try await runGoal(vm, goal: goal, resuming: resumingGoal) == .complete
+                finished = try await runGoal(vm, goal: goal, resuming: resumingGoal, generation: generation) == .complete
             } else {
-                let result = try await turn(vm, modelText: modelText ?? text, displayText: text, attachments: attachments,
-                                            kept: kept)
+                let result = try await turn(vm, generation: generation, modelText: modelText ?? text, displayText: text,
+                                            attachments: attachments, kept: kept)
                 // Cut off by the step limit: mid-work, whatever it said — not finished.
                 finished = !result.hitIterationLimit
             }
@@ -2851,9 +2862,9 @@ public final class AppTransport {
     /// `/goal`: run rounds until the model writes GOAL_COMPLETE (or GOAL_BLOCKED),
     /// re-stating the goal every round so it survives compaction.
     @discardableResult
-    private func runGoal(_ vm: SessionVM, goal: String, resuming: Bool) async throws -> GoalOutcome {
+    private func runGoal(_ vm: SessionVM, goal: String, resuming: Bool, generation: Int) async throws -> GoalOutcome {
         vm.lastGoal = goal
-        let outcome = try await goalLoop(vm, goal: goal, auto: false, resuming: resuming)
+        let outcome = try await goalLoop(vm, generation: generation, goal: goal, auto: false, resuming: resuming)
         if outcome == .complete { vm.lastGoal = nil }
         // Stopped between rounds: report it like a Stop mid-round.
         if outcome == .stopped { throw CancellationError() }
@@ -2871,12 +2882,15 @@ public final class AppTransport {
     /// round after a pause; only `GoalProtocol.maxConsecutiveErrors` of them
     /// in a row end the goal (thrown). Cancellation throws `CancellationError`
     /// or returns `.stopped`.
-    private func goalLoop(_ vm: SessionVM, goal: String, auto: Bool, resuming: Bool = false,
+    /// `generation` is the token of the run the goal belongs to (`beginRun`): once Force Stop has let that run go,
+    /// nothing here touches the chat again. It is handed down rather than read here, because the run may already
+    /// have been let go while it got this far.
+    private func goalLoop(_ vm: SessionVM, generation: Int, goal: String, auto: Bool, resuming: Bool = false,
                           attachments: [MessageAttachment] = []) async throws -> GoalOutcome {
+        // Let go before it started: no checkpoint, no round.
+        guard isCurrentRun(vm, generation) else { return .stopped }
         // An interactive goal saves its progress every round; resumed, it starts from what it saved.
         let resumeFrom = !auto && resuming ? vm.goalCheckpoint.flatMap { $0.goal == goal ? $0 : nil } : nil
-        // The run this goal belongs to: once Force Stop has let it go, nothing here touches the chat again.
-        let generation = vm.runGeneration
         var checkpoint = auto ? nil : goalCheckpointBegin(vm, goal: goal, from: resumeFrom)
         var checkpointEnd: (status: GoalCheckpoint.Status, reason: String?)? = (.stopped, nil)
         defer { if let checkpoint, isCurrentRun(vm, generation) { goalCheckpointEnd(vm, checkpoint, checkpointEnd) } }
@@ -2948,7 +2962,7 @@ public final class AppTransport {
             }
 
             do {
-                let result = try await turn(vm, modelText: modelText, displayText: displayText,
+                let result = try await turn(vm, generation: generation, modelText: modelText, displayText: displayText,
                                             attachments: round == 1 ? attachments : [])
                 report(round, result.usage)
                 if checkpoint != nil { goalCheckpointRound(vm, &checkpoint!, round: round, reply: result.lastReplyText) }
@@ -3393,12 +3407,13 @@ public final class AppTransport {
         }
     }
 
-    private func turn(_ vm: SessionVM, modelText: String, displayText: String,
+    private func turn(_ vm: SessionVM, generation: Int, modelText: String, displayText: String,
                       attachments: [MessageAttachment], kept: [AttachmentReference]? = nil) async throws -> RunResult {
         let sessionID = vm.id
-        // The run this turn belongs to. Force Stop lets a stuck run go: what the turn brings back after that (its
-        // engine, its transcript, its events) is dropped instead of landing in whatever the chat does next.
-        let generation = vm.runGeneration
+        // `generation` is the token of the run this turn belongs to. Force Stop lets a stuck run go: what the turn
+        // brings back after that (its engine, its transcript, its events) is dropped instead of landing in whatever
+        // the chat does next — and a run let go before it even got here doesn't put its prompt in the chat at all.
+        guard isCurrentRun(vm, generation) else { throw CancellationError() }
         // A chat whose timeline was released (archived queue chat) or never
         // loaded: bring it back first, so the model keeps its history and a
         // later log resync can't overwrite what's on disk.
@@ -4341,7 +4356,7 @@ public final class AppTransport {
                 self.finishTaskSession(vm, taskID: nil, generation: generation)
             }
             do {
-                let outcome = try await self.goalLoop(vm, goal: automation.prompt, auto: true,
+                let outcome = try await self.goalLoop(vm, generation: generation, goal: automation.prompt, auto: true,
                                                       attachments: automation.attachments ?? [])
                 switch outcome {
                 case .complete:
@@ -4462,6 +4477,11 @@ public final class AppTransport {
         vm.note(text)
         log.recordItem(id, kind: "notice", text: text, toolName: nil, argSummary: nil, output: nil, isError: false)
         settleLeftoverSteering(vm, sendNow: false)
+        // The stuck engine still holds the chat's inbox: the next run gets one of its own, so a message sent into it
+        // can't be taken by the old engine (whose events no longer reach the chat) and vanish.
+        steeringInboxes[id] = nil
+        // An automatic continuation that got stuck doesn't make the user's next turn count as unattended.
+        autoTurns.remove(id)
         // A queue task waiting on this run goes back in line now (see `work`).
         runEnds.removeValue(forKey: id)?.finish()
     }

@@ -281,6 +281,50 @@ final class RunControlTests: XCTestCase {
         XCTAssertEqual(records.map(\.status), ["stopped"])
     }
 
+    func testAMessageSentAfterForceStopCantBeTakenByTheStuckEngine() async throws {
+        FakeModelServer.reset { _, n in n == 1 ? .slow(1, "late answer from the stuck run") : .slow(1, "Fresh answer.") }
+        let vm = transport.newSession(cwd: project().path)
+        XCTAssertTrue(transport.send("first", sessionID: vm.id))
+        try await waitUntil("request in flight") { FakeModelServer.seen.count == 1 }
+        // What the stuck run's engine holds on to.
+        let stuckInbox = transport.steeringInbox(for: vm.id)
+        transport.stopSession(vm.id)
+        transport.forceStopSession(vm.id)
+        XCTAssertTrue(transport.send("second", sessionID: vm.id))
+        try await waitUntil("second request") { FakeModelServer.seen.count == 2 }
+        XCTAssertTrue(transport.steer("and the docs", sessionID: vm.id))
+        XCTAssertTrue(stuckInbox.deliver().isEmpty, "the old engine can't take a message meant for the new run")
+        XCTAssertEqual(transport.steeringInbox(for: vm.id).waitingMessages.map(\.text), ["and the docs"])
+        try await waitUntil("finished") { !vm.running }
+    }
+
+    func testForceStopBeforeThePromptReachedTheChatPutsItBackInTheBox() async throws {
+        let vm = transport.newSession(cwd: project().path)
+        let note = MessageAttachment(kind: .file, name: "brief.txt", data: Data("make it blue".utf8))
+        XCTAssertTrue(transport.send("first", sessionID: vm.id, attachments: [note]))
+        // The run has begun and is getting ready off the main thread (counting the project, keeping the file).
+        while !vm.running { await Task.yield() }
+        transport.forceStopSession(vm.id)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertFalse(texts(vm, [.user]).contains("first"), "the let-go run put nothing in the chat")
+        XCTAssertEqual(FakeModelServer.seen.count, 0, "nor asked the model")
+        try await waitUntil("back in the box") { vm.returnedDraft?.hasPrefix("first") == true }
+        XCTAssertFalse(vm.running)
+    }
+
+    func testRunEndResumesEveryWaiterOnce() async {
+        let end = RunEnd()
+        let first = Task { @MainActor in await end.wait(); return 1 }
+        let second = Task { @MainActor in await end.wait(); return 1 }
+        await Task.yield(); await Task.yield()
+        end.finish()
+        end.finish()
+        let woke = await first.value + second.value
+        XCTAssertEqual(woke, 2, "a second waiter doesn't strand the first")
+        await end.wait()   // after the end: returns at once
+        XCTAssertTrue(end.isFinished)
+    }
+
     // MARK: Chats that need the user
 
     func testAttentionRules() {
@@ -332,10 +376,28 @@ final class RunControlTests: XCTestCase {
 
     func testOnlyAQuitFromTheSystemSkipsTheQuestion() {
         for code in [kAELogOut, kAEReallyLogOut, kAEShowRestartDialog, kAERestart, kAEShowShutdownDialog, kAEShutDown] {
-            XCTAssertTrue(QuitGuard.isSystemQuit(reason: code))
+            XCTAssertTrue(QuitGuard.isSystemQuit(reason: OSType(code)))
         }
         XCTAssertFalse(QuitGuard.isSystemQuit(reason: nil), "⌘Q, the Dock, the menu bar")
-        XCTAssertFalse(QuitGuard.isSystemQuit(reason: kAEQuitApplication))
+        XCTAssertFalse(QuitGuard.isSystemQuit(reason: OSType(kAEQuitApplication)))
+    }
+
+    func testTheQuitReasonIsReadFromTheQuitEvent() {
+        func quitEvent(_ why: NSAppleEventDescriptor?) -> NSAppleEventDescriptor {
+            let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEQuitApplication),
+                                               targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+                                               transactionID: AETransactionID(kAnyTransactionID))
+            if let why { event.setAttribute(why, forKeyword: AEKeyword(kAEQuitReason)) }
+            return event
+        }
+        XCTAssertNil(QuitGuard.reason(in: nil))
+        XCTAssertNil(QuitGuard.reason(in: quitEvent(nil)), "⌘Q carries no reason")
+        // loginwindow's logout sends a type code; an enumerated one reads the same.
+        let logout = QuitGuard.reason(in: quitEvent(NSAppleEventDescriptor(typeCode: OSType(kAEReallyLogOut))))
+        XCTAssertEqual(logout, OSType(kAEReallyLogOut))
+        XCTAssertTrue(QuitGuard.isSystemQuit(reason: logout))
+        let restart = QuitGuard.reason(in: quitEvent(NSAppleEventDescriptor(enumCode: OSType(kAERestart))))
+        XCTAssertTrue(QuitGuard.isSystemQuit(reason: restart))
     }
 
     func testTheQuitQuestionCountsWhatWouldBeCutOff() {

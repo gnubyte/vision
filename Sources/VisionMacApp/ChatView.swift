@@ -761,7 +761,9 @@ private struct ChatComposer: View {
                 .accessibilityLabel(session.stopping ? "Stopping" : "Stop the agent")
             }
         }
-        .task(id: session.stopping) {
+        // Keyed by the chat too: the composer stays put when another chat is opened, and that chat's own Stop has
+        // its own wait.
+        .task(id: "\(session.id)|\(session.stopping)") {
             offerForceStop = false
             guard session.stopping else { return }
             let waited = Date().timeIntervalSince(session.stopRequestedAt ?? Date())

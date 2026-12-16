@@ -16,19 +16,24 @@ struct ActiveAutomationRun {
 @MainActor
 final class RunEnd {
     private var done = false
-    private var waiter: CheckedContinuation<Void, Never>?
+    /// Everyone waiting, each resumed exactly once by `finish` (a second waiter must not overwrite the first, whose
+    /// task would then wait forever).
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    var isFinished: Bool { done }
 
     func finish() {
         guard !done else { return }
         done = true
-        waiter?.resume()
-        waiter = nil
+        let waiting = waiters
+        waiters = []
+        for waiter in waiting { waiter.resume() }
     }
 
     func wait() async {
         guard !done else { return }
         await withCheckedContinuation { continuation in
-            waiter = continuation
+            waiters.append(continuation)
         }
     }
 }
@@ -69,14 +74,27 @@ enum QuitGuard {
     /// that is never held up by a question. A quit from the user (⌘Q, the Dock, the menu bar) has no reason.
     nonisolated static func isSystemQuit(reason: OSType?) -> Bool {
         guard let reason else { return false }
-        return [kAELogOut, kAEReallyLogOut, kAEShowRestartDialog, kAERestart, kAEShowShutdownDialog, kAEShutDown]
-            .contains(reason)
+        // Converted one by one: older SDKs import these constants as Int rather than OSType.
+        let systemReasons: [OSType] = [OSType(kAELogOut), OSType(kAEReallyLogOut), OSType(kAEShowRestartDialog),
+                                       OSType(kAERestart), OSType(kAEShowShutdownDialog), OSType(kAEShutDown)]
+        return systemReasons.contains(reason)
     }
 
     /// The reason the quit being handled now gives, if any.
     static func currentReason() -> OSType? {
-        NSAppleEventManager.shared().currentAppleEvent?
-            .attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.enumCodeValue
+        reason(in: NSAppleEventManager.shared().currentAppleEvent)
+    }
+
+    /// The reason a quit event gives, if any.
+    nonisolated static func reason(in event: NSAppleEventDescriptor?) -> OSType? {
+        guard let event else { return nil }
+        let keyword = AEKeyword(kAEQuitReason)
+        // loginwindow sends it as an attribute holding a type code; read it as either kind of code, and as a
+        // parameter too, so a quit from the system is never mistaken for the user's ⌘Q.
+        guard let why = event.attributeDescriptor(forKeyword: keyword) ?? event.paramDescriptor(forKeyword: keyword)
+        else { return nil }
+        let code = why.typeCodeValue
+        return code != 0 ? code : why.enumCodeValue
     }
 
     /// What the question says, for `chats` working and `backgroundAgents` working in other chats; nil when nothing
