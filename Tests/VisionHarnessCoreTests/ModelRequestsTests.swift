@@ -220,7 +220,7 @@ final class ModelRequestsTests: XCTestCase {
         let client = OpenAIClient(profile: route("wake.test"))
         let outcome = Recorder<Error>()
         let task = Task {
-            do { _ = try await Self.collect(client) } catch { outcome.add(error) }
+            do { _ = try await ModelRequestsTests.collect(client) } catch { outcome.add(error) }
         }
         try await waitUntil("the request to start") { StallingServer.started >= 1 }
         try await Task.sleep(nanoseconds: 100_000_000)
@@ -501,7 +501,7 @@ final class ModelRequestsTests: XCTestCase {
         let blocker = try await ModelRequestGate.shared.acquire(for: profile)
         defer { blocker.release() }
         StallingServer.reset { _ in .init(first: StallingServer.delta("x") + StallingServer.end, rest: "") }
-        let task = Task { try await Self.collect(OpenAIClient(profile: profile)) }
+        let task = Task { try await ModelRequestsTests.collect(OpenAIClient(profile: profile)) }
         try await waitUntil("the request to queue") { ModelRequestGate.shared.load(key: ModelRequestGate.key(for: profile)).waiting == 1 }
         task.cancel()
         // A stopped stream ends quietly (the engine checks for Stop itself); what matters is that the wait ended.
