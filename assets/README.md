@@ -2,8 +2,11 @@
 
 `screenshot.png` is referenced from the top of the project README, and `screenshots/` holds the
 other scenes it links to (the chat with the plan panel, the setup wizard, Settings ▸ AI Models).
-`logo/` holds the app icon (`AppIcon.icns`), the in-app logo (`logo.png`), and the source `logo.svg`;
-`bundle.sh` copies the first two into the app bundle.
+`logo/` holds the app icon (`AppIcon.icns`), the in-app logo (`logo.png`), and the source artwork `logo-source.png`
+(both are made from it by `scripts/make-icons.py` in vision-windows, which writes the Windows and macOS icons together);
+`bundle.sh` copies the first two into the app bundle. The iPhone app's icon
+(`iOS/Vision/Assets.xcassets/AppIcon.appiconset/icon-1024.png`) is the same artwork cropped to its square, full-bleed
+and opaque, since iOS rounds the corners itself.
 
 ## Regenerating the screenshots (the easy way)
 
