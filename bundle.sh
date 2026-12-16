@@ -164,11 +164,14 @@ if [ -z "$SIGN_IDENTITY" ]; then
     [ -n "$SIGN_IDENTITY" ] && break
   done
 fi
+SIGN_ERROR=""
 if [ -n "$SIGN_IDENTITY" ] && [ "$SIGN_IDENTITY" != "-" ] \
-   && codesign --force --deep --sign "$SIGN_IDENTITY" "$APP" 2>/dev/null; then
+   && SIGN_ERROR="$(codesign --force --deep --sign "$SIGN_IDENTITY" "$APP" 2>&1)"; then
   echo "==> signed with $(codesign -dvv "$APP" 2>&1 | sed -n 's/^Authority=//p' | head -1)"
 else
-  [ -n "$SIGN_IDENTITY" ] && [ "$SIGN_IDENTITY" != "-" ] && echo "   (signing with that identity failed — ad-hoc instead)"
+  if [ -n "$SIGN_IDENTITY" ] && [ "$SIGN_IDENTITY" != "-" ]; then
+    echo "   (signing with that identity failed — ad-hoc instead: ${SIGN_ERROR:-no message})"
+  fi
   codesign --force --deep --sign - "$APP" 2>/dev/null || echo "   (unsigned — Gatekeeper may prompt on first launch)"
 fi
 
