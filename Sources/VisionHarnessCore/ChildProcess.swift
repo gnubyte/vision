@@ -143,7 +143,11 @@ public enum ChildProcess {
             lock.unlock()
             if stopNow { stop() }
 
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [self] in
+            // Weak: a run that has answered must not live on until its deadline. It holds the pipes' read ends, and
+            // git's 120 s limit times dozens of quick calls would run the app out of file descriptors (and then out
+            // of spawns), the very failure this file is here to prevent.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
+                guard let self else { return }
                 lock.lock()
                 let late = !answered && !exited
                 if late { timedOut = true }

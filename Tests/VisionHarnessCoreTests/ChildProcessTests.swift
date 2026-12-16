@@ -90,6 +90,27 @@ final class ChildProcessTests: XCTestCase {
         XCTAssertTrue(stopped, "the whole process group is stopped")
     }
 
+    func testAQuickHelperAnswersAsSoonAsItExits() async {
+        // The answer comes on end-of-output, not after the grace period for children that keep the pipe open.
+        let started = Date()
+        let result = await ChildProcess.run("/bin/echo", ["hi"], timeout: 30)
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(String(decoding: result.output, as: UTF8.self), "hi\n")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1)
+    }
+
+    func testAFinishedRunDoesNotHoldItsPipesUntilTheDeadline() async throws {
+        // Dozens of quick git calls, each with a long limit, must not pile up open file descriptors.
+        func openDescriptors() -> Int { (0..<4096).filter { fcntl(Int32($0), F_GETFD) != -1 }.count }
+        _ = await ChildProcess.run("/bin/echo", ["warm"], timeout: 120)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let before = openDescriptors()
+        for _ in 0..<60 { _ = await ChildProcess.run("/bin/echo", ["hi"], timeout: 120) }
+        try await Task.sleep(nanoseconds: 3_000_000_000)
+        let after = openDescriptors()
+        XCTAssertLessThan(after - before, 10, "\(before) open before, \(after) after")
+    }
+
     func testAProgramThatCannotStartIsAnErrorNotACrash() async {
         let result = await ChildProcess.run("/nonexistent/vision-no-such-binary", [], timeout: 5)
         XCTAssertNotNil(result.launchError)
