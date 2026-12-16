@@ -391,6 +391,14 @@ public final class PromptHistoryStore: @unchecked Sendable {
     /// The snapshot waiting to be written, if any, and whether a write is queued for it.
     private var pending: [PromptHistoryRecord]?
     private var writeQueued = false
+    /// How big the ledger was when last written.
+    private var lastWrittenBytes = 0
+    /// A big ledger gathers changes for longer: at most about this many bytes a second go to the disk for it, up to
+    /// `maxGatherDelay` between writes. Twenty busy chats change it every second or two, and at its 5,000-record cap
+    /// each write is a couple of megabytes (the soak test measured the ledger as the biggest writer after the chat
+    /// logs). Quitting still writes what is waiting (`waitForWrites`).
+    static let writeBudgetPerSecond = 100_000
+    static let maxGatherDelay: TimeInterval = 20
     private var writeErrorHandler: (@Sendable (String) -> Void)?
 
     /// Called (on a background queue) when the ledger couldn't be written, with the reason.
@@ -404,6 +412,10 @@ public final class PromptHistoryStore: @unchecked Sendable {
         self.capacity = capacity
         self.writeDelay = writeDelay
         self.records = Self.load(from: fileURL)
+        // What is there already counts as the last write (a big ledger from earlier runs gathers longer from the start).
+        if let path = fileURL?.path {
+            lastWrittenBytes = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int ?? 0
+        }
     }
 
     public static func standard() -> PromptHistoryStore {
@@ -433,8 +445,18 @@ public final class PromptHistoryStore: @unchecked Sendable {
         guard !writeQueued else { return }
         writeQueued = true
         Self.waiting.add(self)
-        Self.io.asyncAfter(deadline: .now() + max(0, writeDelay)) { [self] in writePending() }
+        Self.io.asyncAfter(deadline: .now() + gatherDelayLocked()) { [self] in writePending() }
     }
+
+    /// How long changes are gathered before the next write: `writeDelay`, longer for a big ledger.
+    private func gatherDelayLocked() -> TimeInterval {
+        guard writeDelay > 0 else { return 0 }
+        let bySize = Double(lastWrittenBytes) / Double(Self.writeBudgetPerSecond)
+        return max(writeDelay, min(Self.maxGatherDelay, bySize))
+    }
+
+    /// The delay the next write would wait now (tests).
+    var currentGatherDelay: TimeInterval { lock.withLock { gatherDelayLocked() } }
 
     /// Write the waiting snapshot, if there still is one (I/O queue).
     private func writePending() {
@@ -448,7 +470,9 @@ public final class PromptHistoryStore: @unchecked Sendable {
         guard let snapshot, let url = fileURL else { return }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+            let data = try JSONEncoder().encode(snapshot)
+            try data.write(to: url, options: .atomic)
+            lock.withLock { lastWrittenBytes = data.count }
         } catch {
             onError?(error.localizedDescription)
         }

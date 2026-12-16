@@ -321,6 +321,26 @@ final class ConversationLogDiskTests: XCTestCase {
         XCTAssertEqual(reloaded.all.last?.duration, 4)
     }
 
+    /// Each write is the whole ledger: a big one gathers longer, so twenty busy chats don't rewrite megabytes every
+    /// second and a half.
+    func testABigLedgerGathersChangesLonger() throws {
+        let file = root.appendingPathComponent("prompt-history.json")
+        let ledger = PromptHistoryStore(fileURL: file, writeDelay: 1.5)
+        XCTAssertEqual(ledger.currentGatherDelay, 1.5)
+        for index in 0..<3_000 {
+            ledger.add(.init(chatID: "c\(index % 20)", chatTitle: "Chat \(index % 20)", mode: .chat,
+                             text: "prompt \(index): " + String(repeating: "w", count: 200), turnID: "t\(index)"))
+        }
+        ledger.flush()
+        let size = (try FileManager.default.attributesOfItem(atPath: file.path))[.size] as? Int ?? 0
+        XCTAssertGreaterThan(size, 600_000)
+        XCTAssertGreaterThan(ledger.currentGatherDelay, 5, "a ledger of \(size) bytes waits longer between writes")
+        XCTAssertLessThanOrEqual(ledger.currentGatherDelay, PromptHistoryStore.maxGatherDelay)
+        // Read back at the next launch, it starts out gathering longer too.
+        XCTAssertGreaterThan(PromptHistoryStore(fileURL: file, writeDelay: 1.5).currentGatherDelay, 5)
+        XCTAssertEqual(PromptHistoryStore(fileURL: file, writeDelay: 0).currentGatherDelay, 0, "tests that write at once")
+    }
+
     func testAnUnreadableLedgerIsSetAside() throws {
         let file = root.appendingPathComponent("prompt-history.json")
         try Data("{broken".utf8).write(to: file)
