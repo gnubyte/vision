@@ -122,21 +122,24 @@ public final class ChatArchive {
         // off the main thread.
         if let session { chats.insert(Self.row(session, firstAt: nil, url: target), at: 0) }
         let previous = pendingWrite
-        pendingWrite = Task.detached(priority: .utility) { [weak self] in
+        // The reading and writing happen off the main thread and hand back only the row; the main actor applies it.
+        // (Swift 6.1 won't let a detached task carry `self` back to the main actor.)
+        pendingWrite = Task { @MainActor [weak self] in
             await previous?.value
-            guard let data = try? Data(contentsOf: target), let file = try? JSONDecoder().decode(File.self, from: data) else { return }
-            let copy = target.deletingPathExtension().appendingPathExtension("md")
-            try? Self.markdown(file).write(to: copy, atomically: true, encoding: .utf8)
-            // Restored or deleted while the copy was being written: it goes too.
-            if !FileManager.default.fileExists(atPath: target.path) { try? FileManager.default.removeItem(at: copy) }
-            let row = Self.row(file, url: target)
-            await MainActor.run {
-                guard let self else { return }
-                if let index = self.chats.firstIndex(where: { $0.id == row.id }) {
-                    if self.chats[index] != row { self.chats[index] = row }
-                } else if session == nil {
-                    self.chats.insert(row, at: 0)
-                }
+            let row = await Task.detached(priority: .utility) { () -> ArchivedChat? in
+                guard let data = try? Data(contentsOf: target),
+                      let file = try? JSONDecoder().decode(File.self, from: data) else { return nil }
+                let copy = target.deletingPathExtension().appendingPathExtension("md")
+                try? Self.markdown(file).write(to: copy, atomically: true, encoding: .utf8)
+                // Restored or deleted while the copy was being written: it goes too.
+                if !FileManager.default.fileExists(atPath: target.path) { try? FileManager.default.removeItem(at: copy) }
+                return Self.row(file, url: target)
+            }.value
+            guard let self, let row else { return }
+            if let index = self.chats.firstIndex(where: { $0.id == row.id }) {
+                if self.chats[index] != row { self.chats[index] = row }
+            } else if session == nil {
+                self.chats.insert(row, at: 0)
             }
         }
     }
