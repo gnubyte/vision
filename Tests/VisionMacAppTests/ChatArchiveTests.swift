@@ -72,11 +72,12 @@ final class ChatArchiveTests: XCTestCase {
         XCTAssertNil(row.worktree)
     }
 
-    func testSearchReadsTitlesAndMessages() {
+    func testSearchReadsTitlesAndMessages() async {
         seed("c4", title: "Fix login", text: "the zebra word")
         seed("c5", title: "Other", text: "nothing here")
         archive.archive("c4", from: log, reason: "x")
         archive.archive("c5", from: log, reason: "x")
+        await archive.pendingWrite?.value   // the files arrive in the archive off the main thread
         let chats = archive.chats
         XCTAssertEqual(ChatArchive.search("zebra", in: chats).map(\.id), ["c4"])
         XCTAssertEqual(ChatArchive.search("other", in: chats).map(\.id), ["c5"])

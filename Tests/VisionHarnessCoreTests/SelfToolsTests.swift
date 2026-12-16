@@ -259,6 +259,22 @@ final class SelfToolsTests: XCTestCase {
         XCTAssertTrue(miss.output.contains("No chat mentions"), miss.output)
     }
 
+    func testSearchChatsReadsOutputKeptBesideTheChat() async throws {
+        let conversations = dir.appendingPathComponent("conversations")
+        try FileManager.default.createDirectory(at: conversations, withIntermediateDirectories: true)
+        let output = "build log\n" + String(repeating: "compiling module\n", count: 400) + "linker said quokka-overflow\n"
+        let ref = ChatBlobs.ref(for: output)
+        let file = conversations.appendingPathComponent("chat-3.json")
+        _ = try ChatBlobs.write(output, ref: ref, in: ChatBlobs.directory(forChatFile: file))
+        let chat: [String: Any] = [
+            "session": ["id": "chat-3", "title": "Build"],
+            "items": [["seq": 0, "kind": "tool", "outputBlob": ref, "isError": false, "at": 770000000.0]],
+        ]
+        try JSONSerialization.data(withJSONObject: chat).write(to: file)
+        let hit = await SearchChatsTool(directory: conversations).execute(args: #"{"query":"quokka-overflow"}"#, in: context)
+        XCTAssertTrue(hit.output.contains("Build"), hit.output)
+    }
+
     func testHarnessInfoReportsStores() async {
         _ = try? vault.add(name: "INFO_KEY", value: "v")
         let memory = HarnessMemory(appSupport: dir.appendingPathComponent("support"))

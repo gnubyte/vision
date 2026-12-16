@@ -13,7 +13,10 @@ public final class AppTransport {
     public let log: ConversationLog
 
     public private(set) var sessions: [SessionVM] = []
-    public var selectedID: String?
+    public var selectedID: String? {
+        // Moving to another chat writes what the one left behind still had waiting.
+        didSet { if let oldValue, oldValue != selectedID { log.flush(oldValue) } }
+    }
     public var banner: String? {
         // A banner about something else is no longer about the AWS sign-in.
         didSet { awsSignInProfile = nil }
@@ -356,6 +359,12 @@ public final class AppTransport {
         flushQueueOnTermination()
         // Chats that can't be written, or couldn't be read back, are said out loud.
         log.onWriteError = { [weak self] reason in self?.reportSaveFailure("this conversation", reason) }
+        promptHistory.onWriteError = { [weak self] reason in
+            Task { @MainActor [weak self] in self?.reportSaveFailure("the prompt history", reason) }
+        }
+        goalCheckpoints.onWriteError = { [weak self] reason in
+            Task { @MainActor [weak self] in self?.reportSaveFailure("the goal checkpoint", reason) }
+        }
         if banner == nil, !log.unreadableFiles.isEmpty {
             let count = log.unreadableFiles.count
             banner = "\(count) chat\(count == 1 ? "" : "s") couldn't be read and \(count == 1 ? "isn't" : "aren't") in the sidebar. "
@@ -604,7 +613,7 @@ public final class AppTransport {
             banner = "The task queue file couldn't be read, so the queue starts empty. The old file was kept as \(aside.lastPathComponent)."
             return
         }
-        self.queue = q
+        self.queue = Self.restoringKeptAttachments(q, store: attachments)
         // A restart mid-task can't leave a task "running" in the file: the
         // work in flight is lost, so it goes back in line (in place — it was
         // first in line when it started) and resumes in the same chat.
@@ -634,13 +643,28 @@ public final class AppTransport {
     /// Write the queue now if a change is waiting; `wait` blocks until it is on disk (quitting, tests).
     public func flushQueue(wait: Bool = false) {
         if queueWriteScheduled {
+            // Finished tasks past the newest few hundred move to the history file first (a change of the queue, which
+            // this write then carries).
+            let retired = retireOldFinishedTasks()
             queueWriteScheduled = false
             // A value: taking it is cheap. Turning it into JSON happens on the writer's queue.
             let snapshot = queue
             let file = queueFile
+            let history = queueHistoryFile
+            let store = attachments
             Self.queueIO.async { [weak self] in
+                if !retired.isEmpty {
+                    do {
+                        try Self.appendToHistory(Self.keepingAttachments(retired, store: store), file: history)
+                    } catch {
+                        let reason = error.localizedDescription
+                        Task { @MainActor [weak self] in self?.reportSaveFailure("the task queue's history", reason) }
+                    }
+                }
                 do {
-                    let data = try JSONEncoder().encode(snapshot)
+                    // Attachments are written as references to their kept copies (`AttachmentStore`), not as base64
+                    // in every write of the whole queue.
+                    let data = try JSONEncoder().encode(TaskQueue(tasks: Self.keepingAttachments(snapshot.tasks, store: store)))
                     try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
                                                             withIntermediateDirectories: true)
                     try data.write(to: file, options: .atomic)
@@ -658,6 +682,118 @@ public final class AppTransport {
     /// Wait until every queue write handed to the writer is on disk.
     public nonisolated static func waitForQueueWrites() {
         queueIO.sync {}
+    }
+
+    /// How many finished (complete or skipped) tasks the queue keeps. Older ones move to the history file beside it,
+    /// so a queue that runs for weeks doesn't rewrite (and show) every task it ever finished.
+    static let finishedTasksKept = 200
+
+    /// Where finished tasks beyond `finishedTasksKept` go: one JSON task per line, appended.
+    private var queueHistoryFile: URL {
+        queueFile.deletingPathExtension().appendingPathExtension("history.jsonl")
+    }
+
+    /// Take the oldest finished tasks beyond `finishedTasksKept` out of the queue; returns them.
+    private func retireOldFinishedTasks() -> [QueueTask] {
+        let finished = queue.tasks.filter { $0.status == .complete || $0.status == .skipped }
+        guard finished.count > Self.finishedTasksKept else { return [] }
+        let retired = finished.sorted { ($0.finishedAt ?? $0.enteredAt) < ($1.finishedAt ?? $1.enteredAt) }
+            .prefix(finished.count - Self.finishedTasksKept)
+        var trimmed = queue
+        for task in retired { trimmed.remove(id: task.id) }
+        queue = trimmed
+        return Array(retired)
+    }
+
+    private nonisolated static func appendToHistory(_ tasks: [QueueTask], file: URL) throws {
+        let encoder = JSONEncoder()
+        var lines = Data()
+        for task in tasks {
+            lines.append(try encoder.encode(task))
+            lines.append(0x0A)
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: file.path) { fm.createFile(atPath: file.path, contents: nil) }
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: lines)
+    }
+
+    /// What an attachment kept in `AttachmentStore` is written as in the queue file: this marker, then the kept
+    /// file's name (relative to the store, so a moved data folder still finds it). The NULs keep it from ever
+    /// matching a real attachment's bytes.
+    nonisolated static let keptAttachmentMarker = Data("\u{0}vision-kept-attachment\u{0}".utf8)
+
+    nonisolated static func keptAttachmentName(_ data: Data) -> String? {
+        guard data.count < 1024, data.starts(with: keptAttachmentMarker) else { return nil }
+        return String(decoding: data.dropFirst(keptAttachmentMarker.count), as: UTF8.self)
+    }
+
+    /// The kept names already worked out, by task, position, name and size: hashing every attachment again on each
+    /// write of the queue (every round, every note) would be megabytes of SHA-256 for nothing.
+    private nonisolated static let keptNames = KeptAttachmentNames()
+
+    private final class KeptAttachmentNames: @unchecked Sendable {
+        private let lock = NSLock()
+        private var names: [String: String] = [:]
+        func get(_ key: String) -> String? { lock.withLock { names[key] } }
+        func set(_ key: String, _ name: String) { lock.withLock { names[key] = name } }
+    }
+
+    private nonisolated static func keptKey(_ task: QueueTask, _ index: Int, _ attachment: MessageAttachment) -> String {
+        "\(task.id)/\(index)/\(attachment.name)/\(attachment.data.count)"
+    }
+
+    /// The tasks with their attachments as references to kept copies (saved now when not yet kept). An attachment
+    /// the disk won't take stays inline.
+    nonisolated static func keepingAttachments(_ tasks: [QueueTask], store: AttachmentStore) -> [QueueTask] {
+        tasks.map { task in
+            guard var list = task.attachments, !list.isEmpty else { return task }
+            for index in list.indices where keptAttachmentName(list[index].data) == nil {
+                let key = keptKey(task, index, list[index])
+                guard let name = keptNames.get(key) ?? store.save(list[index])?.lastPathComponent else { continue }
+                keptNames.set(key, name)
+                list[index].data = keptAttachmentMarker + Data(name.utf8)
+            }
+            var kept = task
+            kept.attachments = list
+            return kept
+        }
+    }
+
+    /// The queue as read from its file, with each kept attachment's bytes read back in. One whose kept copy is gone
+    /// is left out, with a note on its task, rather than sent as a marker.
+    static func restoringKeptAttachments(_ queue: TaskQueue, store: AttachmentStore) -> TaskQueue {
+        var restored = queue
+        for task in queue.tasks {
+            guard let list = task.attachments,
+                  list.contains(where: { keptAttachmentName($0.data) != nil }) else { continue }
+            var kept: [MessageAttachment] = []
+            var missing: [String] = []
+            for attachment in list {
+                guard let name = keptAttachmentName(attachment.data) else {
+                    kept.append(attachment)
+                    continue
+                }
+                if let data = try? Data(contentsOf: store.root.appendingPathComponent(name)) {
+                    var back = attachment
+                    back.data = data
+                    keptNames.set(keptKey(task, kept.count, back), name)
+                    kept.append(back)
+                } else {
+                    missing.append(attachment.name)
+                }
+            }
+            var updated = task
+            updated.attachments = kept.isEmpty ? nil : kept
+            restored[task.id] = updated
+            if !missing.isEmpty {
+                restored.note(task.id, "Attachment\(missing.count == 1 ? "" : "s") no longer kept, left out: \(missing.joined(separator: ", ")).")
+            }
+        }
+        return restored
     }
 
     /// The last change to the queue gets to the disk when the app quits.
@@ -940,6 +1076,9 @@ public final class AppTransport {
                 renameSession(vm.id, to: "🚀 \(task.title)", source: .fixed)
                 queue.attachSession(taskID, vm.id)
             }
+            // An archived task's compacted timeline lives on disk: a long one is read off the main thread now, before
+            // anything is decided (the checks below run after it).
+            await hydrateAwaited(vm)
             // The user may be mid-turn in that chat (answering a blocked
             // task): let their turn finish first.
             while isBusy(vm), sessions.contains(where: { $0 === vm }) {
@@ -1191,7 +1330,8 @@ public final class AppTransport {
         sessions = stored + sessions
         resortSessions()
         if selectedID == nil { selectedID = sessions.first(where: { !$0.isAgent })?.id }
-        if let selected { hydrate(selected) }
+        // A long chat is read off the main thread, so launch (often a relaunch after a crash) doesn't wait on it.
+        if let selected { hydrateAsync(selected) }
     }
 
     /// Replay a stored transcript into a session's timeline. Called lazily, so
@@ -1207,18 +1347,19 @@ public final class AppTransport {
         }
     }
 
-    /// Chats being read in the background right now (see `hydrateAsync`).
-    @ObservationIgnored private var hydrating: Set<String> = []
+    /// Chats being read in the background right now, and the reads (see `hydrateAsync`, `hydrateAwaited`).
+    @ObservationIgnored private var hydrating: [String: Task<Void, Never>] = [:]
     /// A chat file at least this big is read off the main thread; a smaller one is read at once (a few
     /// milliseconds), so the transcript is there in the same frame as the click.
     static let backgroundReadThreshold = 192 * 1024
 
     /// `hydrate`, for a chat the user just opened: a long chat's file is read, decoded and replayed off the main
     /// thread, and its timeline arrives in one change when ready, so the click (and the other chats streaming)
-    /// never waits on it. Anything that needs the timeline at once — sending, a queue task — still calls
-    /// `hydrate`, and a background read that finds the chat already loaded just steps aside.
+    /// never waits on it. Anything that needs the timeline at once and can wait for it — a turn, a queue task,
+    /// compaction — awaits `hydrateAwaited`; the rest still call `hydrate`, and a background read that finds the chat
+    /// already loaded just steps aside.
     public func hydrateAsync(_ vm: SessionVM) {
-        guard !vm.loaded, !hydrating.contains(vm.id) else {
+        guard !vm.loaded, hydrating[vm.id] == nil else {
             if vm.loaded { hydrate(vm) }
             return
         }
@@ -1228,15 +1369,14 @@ public final class AppTransport {
             hydrate(vm)
             return
         }
-        hydrating.insert(id)
-        Task { [weak self] in
+        hydrating[id] = Task { [weak self] in
             let read = await Task.detached(priority: .userInitiated) { () -> (rows: [LogItemRow], entries: [ChatEntry], transcript: [LLMMessage])? in
                 guard let rows = ConversationLog.readRows(at: file.url, sessionID: id) else { return nil }
                 let entries = AppTransport.replayEntries(rows)
                 return (rows, entries, AppTransport.replayMessages(entries))
             }.value
             guard let self else { return }
-            self.hydrating.remove(id)
+            self.hydrating[id] = nil
             // Loaded meanwhile (a message sent, a queue task), or deleted: nothing to do.
             guard !vm.loaded, self.sessions.contains(where: { $0 === vm }) else { return }
             guard let read, self.log.itemsInMemory(id) == nil else {
@@ -1251,6 +1391,19 @@ public final class AppTransport {
                 self.transcripts[id] = hadAdded ? Self.replayMessages(vm.entries) : read.transcript
             }
         }
+    }
+
+    /// `hydrate` for a caller that can wait: a long chat's file is read, decoded and replayed off the main thread
+    /// the way `hydrateAsync` does it (joining a read already under way), so the other chats keep streaming while a
+    /// released chat comes back. When it returns the chat is loaded, as after `hydrate`.
+    func hydrateAwaited(_ vm: SessionVM) async {
+        if !vm.loaded {
+            hydrateAsync(vm)
+            if let read = hydrating[vm.id] { await read.value }
+        }
+        // Loaded by now, or the background read stepped aside (unreadable, deleted): this finishes either way, and
+        // rebuilds the model's transcript when it is missing.
+        if sessions.contains(where: { $0 === vm }) { hydrate(vm) }
     }
 
     // MARK: Keeping memory in check
@@ -1271,7 +1424,7 @@ public final class AppTransport {
         for id in recentlyOpened.dropFirst(Self.openedChatsKept) {
             guard let old = sessions.first(where: { $0.id == id }) else { continue }
             // Nothing in memory (and none on its way): nothing to let go, and nothing to keep track of.
-            if !old.loaded, !hydrating.contains(id) { continue }
+            if !old.loaded, hydrating[id] == nil { continue }
             // One that can't go yet (working, waiting on the user) is tried again next time.
             if !releaseTimeline(old) { kept.append(id) }
         }
@@ -2157,7 +2310,7 @@ public final class AppTransport {
     /// Leaves the session's running state alone.
     private func compactSession(_ vm: SessionVM, focus: String?) async -> CompactOutcome {
         let sessionID = vm.id
-        if transcripts[sessionID] == nil { hydrate(vm) }
+        if transcripts[sessionID] == nil { await hydrateAwaited(vm) }
         let messages = transcripts[sessionID] ?? []
         guard messages.contains(where: { $0.role == .user }) else { return .nothingYet }
         guard let profile = await resolveRoute() else { return .noModel }
@@ -3078,8 +3231,9 @@ public final class AppTransport {
 
     /// Move a chat out of the sidebar and into the archive on disk.
     public func archiveSession(_ id: String, reason: String) {
+        // Not loaded first: the archive takes the file as it is on disk, with any changes still in memory written
+        // ahead of the move (`ConversationLog.releaseForArchive`).
         guard let vm = sessions.first(where: { $0.id == id }), !vm.running else { return }
-        hydrate(vm)
         let wasAgent = vm.isAgent
         cancelNaming(id)
         resolveAllGates(for: id, with: false)
@@ -3164,8 +3318,12 @@ public final class AppTransport {
         let sessionID = vm.id
         // A chat whose timeline was released (archived queue chat) or never
         // loaded: bring it back first, so the model keeps its history and a
-        // later log resync can't overwrite what's on disk.
-        hydrate(vm)
+        // later log resync can't overwrite what's on disk. (A long one is read
+        // off the main thread: the other chats keep streaming meanwhile.)
+        await hydrateAwaited(vm)
+        // While the run goes, the log gathers this chat's changes for longer when its file is big; its end writes them.
+        log.beginTurn(sessionID)
+        defer { log.endTurn(sessionID) }
         // Prime the transcript from the display timeline when it's missing: a
         // brand-new session (no entries → empty) or an *archived* queue task
         // whose in-memory transcript was evicted but whose compacted timeline
@@ -3269,7 +3427,8 @@ public final class AppTransport {
             // results — so the model's memory matches the files on disk and
             // the timeline, instead of rolling back to before the run.
             if let salvaged = progress.salvaged {
-                transcripts[sessionID] = salvaged
+                // (Not for a chat deleted while its run wound down: nothing would ever free it.)
+                if sessions.contains(where: { $0.id == sessionID }) { transcripts[sessionID] = salvaged }
             } else {
                 // The model never saw this message: say so, and keep it out of
                 // the replayed conversation (and compaction's counting).

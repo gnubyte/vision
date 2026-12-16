@@ -98,6 +98,9 @@ public final class ChatArchive {
                             startedAt: TranscriptStamp.known(session.startedAt ?? firstAt), file: url)
     }
 
+    /// Chats whose files are still on their way into the archive (`ConversationLog.releaseForArchive`).
+    @ObservationIgnored private var moving: [String: ArchiveMove] = [:]
+
     func archive(_ id: String, from log: ConversationLog, reason: String) {
         log.updateMeta(id) {
             $0.archivedAt = .now
@@ -105,27 +108,28 @@ public final class ChatArchive {
         }
         // (When the session row has no start time, the file's first row gives it once the file is read back below.)
         let session = log.session(id)
-        guard let source = log.releaseForArchive(id) else { return }
-        let target = directory.appendingPathComponent(source.lastPathComponent)
+        let target = directory.appendingPathComponent("\(id).json")
         // A chat archived before (and restored since) mustn't be searched by its old text.
         Self.textCache.forget(target)
-        let fm = FileManager.default
-        do {
-            try? fm.removeItem(at: target)
-            try fm.moveItem(at: source, to: target)
-        } catch {
-            // The file stays with the live chats, so nothing is lost; it comes back next launch.
-            _ = log.adopt(fileAt: source)
-            return
-        }
+        // The file is written and moved on the log's I/O queue; nothing here waits for it.
+        guard let move = log.releaseForArchive(id, into: directory) else { return }
+        moving[id] = move
         // The row goes in now, from the session the log held; the file is read back and its Markdown copy written
-        // off the main thread.
+        // off the main thread once it has arrived.
         if let session { chats.insert(Self.row(session, firstAt: nil, url: target), at: 0) }
         let previous = pendingWrite
         // The reading and writing happen off the main thread and hand back only the row; the main actor applies it.
         // (Swift 6.1 won't let a detached task carry `self` back to the main actor.)
         pendingWrite = Task { @MainActor [weak self] in
             await previous?.value
+            let moved = await move.moved
+            if self?.moving[id] === move { self?.moving[id] = nil }
+            guard moved else {
+                // The file stays with the live chats, so nothing is lost; it comes back next launch.
+                _ = log.adopt(fileAt: move.source)
+                self?.chats.removeAll { $0.id == id && $0.file == target }
+                return
+            }
             let row = await Task.detached(priority: .utility) { () -> ArchivedChat? in
                 guard let data = try? Data(contentsOf: target),
                       let file = try? JSONDecoder().decode(File.self, from: data) else { return nil }
@@ -135,18 +139,29 @@ public final class ChatArchive {
                 if !FileManager.default.fileExists(atPath: target.path) { try? FileManager.default.removeItem(at: copy) }
                 return Self.row(file, url: target)
             }.value
-            guard let self, let row else { return }
+            // Restored or deleted forever meanwhile: nothing to show.
+            guard let self, let row, FileManager.default.fileExists(atPath: target.path) else { return }
             if let index = self.chats.firstIndex(where: { $0.id == row.id }) {
                 if self.chats[index] != row { self.chats[index] = row }
-            } else if session == nil {
+            } else {
+                // Not there: no session row to show at once, or a scan of the folder that ran before the file arrived
+                // replaced the list.
                 self.chats.insert(row, at: 0)
             }
         }
     }
 
+    /// A chat archived a moment ago may still be on its way here: wait for it before touching its files (restoring
+    /// or deleting it straight after archiving it). This is the chat's own last write, nothing else.
+    private func waitForArrival(_ id: String) {
+        guard let move = moving.removeValue(forKey: id) else { return }
+        move.waitUntilDone()
+    }
+
     /// Move a chat back. Returns its session row, repointed at the project
     /// when its worktree no longer exists.
     func restore(_ id: String, into log: ConversationLog) -> LogSession? {
+        waitForArrival(id)
         let source = directory.appendingPathComponent("\(id).json")
         let target = log.directory.appendingPathComponent("\(id).json")
         guard let data = try? Data(contentsOf: source), var file = try? JSONDecoder().decode(RawFile.self, from: data) else { return nil }
@@ -158,6 +173,13 @@ public final class ChatArchive {
         }
         guard let updated = try? JSONEncoder().encode(file), (try? updated.write(to: target, options: .atomic)) != nil,
               let row = log.adopt(fileAt: target) else { return nil }
+        // The output kept beside the file goes back with it.
+        let blobs = ChatBlobs.directory(forChatFile: source)
+        if FileManager.default.fileExists(atPath: blobs.path) {
+            let liveBlobs = ChatBlobs.directory(forChatFile: target)
+            try? FileManager.default.removeItem(at: liveBlobs)
+            try? FileManager.default.moveItem(at: blobs, to: liveBlobs)
+        }
         removeFiles(id)
         chats.removeAll { $0.id == id }
         return row
@@ -170,6 +192,7 @@ public final class ChatArchive {
     }
 
     func deleteForever(_ id: String) {
+        waitForArrival(id)
         removeFiles(id)
         chats.removeAll { $0.id == id }
     }
@@ -179,6 +202,7 @@ public final class ChatArchive {
         let fm = FileManager.default
         try? fm.removeItem(at: directory.appendingPathComponent("\(id).json"))
         try? fm.removeItem(at: directory.appendingPathComponent("\(id).md"))
+        try? fm.removeItem(at: ChatBlobs.directory(forChatFile: directory.appendingPathComponent("\(id).json")))
     }
 
     /// The readable transcript of an archived chat.
