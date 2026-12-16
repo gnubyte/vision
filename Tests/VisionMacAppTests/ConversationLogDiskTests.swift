@@ -63,6 +63,27 @@ final class ConversationLogDiskTests: XCTestCase {
                        (0..<60).map { Self.output($0) }, "every output reads back")
     }
 
+    /// Output already written is not hashed again on every later write of the chat: a multi-hour chat holds tens of
+    /// megabytes of it, and each write would otherwise run SHA-256 over all of it.
+    func testOutputAlreadyWrittenIsNotHashedAgain() {
+        let log = makeLog()
+        log.upsert(id: "h", cwd: nil, title: "H", preset: nil)
+        for index in 0..<20 { recordTurn(log, "h", index) }
+        log.flush(wait: true)
+        let before = log.hashedBytes
+        log.recordItem("h", kind: "notice", text: "one more", toolName: nil, argSummary: nil, output: nil, isError: false)
+        log.flush(wait: true)
+        XCTAssertEqual(log.hashedBytes - before, 0, "nothing new to hash")
+        log.recordItem("h", kind: "tool", text: nil, toolName: "run", argSummary: nil, output: Self.output(99), isError: false)
+        log.flush(wait: true)
+        XCTAssertEqual(log.hashedBytes - before, Self.output(99).utf8.count, "only the new output")
+        // Released and read back: the strings are new, so they are hashed once more (and the cache let go of).
+        log.release("h")
+        log.recordItem("h", kind: "notice", text: "after release", toolName: nil, argSummary: nil, output: nil, isError: false)
+        log.flush(wait: true)
+        XCTAssertEqual(ConversationLog(dir: log.directory).loadItems("h").filter { $0.kind == "tool" }.count, 21)
+    }
+
     func testShortOutputStaysInTheRow() throws {
         let log = makeLog()
         log.upsert(id: "s", cwd: nil, title: "Short", preset: nil)

@@ -179,8 +179,18 @@ private final class WriteSlots: @unchecked Sendable {
     private var slots: [String: Slot] = [:]
     private var bytes = 0
     private var encodes = 0
+    private var hashed = 0
     /// Blobs known to be on disk, by chat. Only the I/O queue touches it.
     private var known: [String: Set<String>] = [:]
+    /// Per chat, the blob name of each long output in its last full write, by row. A later write of the same row
+    /// with the same text (usually the very same string, so comparing them costs nothing) reuses the name instead of
+    /// hashing the output again. Holds only strings the chat's rows already hold; let go of when they are.
+    private var refs: [String: [Int: CachedRef]] = [:]
+
+    struct CachedRef {
+        var output: String
+        var ref: String
+    }
 
     /// Put a snapshot in the chat's slot. Returns whether a write needs queueing (the slot was empty).
     func put(_ id: String, _ slot: Slot) -> Bool {
@@ -217,13 +227,27 @@ private final class WriteSlots: @unchecked Sendable {
         }
     }
 
+    func count(hashed bytes: Int) {
+        lock.withLock { hashed += bytes }
+    }
+
     var bytesWritten: Int { lock.withLock { bytes } }
     var encodeCount: Int { lock.withLock { encodes } }
+    var hashedBytes: Int { lock.withLock { hashed } }
 
     // The blob cache (I/O queue only, but kept under the lock so the type stays honest about it).
     func knownBlobs(_ id: String) -> Set<String> { lock.withLock { known[id] ?? [] } }
     func setKnownBlobs(_ id: String, _ refs: Set<String>) { lock.withLock { known[id] = refs } }
-    func forgetBlobs(_ id: String) { lock.withLock { _ = known.removeValue(forKey: id) } }
+    func forgetBlobs(_ id: String) {
+        lock.withLock {
+            _ = known.removeValue(forKey: id)
+            _ = refs.removeValue(forKey: id)
+        }
+    }
+
+    func cachedRefs(_ id: String) -> [Int: CachedRef] { lock.withLock { refs[id] ?? [:] } }
+    func setCachedRefs(_ id: String, _ cache: [Int: CachedRef]) { lock.withLock { refs[id] = cache.isEmpty ? nil : cache } }
+    func forgetRefs(_ id: String) { lock.withLock { _ = refs.removeValue(forKey: id) } }
 }
 
 /// A chat on its way into the archive: its file (and the output kept beside it) is moved on the conversation log's
@@ -431,6 +455,9 @@ public final class ConversationLog {
     public func release(_ id: String) {
         if due.removeValue(forKey: id) != nil { write(id) }
         items[id] = nil
+        // The writer's cache of blob names holds the same strings: let go of them too, after any write queued above.
+        let slots = slots
+        io.async { slots.forgetRefs(id) }
     }
 
     /// Write every pending change. `wait` blocks until the bytes are on disk
@@ -658,6 +685,9 @@ public final class ConversationLog {
             let blobs = ChatBlobs.directory(forChatFile: url)
             var known = slots.knownBlobs(id)
             var blobBytes = 0
+            // (A details-only write has no output in hand: its rows already name their blobs.)
+            let cache = slot.items != nil ? slots.cachedRefs(id) : [:]
+            var nextCache: [Int: WriteSlots.CachedRef] = [:]
             for index in stored.indices {
                 guard let output = stored[index].output else { continue }
                 // The note left for a blob that couldn't be read: the row goes on naming the blob (and the sweep below
@@ -668,7 +698,15 @@ public final class ConversationLog {
                     continue
                 }
                 guard ChatBlobs.belongsInBlob(output) else { continue }
-                let ref = ChatBlobs.ref(for: output)
+                let seq = stored[index].seq
+                let ref: String
+                if let hit = cache[seq], hit.output == output {
+                    ref = hit.ref
+                } else {
+                    ref = ChatBlobs.ref(for: output)
+                    slots.count(hashed: output.utf8.count)
+                }
+                nextCache[seq] = WriteSlots.CachedRef(output: output, ref: ref)
                 if !known.contains(ref) {
                     blobBytes += try ChatBlobs.write(output, ref: ref, in: blobs)
                     known.insert(ref)
@@ -682,6 +720,7 @@ public final class ConversationLog {
                 known = sweep(blobs, keeping: Set(stored.compactMap(\.outputBlob)))
             }
             slots.setKnownBlobs(id, known)
+            if slot.items != nil { slots.setCachedRefs(id, nextCache) }
             let metaBytes = writeMeta(slot.session, for: url)
             slots.count(bytes: data.count + blobBytes + metaBytes)
             return WriteResult(itemsGeneration: slot.itemsGeneration, bytes: data.count)
@@ -773,6 +812,8 @@ public final class ConversationLog {
     /// Bytes written so far (chat files, blobs and sidecars), and how many chat files were encoded.
     nonisolated var bytesWritten: Int { slots.bytesWritten }
     nonisolated var encodeCount: Int { slots.encodeCount }
+    /// Bytes of tool output run through SHA-256 so far.
+    nonisolated var hashedBytes: Int { slots.hashedBytes }
 
     /// Wait for the writes already queued, without writing what is still being gathered.
     func waitForQueuedWrites() {
