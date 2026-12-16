@@ -216,11 +216,17 @@ public final class ProcessManager: @unchecked Sendable {
     /// starting servers without stopping the old ones gets told so instead of piling them up.
     public let perOwnerLimit: Int
     public let globalLimit: Int
+    /// The most exited processes one chat keeps listed (newest first), whatever their age. A chat that runs a test
+    /// or a build with process_start every minute would otherwise keep thirty of them, each with its output, and
+    /// twenty such chats hundreds (the soak test's PTY run listed two thousand after ten minutes).
+    public let exitedPerOwner: Int
 
-    public init(perOwnerLimit: Int = 8, globalLimit: Int = 40, retention: TimeInterval = 30 * 60) {
+    public init(perOwnerLimit: Int = 8, globalLimit: Int = 40, retention: TimeInterval = 30 * 60,
+                exitedPerOwner: Int = 20) {
         self.perOwnerLimit = perOwnerLimit
         self.globalLimit = globalLimit
         self.retention = retention
+        self.exitedPerOwner = exitedPerOwner
     }
 
     private static func key(_ owner: String?) -> String { owner ?? "" }
@@ -330,9 +336,19 @@ public final class ProcessManager: @unchecked Sendable {
     /// that just crashed stays readable for the whole window). Their pty is closed when the last reference goes.
     private func pruneLocked() {
         let now = Date()
+        var exited: [String: [(id: String, at: Date)]] = [:]
         for (id, process) in processes {
-            if let exitedAt = process.exitDate, now.timeIntervalSince(exitedAt) > retention {
+            guard let exitedAt = process.exitDate else { continue }
+            if now.timeIntervalSince(exitedAt) > retention {
                 processes.removeValue(forKey: id)
+            } else {
+                exited[Self.key(process.owner), default: []].append((id, exitedAt))
+            }
+        }
+        // Past each chat's allowance, the ones that exited longest ago go first.
+        for (_, list) in exited where list.count > exitedPerOwner {
+            for old in list.sorted(by: { $0.at > $1.at }).dropFirst(exitedPerOwner) {
+                processes.removeValue(forKey: old.id)
             }
         }
     }

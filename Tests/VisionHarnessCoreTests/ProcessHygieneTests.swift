@@ -203,6 +203,27 @@ final class ProcessHygieneTests: XCTestCase {
         XCTAssertNotNil(after.output.firstID(), after.output)
     }
 
+    func testAChatKeepsOnlyItsNewestExitedProcessesListed() async throws {
+        let manager = ProcessManager(exitedPerOwner: 3)
+        let chat = context(owner: "chat-a")
+        let other = context(owner: "chat-b")
+        defer {
+            manager.stopAll(owner: "chat-a")
+            manager.stopAll(owner: "chat-b")
+        }
+        let tool = ProcessStartTool(manager: manager)
+        let elsewhere = await tool.execute(args: JSONString(#"{"command":"true"}"#), in: other)
+        var ids: [String] = []
+        for index in 0..<5 {
+            let started = await tool.execute(args: JSONString(#"{"command":"echo run-\#(index)"}"#), in: chat)
+            ids.append(try XCTUnwrap(started.output.firstID(), started.output))
+        }
+        let listed = manager.all(owner: "chat-a").map(\.id)
+        XCTAssertEqual(listed, Array(ids.suffix(3)), "the newest three, oldest first")
+        XCTAssertEqual(manager.all(owner: "chat-b").map(\.id), [try XCTUnwrap(elsewhere.output.firstID())],
+                       "another chat's allowance is its own")
+    }
+
     func testExitedProcessesDoNotCountAgainstTheLimit() async throws {
         let manager = ProcessManager(perOwnerLimit: 1, globalLimit: 1)
         let chat = context(owner: "chat-a")
