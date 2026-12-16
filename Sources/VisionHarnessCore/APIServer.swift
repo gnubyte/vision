@@ -89,8 +89,10 @@ public final class LocalAPIServer: @unchecked Sendable {
         self.running = true
         self.boundPort = UInt16(bigEndian: bound.sin_port)
 
-        // Accept on a serial queue; each connection is handled on its own.
-        let queue = DispatchQueue(label: "dsh.api.server", target: .global())
+        // Accept on a serial queue of its own (accept blocks for as long as the
+        // server is on, so it must not hold a thread of the shared global pool);
+        // each connection is handled on its own.
+        let queue = DispatchQueue(label: "dsh.api.server")
         self.acceptQueue = queue
         let serverFD = fd
         let provider = self.provider
@@ -118,12 +120,57 @@ public final class LocalAPIServer: @unchecked Sendable {
                         continue
                     }
                 }
-                let handler = ConnectionHandler(socket: client, provider: provider)
-                Task.detached {
-                    await handler.handle()
+                // Past the limit a new connection is closed at once: each open one holds a thread.
+                guard LocalAPIServer.connections.admit() else {
+                    close(client)
+                    continue
                 }
+                LocalAPIServer.prepare(client: client)
+                let handler = ConnectionHandler(socket: client, provider: provider)
+                handler.serve()
             }
         }
+    }
+
+    /// How long one read or write on a connection may wait. A client that
+    /// connects and sends nothing (a browser preconnect, a stuck health check)
+    /// gives up its connection after this instead of holding a thread forever.
+    static let socketTimeout: TimeInterval = 30
+
+    /// The most connections served at once. Each one has a thread of its own
+    /// while it waits on its socket, so this bounds the threads a flood of
+    /// local clients can take.
+    static let maxConnections = 128
+
+    static let connections = ConnectionCount(limit: maxConnections)
+
+    /// Open connections, against the limit.
+    final class ConnectionCount: @unchecked Sendable {
+        private let lock = NSLock()
+        private let limit: Int
+        private var open = 0
+        init(limit: Int) { self.limit = limit }
+        var current: Int { lock.withLock { open } }
+        func admit() -> Bool {
+            lock.withLock {
+                guard open < limit else { return false }
+                open += 1
+                return true
+            }
+        }
+        func release() { lock.withLock { open -= 1 } }
+    }
+
+    /// Per-connection socket options: a client that hangs up before the
+    /// response is written makes send() fail with EPIPE instead of raising
+    /// SIGPIPE (which would terminate the whole app), and reads and writes time
+    /// out.
+    static func prepare(client: Int32) {
+        var one: Int32 = 1
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var limit = timeval(tv_sec: Int(socketTimeout), tv_usec: 0)
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
     }
 
     public func stop() {
@@ -154,29 +201,67 @@ public final class LocalAPIServer: @unchecked Sendable {
 
         static let maxRequestBytes = 10 << 20
 
-        func handle() async {
-            defer { Darwin.close(socket) }
+        /// Reads the request on a queue of the connection's own, answers it
+        /// with the (async) router, and writes the response back on that
+        /// queue. The socket is closed once, when the work is done.
+        ///
+        /// The blocking reads and writes stay off Swift's cooperative pool
+        /// (about one thread per core, shared by every engine, stream and
+        /// tool), and off GCD's shared worker threads too: a concurrent queue
+        /// draws on those, and some 64 silent clients would hold them all for
+        /// the socket timeout, stalling every helper deadline and image read
+        /// in the app. A serial queue of its own gets a thread of its own.
+        func serve() {
+            let queue = DispatchQueue(label: "dsh.api.connection")
+            queue.async {
+                guard let request = readRequest() else {
+                    finish()
+                    return
+                }
+                Task {
+                    let response = await LocalAPIServer.route(request: request, provider: provider)
+                    queue.async {
+                        write(response)
+                        finish()
+                    }
+                }
+            }
+        }
+
+        private func finish() {
+            Darwin.close(socket)
+            LocalAPIServer.connections.release()
+        }
+
+        /// The whole request (headers plus the declared body), or nil when the
+        /// peer closed, timed out or sent too much.
+        func readRequest() -> HTTPRequest? {
             var buffer = Data()
             // Read until the full header block has arrived.
             while LocalAPIServer.splitHTTP(buffer) == nil {
-                guard buffer.count < Self.maxRequestBytes else { return }
-                guard let chunk = readChunk() else { return }
+                guard buffer.count < Self.maxRequestBytes else { return nil }
+                guard let chunk = readChunk() else { return nil }
                 buffer.append(chunk)
             }
-            guard let (head, body) = LocalAPIServer.splitHTTP(buffer) else { return }
+            guard let (head, body) = LocalAPIServer.splitHTTP(buffer) else { return nil }
             var request = HTTPRequest(head: head, body: body)
             // Drain the declared body when it arrives across reads.
             while request.body.count < request.contentLength {
-                guard request.body.count < Self.maxRequestBytes else { return }
-                guard let chunk = readChunk() else { return }
+                guard request.body.count < Self.maxRequestBytes else { return nil }
+                guard let chunk = readChunk() else { return nil }
                 buffer.append(chunk)
-                guard let (newHead, newBody) = LocalAPIServer.splitHTTP(buffer) else { return }
+                guard let (newHead, newBody) = LocalAPIServer.splitHTTP(buffer) else { return nil }
                 request = HTTPRequest(head: newHead, body: newBody)
             }
-            let response = await LocalAPIServer.route(request: request, provider: provider)
+            return request
+        }
+
+        /// Writes the response; stops at the first failure (the client hung up
+        /// or stopped reading past the send timeout).
+        func write(_ response: Data) {
             response.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 var offset = 0
-                let base = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
                 while offset < response.count {
                     let sent = Darwin.send(socket, base + offset, response.count - offset, 0)
                     if sent <= 0 { break }
@@ -185,12 +270,16 @@ public final class LocalAPIServer: @unchecked Sendable {
             }
         }
 
-        /// One recv; nil when the peer closed or errored.
+        /// One recv; nil when the peer closed, errored or sent nothing within
+        /// the receive timeout.
         private func readChunk() -> Data? {
             var chunk = [UInt8](repeating: 0, count: 65_536)
-            let n = Darwin.recv(socket, &chunk, chunk.count, 0)
-            guard n > 0 else { return nil }
-            return Data(chunk[0..<n])
+            while true {
+                let n = Darwin.recv(socket, &chunk, chunk.count, 0)
+                if n > 0 { return Data(chunk[0..<n]) }
+                if n < 0 && errno == EINTR { continue }
+                return nil
+            }
         }
     }
 

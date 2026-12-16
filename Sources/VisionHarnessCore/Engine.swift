@@ -1031,31 +1031,14 @@ public struct Engine: Sendable {
         return (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) == nil
     }
 
+    /// Runs the executor against the watchdog. Returns at the deadline or on Stop even when the tool ignores
+    /// cancellation (see ToolWatchdog): one stuck tool must not wedge the chat.
     private func executeWithTimeout(_ executor: any ToolExecutor,
                                     args: JSONString,
                                     context: ToolContext,
                                     timeout: TimeInterval) async -> ToolResult {
-        do {
-            return try await withThrowingTaskGroup(of: ToolResult.self) { group in
-                group.addTask {
-                    await executor.execute(args: args, in: context)
-                }
-                group.addTask {
-                    // Watchdog: fires the timeout; when it wins, the group
-                    // cancels the executor task.
-                    try await Task.sleep(nanoseconds: UInt64(timeout) * 1_000_000_000)
-                    return ToolResult(output: "Error: tool timed out after \(Int(timeout))s.")
-                }
-                guard let first = try await group.next() else {
-                    return ToolResult(output: "Error: tool produced no result.")
-                }
-                group.cancelAll()
-                return first
-            }
-        } catch is CancellationError {
-            return ToolResult(output: "Error: cancelled by user.")
-        } catch {
-            return ToolResult(output: "Error: tool failed: \(error.localizedDescription)")
+        await ToolWatchdog.run(timeout: timeout) {
+            await executor.execute(args: args, in: context)
         }
     }
 
