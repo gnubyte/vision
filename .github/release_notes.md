@@ -11,6 +11,31 @@ xattr -d com.apple.quarantine /Applications/Vision.app
 
 ## What's new in 0.22.1
 
+**Model providers**
+
+- **DeepSeek.** The plan guide has DeepSeek's own pay-as-you-go API — V4 Pro and
+  V4.1 Flash, both with a 1M context. DeepSeek sells no subscription or coding
+  plan, and the guide says so; the API costs half off-peak.
+- **DeepSeek, Kimi, Moonshot, Z.ai and Fireworks get their reasoning back.** Each
+  turn's thinking still shows under **Thinking…**, and now goes back with the
+  turns that follow, as these services ask (DeepSeek refuses a tool call without
+  it). Their thinking menus use each service's own words: DeepSeek's Off turns
+  thinking off, Kimi K3.1 Pro always thinks, and Fireworks tops out at `high`.
+- **The plans are up to date.** GLM-5.4 leads Z.ai's plan and API, and a China
+  Coding Plan key comes from the Coding Plan page. K3.1 Pro leads Kimi Code and
+  the Moonshot API (Kimi Code's k3 models and Moonshot's K2 models retire this month), and
+  Moonshot's keys come from platform.kimi.ai. The Qwen Coding Plan lists only the
+  models it supports today, and Fireworks adds Kimi K3.1 Pro and DeepSeek V4.1
+  Flash and drops gpt-oss-120b.
+- **Qwen Token Plan.** Alibaba's newer credit-based plan joins the guide. Like
+  the Coding Plan it is for interactive use only.
+- **The GLM Coding Plan's terms, plainly.** Z.ai limits the plan to the coding
+  tools it names, and Vision isn't one of them; the guide says so and points to
+  the Z.ai API, which works with any app. A Fireworks Fire Pass key pasted where
+  an API key belongs gets a hint.
+
+**Chats**
+
 - **Chat names keep up with the chat.** The chat's own model names it from its
   first reply, then renames it when the work has clearly moved on — after a
   turn that changed files or finished a goal or its plan, or every few turns —

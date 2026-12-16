@@ -175,8 +175,8 @@ struct SetupWizard: View {
                         detail: "Paste the connection code from the Swapper's Connect tab. Sets up the model, switching, and the security certificate in one go.") {
                 model.showSwapperGuide(closing: true)
             }
-            guideChoice(icon: "creditcard", title: "A subscription or API plan — GLM, Kimi, Qwen, OpenAI",
-                        detail: "Use your Z.ai, Kimi, Alibaba Cloud or OpenAI plan, or Fireworks AI or DigitalOcean. A guide shows where to get the key.") {
+            guideChoice(icon: "creditcard", title: "A subscription or API plan — GLM, Kimi, Qwen, DeepSeek, OpenAI",
+                        detail: "Use your Z.ai, Kimi or Alibaba Cloud plan, or a DeepSeek, OpenAI, Fireworks AI or DigitalOcean API key. A guide shows where to get the key.") {
                 model.showPlanGuide(closing: true)
             }
 

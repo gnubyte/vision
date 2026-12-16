@@ -329,7 +329,7 @@ final class AppModel {
         openGuide(closing: sheet) { $0.swapperGuide = SwapperGuideRequest() }
     }
 
-    /// Open the "Connect a subscription plan" guide (GLM, Kimi, Qwen, OpenAI).
+    /// Open the "Connect a subscription plan" guide (GLM, Kimi, Qwen, DeepSeek, OpenAI, Fireworks AI, DigitalOcean).
     func showPlanGuide(closing sheet: Bool = false) {
         openGuide(closing: sheet) { $0.planGuide = PlanGuideRequest() }
     }

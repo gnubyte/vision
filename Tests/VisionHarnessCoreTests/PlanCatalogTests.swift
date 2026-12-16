@@ -1,20 +1,23 @@
 import XCTest
 @testable import VisionHarnessCore
 
-/// The subscription and API plans: where each lives, its key, its models, its terms — and GLM-5.3's thinking.
+/// The subscription and API plans: where each lives, its key, its models, its terms — and GLM's thinking.
 final class PlanCatalogTests: XCTestCase {
     private func plan(_ id: String) -> SubscriptionPlan { PlanCatalog.plan(id)! }
 
     func testTheCatalogHasEveryPlanWithItsAddresses() {
-        XCTAssertEqual(PlanCatalog.plans.map(\.id), ["zai-coding", "zai-api", "kimi-code", "moonshot-api", "openai", "qwen-coding", "qwen-api",
-                                                       "fireworks", "digitalocean"])
+        XCTAssertEqual(PlanCatalog.plans.map(\.id), ["zai-coding", "zai-api", "kimi-code", "moonshot-api", "deepseek-api", "openai",
+                                                       "qwen-coding", "qwen-token", "qwen-api", "fireworks", "digitalocean"])
+        XCTAssertEqual(Set(PlanCatalog.plans.map(\.id)).count, PlanCatalog.plans.count, "ids are unique")
         let expected: [String: [String]] = [
             "zai-coding": ["https://api.z.ai/api/coding/paas/v4", "https://open.bigmodel.cn/api/coding/paas/v4"],
             "zai-api": ["https://api.z.ai/api/paas/v4", "https://open.bigmodel.cn/api/paas/v4"],
             "kimi-code": ["https://api.kimi.ai/coding/v1", "https://api.kimi.com/coding/v1"],
             "moonshot-api": ["https://api.moonshot.ai/v1", "https://api.moonshot.cn/v1"],
+            "deepseek-api": ["https://api.deepseek.com"],
             "openai": ["https://api.openai.com/v1"],
             "qwen-coding": ["https://coding-intl.dashscope.aliyuncs.com/v1", "https://coding.dashscope.aliyuncs.com/v1"],
+            "qwen-token": ["https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"],
             "qwen-api": ["https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "https://dashscope.aliyuncs.com/compatible-mode/v1"],
             "fireworks": ["https://api.fireworks.ai/inference/v1"],
             "digitalocean": ["https://inference.do-ai.run/v1"],
@@ -27,23 +30,35 @@ final class PlanCatalogTests: XCTestCase {
         XCTAssertEqual(plan("zai-api").name, "Z.ai — pay-as-you-go API")
         XCTAssertEqual(plan("kimi-code").name, "Kimi Code (subscription)")
         XCTAssertEqual(plan("moonshot-api").name, "Moonshot (Kimi) — pay-as-you-go API")
+        XCTAssertEqual(plan("deepseek-api").name, "DeepSeek — pay-as-you-go API")
         XCTAssertEqual(plan("openai").name, "OpenAI API")
         XCTAssertEqual(plan("qwen-coding").name, "Qwen — Alibaba Cloud Coding Plan")
+        XCTAssertEqual(plan("qwen-token").name, "Qwen — Alibaba Cloud Token Plan")
         XCTAssertEqual(plan("qwen-api").name, "Qwen — Model Studio pay-as-you-go")
         XCTAssertEqual(plan("fireworks").name, "Fireworks AI — pay-as-you-go API")
         XCTAssertEqual(plan("digitalocean").name, "DigitalOcean — Gradient AI serverless inference")
     }
 
     func testWhereEachKeyComesFrom() {
+        // A Coding Plan key in China comes from the Coding Plan page, not BigModel's pay-as-you-go key page.
         XCTAssertEqual(plan("zai-coding").regions.map(\.keyPage.absoluteString),
+                       ["https://z.ai/manage-apikey/apikey-list", "https://bigmodel.cn/apikey/coding-plan-per"])
+        XCTAssertEqual(plan("zai-api").regions.map(\.keyPage.absoluteString),
                        ["https://z.ai/manage-apikey/apikey-list", "https://open.bigmodel.cn/usercenter/apikeys"])
         XCTAssertEqual(plan("zai-coding").subscribeURL?.absoluteString, "https://z.ai/subscribe")
-        XCTAssertEqual(plan("kimi-code").regions.first?.keyPage.absoluteString, "https://www.kimi.com/code/console")
+        XCTAssertEqual(plan("kimi-code").regions.map(\.keyPage.absoluteString),
+                       ["https://www.kimi.ai/code/console", "https://www.kimi.com/code/console"])
+        XCTAssertEqual(plan("kimi-code").subscribeURL?.absoluteString, "https://www.kimi.com/membership/pricing")
+        // Moonshot's console moved to platform.kimi.ai; its API address didn't.
         XCTAssertEqual(plan("moonshot-api").regions.map(\.keyPage.absoluteString),
-                       ["https://platform.moonshot.ai/console/api-keys", "https://platform.moonshot.cn/console/api-keys"])
+                       ["https://platform.kimi.ai/console/api-keys", "https://platform.moonshot.cn/console/api-keys"])
+        XCTAssertEqual(plan("deepseek-api").regions.first?.keyPage.absoluteString, "https://platform.deepseek.com/api_keys")
         XCTAssertEqual(plan("openai").regions.first?.keyPage.absoluteString, "https://platform.openai.com/api-keys")
         XCTAssertEqual(plan("qwen-coding").regions.map(\.keyPage.absoluteString),
-                       ["https://modelstudio.console.alibabacloud.com/", "https://bailian.console.aliyun.com/cn-beijing/subscription/coding-plan"])
+                       ["https://modelstudio.console.alibabacloud.com/ap-southeast-1/subscription/coding-plan",
+                        "https://bailian.console.aliyun.com/cn-beijing/subscription/coding-plan"])
+        XCTAssertEqual(plan("qwen-token").regions.first?.keyPage.absoluteString,
+                       "https://modelstudio.console.alibabacloud.com/ap-southeast-1/subscription/token-plan/personal")
         XCTAssertEqual(plan("qwen-api").regions.map(\.keyPage.absoluteString),
                        ["https://modelstudio.console.alibabacloud.com/", "https://bailian.console.aliyun.com/"])
         XCTAssertEqual(plan("fireworks").regions.first?.keyPage.absoluteString, "https://app.fireworks.ai/settings/users/api-keys")
@@ -53,16 +68,36 @@ final class PlanCatalogTests: XCTestCase {
             let steps = p.keySteps(region: p.regions[0])
             XCTAssertTrue(steps.last?.contains("shown only once") == true, p.id)
             XCTAssertTrue(steps.first?.hasPrefix("Sign in") == true, p.id)
+            for region in p.regions {
+                XCTAssertEqual(region.keyPage.scheme, "https", "\(p.id) \(region.id)")
+                XCTAssertTrue(region.baseURL.hasPrefix("https://"), "\(p.id) \(region.id)")
+            }
         }
+        // Alibaba sells the Coding Plan on one site internationally and another in China: each region says its own.
+        let qwen = plan("qwen-coding")
+        XCTAssertTrue(qwen.keySteps(region: qwen.regions[0])[1].contains("common-buy-intl.alibabacloud.com/coding-plan"))
+        XCTAssertTrue(qwen.keySteps(region: qwen.regions[1])[1].contains("bailian.console.aliyun.com/cn-beijing/subscription/coding-plan"))
+        let kimi = plan("kimi-code")
+        XCTAssertTrue(kimi.keySteps(region: kimi.regions[0])[1].contains("www.kimi.com/membership/pricing"))
     }
 
     func testTheModelsRecommendedFirst() {
-        XCTAssertEqual(plan("zai-coding").models.map(\.id), ["glm-5.3"])
+        XCTAssertEqual(plan("zai-coding").models.map(\.id), ["glm-5.4", "glm-5.3", "glm-5.3-flash"])
+        XCTAssertEqual(plan("zai-api").models.map(\.id), ["glm-5.4", "glm-5.3", "glm-5.3-flash"])
         XCTAssertEqual(plan("zai-coding").recommended?.contextWindow, 1_000_000)
-        XCTAssertEqual(plan("kimi-code").models.map(\.id), ["kimi-for-coding", "k3", "k3-256k", "kimi-for-coding-highspeed"])
-        XCTAssertEqual(plan("moonshot-api").models.map(\.id), ["kimi-k2.7-code"])
+        XCTAssertTrue(plan("zai-coding").summary.contains("GLM-5.4"))
+        // K3 and K3 256K retire on 18 December 2026; K3.1 Pro leads.
+        XCTAssertEqual(plan("kimi-code").models.map(\.id), ["k3.1-pro", "k3.1-pro-highspeed", "kimi-for-coding", "kimi-for-coding-highspeed"])
+        XCTAssertTrue(plan("kimi-code").summary.contains("K3.1 Pro"))
+        // The K2 models are closed to new accounts and retire by the end of December 2026.
+        XCTAssertEqual(plan("moonshot-api").models.map(\.id), ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"])
+        XCTAssertEqual(plan("deepseek-api").models.map(\.id), ["deepseek-v4-pro", "deepseek-flash"])
+        // Only the models the Coding Plan supports today: anything else is an error.
         XCTAssertEqual(plan("qwen-coding").models.map(\.id),
-                       ["qwen3.7-plus", "qwen3.6-plus", "qwen3-coder-plus", "qwen3-coder-next", "qwen3.5-plus", "kimi-k2.5", "glm-5", "MiniMax-M2.5"])
+                       ["qwen3.7-plus", "qwen3.6-plus", "qwen3.5-plus", "kimi-k2.5", "glm-5", "MiniMax-M2.5"])
+        XCTAssertEqual(plan("qwen-coding").models.map(\.contextWindow),
+                       [1_000_000, 1_000_000, 1_000_000, 262_144, 202_752, 196_608])
+        XCTAssertEqual(plan("qwen-token").recommended?.id, "qwen4-max")
         XCTAssertEqual(plan("qwen-api").models.map(\.id), ["qwen3.7-plus"])
         XCTAssertTrue(plan("openai").models.isEmpty, "OpenAI's come from /models")
         XCTAssertEqual(FallbackContextWindow.limit(for: "glm-5.3"), 1_000_000)
@@ -71,7 +106,7 @@ final class PlanCatalogTests: XCTestCase {
     }
 
     func testFireworksAndDigitalOceanListTheirModelsWithKnownWindows() {
-        for id in ["fireworks", "digitalocean"] {
+        for id in ["fireworks", "digitalocean", "deepseek-api"] {
             XCTAssertTrue(plan(id).listsModels, id)
             XCTAssertFalse(plan(id).isSubscription, id)
             XCTAssertFalse(plan(id).interactiveOnly, id)
@@ -82,8 +117,26 @@ final class PlanCatalogTests: XCTestCase {
             }
         }
         XCTAssertTrue(plan("fireworks").models.allSatisfy { $0.id.hasPrefix("accounts/fireworks/models/") })
+        // gpt-oss-120b left Fireworks' serverless list; Kimi K3.1 Pro and DeepSeek V4.1 Flash joined it.
+        let fireworks = plan("fireworks").models.map(\.id)
+        XCTAssertFalse(fireworks.contains("accounts/fireworks/models/gpt-oss-120b"))
+        XCTAssertTrue(fireworks.contains("accounts/fireworks/models/kimi-k3p1-pro"))
+        XCTAssertLessThan(fireworks.firstIndex(of: "accounts/fireworks/models/kimi-k3p1-pro")!,
+                          fireworks.firstIndex(of: "accounts/fireworks/models/kimi-k3")!)
+        XCTAssertTrue(fireworks.contains("accounts/fireworks/models/deepseek-v4p1-flash-1214"))
         XCTAssertEqual(FallbackContextWindow.limit(for: "accounts/deepseek-ai/models/deepseek-v4p1-flash"), 1_048_576)
         XCTAssertEqual(FallbackContextWindow.limit(for: "deepseek-r1:14b"), 65_536, "older DeepSeek windows are unchanged")
+    }
+
+    func testEveryModelWithAKnownWindowHasItInTheFallbackTableToo() {
+        // The saved route carries only the model's id: the gauge must find the same window from it.
+        for p in PlanCatalog.plans {
+            XCTAssertEqual(Set(p.models.map(\.id)).count, p.models.count, "\(p.id): model ids are unique")
+            for model in p.models {
+                guard let window = model.contextWindow else { continue }
+                XCTAssertEqual(FallbackContextWindow.limit(for: model.id), window, "\(p.id) \(model.id)")
+            }
+        }
     }
 
     func testTheirListsPutKnownModelsFirstAndDropWhatDoesntChat() {
@@ -102,12 +155,29 @@ final class PlanCatalogTests: XCTestCase {
                        plan("fireworks").models.map(\.id), "a list with nothing that chats falls back to the plan's own")
     }
 
-    func testOnlyTheQwenCodingPlanIsInteractiveOnly() {
-        XCTAssertEqual(PlanCatalog.plans.filter(\.interactiveOnly).map(\.id), ["qwen-coding"])
+    func testOnlyAlibabasPlansAreInteractiveOnly() {
+        XCTAssertEqual(PlanCatalog.plans.filter(\.interactiveOnly).map(\.id), ["qwen-coding", "qwen-token"])
         XCTAssertTrue(plan("qwen-coding").terms.contains("interactive"))
+        XCTAssertTrue(plan("qwen-token").terms.contains("interactive"))
         XCTAssertEqual(plan("openai").terms,
                        "A ChatGPT Plus or Pro subscription doesn't include API access — the API is billed separately at platform.openai.com.")
-        XCTAssertEqual(plan("zai-coding").terms, "Z.ai offers the Coding Plan for use in coding tools.")
+        // Z.ai names the tools the Coding Plan may be used in, and Vision isn't one: the guide says so.
+        XCTAssertTrue(plan("zai-coding").terms.contains("Vision isn't on that list"))
+        XCTAssertTrue(plan("moonshot-api").terms.contains("$1"))
+    }
+
+    func testDeepSeekHasAnAPIAndSaysItHasNoPlan() {
+        let deepseek = plan("deepseek-api")
+        XCTAssertFalse(deepseek.isSubscription)
+        XCTAssertTrue(deepseek.listsModels)
+        XCTAssertFalse(deepseek.interactiveOnly)
+        XCTAssertTrue(deepseek.summary.contains("no subscription"))
+        XCTAssertTrue(deepseek.terms.contains("off-peak"))
+        XCTAssertEqual(PlanCatalog.plans.filter { $0.provider == "DeepSeek" }.map(\.id), ["deepseek-api"],
+                       "DeepSeek sells no coding plan, so there is no plan entry for one")
+        XCTAssertEqual(deepseek.recommended?.contextWindow, 1_048_576)
+        XCTAssertEqual(PlanCatalog.models(for: deepseek, listed: ["deepseek-flash", "deepseek-v4-pro"]).map(\.id),
+                       ["deepseek-v4-pro", "deepseek-flash"])
     }
 
     func testEveryPlanRouteIsAnOnlineServiceAndNotPrivate() {
@@ -134,6 +204,15 @@ final class PlanCatalogTests: XCTestCase {
         XCTAssertNotNil(PlanCatalog.keyProblem("Bearer sk-abc", plan: plan("kimi-code")))
         XCTAssertNil(PlanCatalog.keyProblem("", plan: plan("kimi-code")))
         XCTAssertNil(PlanCatalog.keyProblem("  sk-kimi-abc \n", plan: plan("kimi-code")), "spaces around it are fine")
+        XCTAssertNotNil(PlanCatalog.keyProblem("abc123", plan: plan("deepseek-api")))
+        XCTAssertNil(PlanCatalog.keyProblem("sk-abc123", plan: plan("deepseek-api")))
+        XCTAssertTrue(PlanCatalog.keyProblem("fpk_abc123", plan: plan("fireworks"))?.contains("Fire Pass") == true)
+        XCTAssertNil(PlanCatalog.keyProblem("fw_abc123", plan: plan("fireworks")))
+        // Coding Plan and Token Plan keys look alike: a pay-as-you-go route names both.
+        let alike = PlanCatalog.keyProblem("sk-sp-abc123", plan: plan("qwen-api")) ?? ""
+        XCTAssertTrue(alike.contains("Coding Plan") && alike.contains("Token Plan"), alike)
+        XCTAssertTrue(PlanCatalog.keyProblem("sk-abc123", plan: plan("qwen-token"))?.contains("Token Plan key starts with sk-sp-") == true)
+        XCTAssertNil(PlanCatalog.keyProblem("sk-sp-abc123", plan: plan("qwen-token")))
     }
 
     // MARK: Checking
@@ -159,6 +238,9 @@ final class PlanCatalogTests: XCTestCase {
         XCTAssertEqual(PlanCatalog.explain(LLMError.http(401, ""), plan: fireworks, region: fireworks.regions[0]),
                        "The key wasn't accepted — check it's a Fireworks AI — pay-as-you-go API key.",
                        "a plan with one region doesn't talk about regions")
+        let deepseek = plan("deepseek-api")
+        XCTAssertEqual(PlanCatalog.explain(LLMError.http(402, "Insufficient Balance"), plan: deepseek, region: deepseek.regions[0]),
+                       "DeepSeek — pay-as-you-go API says the account's balance has run out (402). Top it up, then try again.")
     }
 
     func testAKimiRefusalInAChatIsExplainedToo() {
@@ -183,14 +265,14 @@ final class PlanCatalogTests: XCTestCase {
     }
 
     func testAListedPlanPutsItsRecommendedModelFirstAndAnUnlistedOneKeepsItsOwn() {
-        XCTAssertEqual(PlanCatalog.models(for: plan("moonshot-api"), listed: ["moonshot-v1", "kimi-k2.7-code"]).map(\.id),
-                       ["kimi-k2.7-code", "moonshot-v1"])
-        XCTAssertEqual(PlanCatalog.models(for: plan("kimi-code"), listed: ["whatever"]).map(\.id).first, "kimi-for-coding",
+        XCTAssertEqual(PlanCatalog.models(for: plan("moonshot-api"), listed: ["moonshot-v1", "kimi-k3", "kimi-k3.1-pro"]).map(\.id),
+                       ["kimi-k3.1-pro", "kimi-k3", "moonshot-v1"])
+        XCTAssertEqual(PlanCatalog.models(for: plan("kimi-code"), listed: ["whatever"]).map(\.id).first, "k3.1-pro",
                        "a plan whose /models isn't reliable offers its own list")
         XCTAssertEqual(PlanCatalog.models(for: plan("qwen-api"), listed: nil).map(\.id), ["qwen3.7-plus"])
     }
 
-    // MARK: GLM-5.3 thinking
+    // MARK: GLM thinking
 
     private func body(_ route: ProviderProfile, _ level: ThinkingLevel) throws -> [String: Any] {
         let data = try OpenAIClient(profile: route).makeBody(
@@ -204,14 +286,18 @@ final class PlanCatalogTests: XCTestCase {
         for (level, word) in expected {
             let b = try body(zai, level)
             XCTAssertEqual(b["reasoning_effort"] as? String, word, "\(level)")
-            XCTAssertNil(b["chat_template_kwargs"], "a hosted API gets only the top-level effort")
-            XCTAssertNil(b["thinking"])
+            XCTAssertNil(b["chat_template_kwargs"], "a hosted API gets no template arguments")
+            // Thinking on (it can't be off), and the earlier reasoning kept — Vision sends it back with each turn.
+            let thinking = b["thinking"] as? [String: Any]
+            XCTAssertEqual(thinking?["type"] as? String, "enabled", "\(level)")
+            XCTAssertEqual(thinking?["clear_thinking"] as? Bool, false, "\(level)")
             XCTAssertNil(b["enable_thinking"])
         }
         // GLM-5.3 on your own server: still never thinking-off.
         let local = ProviderProfile(kind: .openAICompat, name: "Spark", baseURL: "http://spark.local:8002/v1", model: "glm-5.3-fp8")
         let b = try body(local, .off)
         XCTAssertEqual(b["reasoning_effort"] as? String, "low")
+        XCTAssertNil(b["thinking"], "only Z.ai's own API gets Z.ai's thinking object")
         XCTAssertNil((b["chat_template_kwargs"] as? [String: Any])?["enable_thinking"])
         // Another model is unchanged.
         let qwen = ProviderProfile(kind: .openAICompat, name: "Spark", baseURL: "http://spark.local:8002/v1", model: "qwen3.8")

@@ -13,7 +13,7 @@
 <p align="center">
   A native SwiftUI coding agent that <em>is</em> the harness. It runs the tool loop itself and talks
   straight to an OpenAI-compatible model server — a DGX Spark or Strix Halo on your LAN, a local
-  Ollama or LM Studio, a GLM, Kimi, Qwen, OpenAI, Fireworks AI or DigitalOcean plan — or Amazon Bedrock, and it can put several
+  Ollama or LM Studio, a GLM, Kimi, Qwen, DeepSeek, OpenAI, Fireworks AI or DigitalOcean plan — or Amazon Bedrock, and it can put several
   of them to work at once. No Node, no sidecar process, no web view.
 </p>
 
@@ -151,22 +151,24 @@ hostage. A Swapper older than 2.0 (no Connect tab) connects there with
 **Connect with an address and login instead** (the guide has the same link); its password goes to the
 Keychain. A Spark set up in Settings ▸ Spark before 0.14 is carried over as the first box.
 
-### Subscription plans: GLM, Kimi, Qwen, OpenAI, Fireworks AI, DigitalOcean
+### Subscription plans: GLM, Kimi, Qwen, DeepSeek, OpenAI, Fireworks AI, DigitalOcean
 
-Choose **A subscription or API plan — GLM, Kimi, Qwen, OpenAI** in the wizard, or **Add ▸ Subscription
+Choose **A subscription or API plan — GLM, Kimi, Qwen, DeepSeek, OpenAI** in the wizard, or **Add ▸ Subscription
 plan…** in **Settings ▸ AI Models**. The guide knows these plans, each with its International and China
 addresses where it has both (the wizard's choice also names Fireworks AI and DigitalOcean):
 
 | Plan | Models |
 |---|---|
-| Z.ai — GLM Coding Plan | `glm-5.3` (1M context) |
-| Z.ai — pay-as-you-go API | `glm-5.3` |
-| Kimi Code (subscription) | `kimi-for-coding` (K2.8, up to 1M), `k3`, `k3-256k`, `kimi-for-coding-highspeed` |
-| Moonshot (Kimi) — pay-as-you-go API | what `/models` lists |
+| Z.ai — GLM Coding Plan | `glm-5.4` (1M context), `glm-5.3`, `glm-5.3-flash` |
+| Z.ai — pay-as-you-go API | `glm-5.4`, `glm-5.3`, `glm-5.3-flash` |
+| Kimi Code (subscription) | `k3.1-pro` (K3.1 Pro, up to 1M), `k3.1-pro-highspeed`, `kimi-for-coding` (K2.8), `kimi-for-coding-highspeed` |
+| Moonshot (Kimi) — pay-as-you-go API | what `/models` lists; `kimi-k3.1-pro` recommended, then `kimi-k3.1-pro-highspeed`, `kimi-k3` |
+| DeepSeek — pay-as-you-go API | what `/models` lists; `deepseek-v4-pro` recommended, then `deepseek-flash` (both 1M) |
 | OpenAI API | what `/models` lists, the newest `gpt-*` chat model recommended |
-| Qwen — Alibaba Cloud Coding Plan | `qwen3.7-plus`, `qwen3-coder-plus`, `qwen3-coder-next`, … |
+| Qwen — Alibaba Cloud Coding Plan | `qwen3.7-plus`, `qwen3.6-plus`, `qwen3.5-plus`, `kimi-k2.5`, `glm-5`, `MiniMax-M2.5` |
+| Qwen — Alibaba Cloud Token Plan | `qwen4-max`, `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-plus`, `glm-5.4`, `deepseek-v4-pro` |
 | Qwen — Model Studio pay-as-you-go | what `/models` lists |
-| Fireworks AI — pay-as-you-go API | what `/models` lists; `accounts/fireworks/models/glm-5p3` recommended, then `kimi-k3`, `minimax-m3`, `qwen4-max`, `gpt-oss-120b` |
+| Fireworks AI — pay-as-you-go API | what `/models` lists; `accounts/fireworks/models/glm-5p3` recommended, then `kimi-k3p1-pro`, `kimi-k3`, `deepseek-v4p1-flash-1214`, `glm-5p3-flash`, `minimax-m3p1-flash`, `minimax-m3`, `qwen4-max` |
 | DigitalOcean — Gradient AI serverless inference | what `/models` lists; `glm-5.3` recommended, then `kimi-k3`, `deepseek-v4.1-flash`, `qwen3.8-max`, `openai-gpt-oss-120b` |
 
 It walks you through getting a key for that plan (with a button to the right page, and the plan's
@@ -174,16 +176,29 @@ terms), takes the key — it goes to your Keychain — and catches recognisable 
 (`/models`, or a one-token message where a plan doesn't list models) with errors in plain words, lets you
 pick the model, asks how Vision should use it, and says hello through it.
 
-- **GLM-5.3 always thinks.** Vision never asks it not to; the thinking menu maps to its `low` / `high` / `max`.
+- **GLM-5.4 and GLM-5.3 always think.** Vision never asks them not to; the thinking menu maps to their `low` /
+  `high` / `max`, and on Z.ai's own API it also asks Z.ai to keep the earlier reasoning in play.
+- **The GLM Coding Plan names the tools it may be used in**, and Vision isn't one of them: Z.ai may restrict the
+  plan's benefits when it's used here. The guide says so; the Z.ai pay-as-you-go API works with any app.
 - **Kimi Code checks which app is calling.** Vision tells it honestly that it is Vision
   (`User-Agent: Vision/<version> (macOS)`) and never imitates another tool. If Kimi turns it away, Vision
-  says so and suggests the Moonshot API, which works with any app.
-- **The Qwen Coding Plan is for interactive use only** under Alibaba's terms, so its route is marked
-  *Interactive use only*: the Task Queue and `/goal` won't run while it's the primary.
+  says so and suggests the Moonshot API, which works with any app. K3.1 Pro always thinks and sets its own
+  temperature, so Vision sends only how hard (`low` / `high` / `max`).
+- **DeepSeek sells no subscription or coding plan.** Its pay-as-you-go API (`https://api.deepseek.com`, keys from
+  [platform.deepseek.com ▸ API Keys](https://platform.deepseek.com/api_keys)) is the official way in, and costs
+  half off-peak — outside 01:00–04:00 and 06:00–10:00 UTC on weekdays, and all weekend. Thinking Off turns
+  DeepSeek's thinking off; the other levels map to its `low` / `high` / `max`.
+- **Reasoning goes back where it's asked for.** DeepSeek, Kimi, Moonshot, Z.ai and Fireworks want each turn's
+  reasoning sent back with the turns that follow (DeepSeek refuses a tool call without it), so Vision keeps it with
+  the turn and returns it. It shows under **Thinking…** as it streams, as with every other model.
+- **The Qwen Coding Plan and Token Plan are for interactive use only** under Alibaba's terms, so their routes are
+  marked *Interactive use only*: the Task Queue and `/goal` won't run while one is the primary. Both plans' keys
+  start with `sk-sp-` but work only on their own plan's address.
 - A ChatGPT Plus or Pro subscription doesn't include API access; the OpenAI API is billed separately.
 - **Fireworks AI** (`https://api.fireworks.ai/inference/v1`) takes a key from
   [app.fireworks.ai ▸ API Keys](https://app.fireworks.ai/settings/users/api-keys); its model ids are full
-  paths like `accounts/fireworks/models/glm-5p3`. **DigitalOcean** (`https://inference.do-ai.run/v1`) takes a
+  paths like `accounts/fireworks/models/glm-5p3`, and its thinking tops out at `high`. A Fire Pass key (`fpk_…`)
+  works only on Fire Pass's own route, and the guide says so. **DigitalOcean** (`https://inference.do-ai.run/v1`) takes a
   *model access key* from the control panel's **Serverless Inference ▸ Model Access Keys**; a key limited to some
   models lists only those. Both are billed per token, both offer whatever `/models` serves today (embedding,
   speech and image models left out) with the models above first, and the context gauge knows their windows.

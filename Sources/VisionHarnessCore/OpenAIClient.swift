@@ -94,9 +94,14 @@ public struct OpenAIClient: LLMClient {
                     }, onReasoning: { delta in
                         continuation.yield(.reasoning(delta))
                     })
+                    // Services that want the reasoning back on later turns (see `HostedThinking`) get it kept
+                    // on the turn.
+                    let state = HostedThinking.replaysReasoning(client.profile)
+                        ? HostedThinking.state(reasoning: result.reasoning) : nil
                     continuation.yield(.done(calls: result.calls,
                                              finish: result.finish,
-                                             usage: result.usage))
+                                             usage: result.usage,
+                                             providerState: state))
                     continuation.finish()
                 } catch let e as URLError where e.code == .cancelled {
                     // Our Stop, or the system dropping the request (which is
@@ -307,6 +312,8 @@ public struct OpenAIClient: LLMClient {
         let calls: [ToolCall]
         let finish: String?
         let usage: LLMUsage?
+        /// The reply's reasoning (`reasoning_content`), all of it.
+        var reasoning = ""
     }
 
     private func runTurn(_ request: LLMRequest,
@@ -417,12 +424,15 @@ public struct OpenAIClient: LLMClient {
             }
         }
 
-        return TurnResult(text: stream.text, calls: calls, finish: stream.finish, usage: stream.usage)
+        return TurnResult(text: stream.text, calls: calls, finish: stream.finish, usage: stream.usage,
+                          reasoning: stream.reasoning)
     }
 
     /// Everything one streamed reply accumulates.
     struct StreamState {
         var text = ""
+        /// The reasoning deltas, joined.
+        var reasoning = ""
         var usage: LLMUsage?
         var finish: String?
         var pending: [Int: (id: String, name: String, args: String)] = [:]
@@ -477,6 +487,7 @@ public struct OpenAIClient: LLMClient {
 
         if let delta = first["delta"] as? [String: Any] {
             if let r = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String), !r.isEmpty {
+                state.reasoning += r
                 onReasoning(r)
             }
             if let content = delta["content"] as? String, !content.isEmpty {
@@ -510,6 +521,7 @@ public struct OpenAIClient: LLMClient {
         }
         guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first,
               let message = first["message"] as? [String: Any] else { return }
+        if let reasoning = message["reasoning_content"] as? String { state.reasoning += reasoning }
         if let content = message["content"] as? String, !content.isEmpty {
             state.text += content
             onText(content)
@@ -567,6 +579,13 @@ public struct OpenAIClient: LLMClient {
 
     func makeBody(_ request: LLMRequest) throws -> Data {
         var messages: [[String: Any]] = []
+        let model = requestModel(request)
+        // Each assistant turn's reasoning goes back to the services that want it (see `HostedThinking`). DeepSeek
+        // refuses a request with tools whose earlier assistant turns have none, so a turn whose reasoning is lost
+        // (compaction, another route, thinking off) goes with an empty one.
+        let replay = HostedThinking.replaysReasoning(profile)
+        let emptyReasoning = replay && !request.tools.isEmpty
+            && HostedThinking.family(of: profile, model: model) == .deepseek
         // Some OpenAI-compatible servers (SGLang on the DGX Spark, notably)
         // reject any request with more than one system message, or with one
         // anywhere but index 0 — e.g. after compaction inserts a "[Earlier
@@ -585,6 +604,13 @@ public struct OpenAIClient: LLMClient {
             case .assistant:
                 var msg: [String: Any] = ["role": "assistant"]
                 msg["content"] = m.content ?? ""
+                if replay {
+                    if let reasoning = HostedThinking.reasoning(fromState: m.providerState) {
+                        msg["reasoning_content"] = reasoning
+                    } else if emptyReasoning {
+                        msg["reasoning_content"] = ""
+                    }
+                }
                 if let calls = m.toolCalls, !calls.isEmpty {
                     msg["tool_calls"] = calls.map { c -> [String: Any] in
                         ["id": c.id, "type": "function",
@@ -609,7 +635,7 @@ public struct OpenAIClient: LLMClient {
         }
 
         var body: [String: Any] = [
-            "model": request.model.isEmpty ? profile.model : request.model,
+            "model": model,
             "messages": messages,
             "stream": true,
         ]
@@ -619,7 +645,10 @@ public struct OpenAIClient: LLMClient {
         if profile.kind == .openAI || profile.kind == .openRouter || profile.kind == .openAICompat {
             body["stream_options"] = ["include_usage": true]
         }
-        if let t = request.temperature ?? profile.temperature { body["temperature"] = t }
+        // Kimi K3.1 Pro fixes its own temperature and refuses another.
+        if let t = request.temperature ?? profile.temperature, !HostedThinking.fixesSampling(profile, model: model) {
+            body["temperature"] = t
+        }
         if let mt = request.maxTokens ?? profile.maxOutputTokens { body["max_tokens"] = mt }
         applyThinking(request, to: &body)
         if !request.tools.isEmpty {
@@ -662,9 +691,17 @@ public struct OpenAIClient: LLMClient {
     /// nil when none is sent.
     func effortWord(for request: LLMRequest) -> String? {
         guard let level = thinkingLevel(for: request) else { return nil }
+        let model = requestModel(request)
         // GLM-5.3 always thinks and has its own words for how hard (see `GLMThinking`).
-        if GLMThinking.applies(to: profile, model: requestModel(request)) { return GLMThinking.effort(level) }
-        guard let word = level.wireEffort else { return nil }
+        if GLMThinking.applies(to: profile, model: model) { return GLMThinking.effort(level) }
+        // Kimi, DeepSeek and Fireworks have their own words too (see `HostedThinking`).
+        let word: String?
+        if let family = HostedThinking.family(of: profile, model: model) {
+            word = HostedThinking.effort(level, family: family, model: model)
+        } else {
+            word = level.wireEffort
+        }
+        guard let word else { return nil }
         if let learned = ReasoningEffortCache.shared.accepted(route: effortRoute(request), requested: word) {
             return learned.isEmpty ? nil : learned
         }
@@ -682,11 +719,19 @@ public struct OpenAIClient: LLMClient {
         guard let level = thinkingLevel(for: request) else { return }
         let effort = effortWord(for: request)
         // A model that always thinks is never told not to (that fails the request): only how hard.
-        if GLMThinking.applies(to: profile, model: requestModel(request)) {
+        let family = HostedThinking.family(of: profile, model: requestModel(request))
+        if family == .glm {
             if let effort { body["reasoning_effort"] = effort }
             if profile.isSelfHosted && profile.kind != .ollama && profile.kind != .lmStudio, let effort {
                 body["chat_template_kwargs"] = ["reasoning_effort": effort]
             }
+            // Z.ai's own API: thinking on, and the earlier reasoning (sent back with each turn) kept.
+            if HostedThinking.isZai(profile) { body["thinking"] = ["type": "enabled", "clear_thinking": false] }
+            return
+        }
+        if family == .deepseek {
+            body["thinking"] = ["type": level == .off ? "disabled" : "enabled"]
+            if let effort { body["reasoning_effort"] = effort }
             return
         }
         if profile.isSelfHosted && (profile.kind == .openAICompat || profile.kind == .openAI || profile.kind == .openRouter) {
@@ -805,9 +850,15 @@ public enum FallbackContextWindow {
         "llama3.3-70b-instruct": 131_072, "llama3.1-8b-instruct": 131_072,
         "glm-4.5": 131_072, "glm-4.5-air": 131_072, "glm-4.6": 131_072,
         // The subscription plans' models (see `PlanCatalog`).
-        "glm-5.3": 1_000_000, "kimi-for-coding": 1_000_000, "k3-256k": 262_144,
+        "glm-5.4": 1_000_000, "glm-5.3": 1_000_000, "glm-5.3-flash": 1_000_000, "glm-5": 202_752,
+        "kimi-for-coding": 1_000_000, "k3-256k": 262_144, "k3.1-pro": 1_048_576, "k3.1-pro-highspeed": 1_048_576,
+        "kimi-k3.1-pro": 1_048_576, "kimi-k3.1-pro-highspeed": 1_048_576, "kimi-k2.5": 262_144,
+        "qwen3.7-plus": 1_000_000, "qwen3.6-plus": 1_000_000, "qwen3.5-plus": 1_000_000, "minimax-m2.5": 196_608,
+        // DeepSeek's own API (deepseek-v4-pro is caught by the "deepseek-v4" prefix below).
+        "deepseek-flash": 1_048_576,
         // Fireworks AI ("accounts/fireworks/models/<name>") and DigitalOcean serverless inference.
-        "glm-5p3": 1_048_576, "kimi-k3": 1_048_576, "minimax-m3": 512_000, "gpt-oss-120b": 131_072,
+        "glm-5p3": 1_048_576, "glm-5p3-flash": 1_048_576, "kimi-k3": 1_048_576, "kimi-k3p1-pro": 1_048_576,
+        "minimax-m3": 512_000, "minimax-m3p1-flash": 1_048_576, "gpt-oss-120b": 131_072,
         "openai-gpt-oss-120b": 128_000, "qwen3.8-max": 1_000_000,
     ]
 

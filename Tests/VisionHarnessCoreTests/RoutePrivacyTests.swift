@@ -29,7 +29,8 @@ final class RoutePrivacyTests: XCTestCase {
             "https://api.openai.com/v1", "https://openrouter.ai/api/v1", "https://api.z.ai/api/coding/paas/v4",
             "https://open.bigmodel.cn/api/coding/paas/v4", "https://api.kimi.ai/coding/v1", "https://api.moonshot.ai/v1",
             "https://coding-intl.dashscope.aliyuncs.com/v1", "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            "https://api.fireworks.ai/inference/v1", "https://inference.do-ai.run/v1",
+            "https://api.fireworks.ai/inference/v1", "https://inference.do-ai.run/v1", "https://api.deepseek.com",
+            "https://api.kimi.com/coding/v1", "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
             "http://172.32.0.1/v1", "http://172.15.0.1/v1", "http://100.63.255.255/v1", "http://100.128.0.1/v1",
             "http://8.8.8.8/v1", "http://192.169.1.1/v1", "http://[2001:db8::1]/v1",
             "https://my-gpu-box.example.com/v1", "https://models.mycompany.io/v1",   // unknown hosts: not private (the safe way)
@@ -64,9 +65,22 @@ final class RoutePrivacyTests: XCTestCase {
         for url in ["https://api.z.ai/api/paas/v4", "https://open.bigmodel.cn/api/paas/v4", "https://api.kimi.com/coding/v1",
                     "https://api.moonshot.cn/v1", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
                     "https://modelstudio.console.alibabacloud.com/x",
-                    "https://api.fireworks.ai/inference/v1", "https://inference.do-ai.run/v1"] {
+                    "https://api.fireworks.ai/inference/v1", "https://inference.do-ai.run/v1", "https://api.deepseek.com",
+                    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"] {
             XCTAssertFalse(route(url).isSelfHosted, url)
         }
+    }
+
+    func testDeepSeeksAPIIsAHostedThirdParty() {
+        // DeepSeek's own API, in either spelling: an online service, so sensitive data is masked before it goes.
+        for url in ["https://api.deepseek.com", "https://api.deepseek.com/v1", "https://api.deepseek.com/anthropic"] {
+            XCTAssertFalse(RoutePrivacy.isPrivateByDefault(route(url)), url)
+            XCTAssertFalse(route(url).isPrivateRoute, url)
+            XCTAssertFalse(route(url).isSelfHosted, url)
+        }
+        // DeepSeek's models on your own box are another matter: the address decides, not the model.
+        XCTAssertTrue(ProviderProfile(kind: .openAICompat, name: "Spark", baseURL: "http://spark.local:8002/v1",
+                                      model: "deepseek-v4-flash").isPrivateRoute)
     }
 
     func testRolesDecodeFromOlderSettingsAsBefore() throws {
