@@ -37,13 +37,54 @@ public struct FailoverClient: ProviderClient {
     /// doesn't wait for a dead server on every step.
     public static let coolDown: TimeInterval = 60
 
+    /// How long a primary that timed out is passed over. A server that accepts the connection and then says
+    /// nothing (a wedged GPU, a worker stuck in prefill) costs the full idle timeout every time it is tried, so it
+    /// rests much longer than one that refuses at once and costs nothing to try again.
+    public static let timeoutRest: TimeInterval = 10 * 60
+
+    /// `shareKey` puts this client's memory of the primary's failures in a table every chat shares (the app passes
+    /// the primary's route): what one chat learns about a dead primary, the others don't each pay for again. Nil
+    /// keeps it to this client (tests, one-off clients).
     public init(primary: any ProviderClient, backups: [any ProviderClient],
                 now: @escaping @Sendable () -> Date = { Date() },
+                shareKey: String? = nil,
                 onFailover: @escaping @Sendable (FailoverNotice) -> Void = { _ in }) {
         self.primary = primary
         self.backups = backups
         self.onFailover = onFailover
-        self.state = FailoverState(now: now)
+        self.state = shareKey.map { FailoverState.shared(for: $0, now: now) } ?? FailoverState(now: now)
+    }
+
+    /// The share key for a primary route: its identity and its server, so two routes that happen to share a name
+    /// on different servers don't share a verdict.
+    public static func shareKey(for primary: ProviderProfile) -> String {
+        "\(primary.routeID)|\(primary.baseURL.lowercased())"
+    }
+
+    /// How long the primary rests after `error`: long after a timeout, as long as the server asked after a
+    /// throttled reply, the usual minute otherwise.
+    static func rest(after error: Error) -> TimeInterval {
+        if isTimeout(error) { return timeoutRest }
+        if let hint = RequestRetry.hint(for: error) { return max(coolDown, hint) }
+        return coolDown
+    }
+
+    /// The server took the request and then said nothing for too long.
+    static func isTimeout(_ error: Error) -> Bool {
+        if let url = error as? URLError { return url.code == .timedOut }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain { return ns.code == NSURLErrorTimedOut }
+        switch error as? LLMError {
+        case .http(let status, _)?, .rejected(let status, _, _, _)?:
+            return status == 408 || status == 504 || status == 524
+        case .connection(let why)?:
+            return why.contains("timed out")
+        case .sse(let why)?:
+            // The stream watchdogs' wording (OpenAI-compatible and Bedrock): the server went quiet.
+            return why.hasPrefix("no data from")
+        default:
+            return false
+        }
     }
 
     public var profile: ProviderProfile { primary.profile }
@@ -60,7 +101,7 @@ public struct FailoverClient: ProviderClient {
             switch llm {
             case .connection, .sse:
                 return true
-            case .http(let status, _), .rejected(let status, _, _, _):
+            case .http(let status, _), .rejected(let status, _, _, _), .throttled(let status, _, _):
                 return [401, 403, 404, 408, 429, OpenAIClient.untrustedCertificateStatus].contains(status) || (500...599).contains(status)
             case .noModel, .unsupported, .overflow:
                 return false
@@ -153,25 +194,46 @@ public struct FailoverClient: ProviderClient {
     }
 }
 
-/// When the primary last failed, shared by every request through one `FailoverClient`.
+/// When the primary last failed, shared by every request through one `FailoverClient` — or, with a share key, by
+/// every chat whose main model is that primary.
 final class FailoverState: @unchecked Sendable {
     private let lock = NSLock()
     private let now: @Sendable () -> Date
     private var failedAt: Date?
+    private var restFor: TimeInterval = FailoverClient.coolDown
     private var error: Error?
 
     init(now: @escaping @Sendable () -> Date) { self.now = now }
 
-    /// The primary failed less than `FailoverClient.coolDown` ago.
+    private static let tableLock = NSLock()
+    nonisolated(unsafe) private static var table: [String: FailoverState] = [:]
+
+    /// Forget what every shared state learned (tests: a primary one test made fail must not rest in the next).
+    static func forgetShared() { tableLock.withLock { table.removeAll() } }
+
+    /// The state every client with this share key uses. Few keys exist (one per primary route ever used), so the
+    /// table is never pruned.
+    static func shared(for key: String, now: @escaping @Sendable () -> Date) -> FailoverState {
+        tableLock.withLock {
+            if let state = table[key] { return state }
+            let state = FailoverState(now: now)
+            table[key] = state
+            return state
+        }
+    }
+
+    /// The primary failed recently enough that it should be tried last (see `FailoverClient.rest(after:)`).
     var primaryResting: Bool {
-        lock.withLock { failedAt.map { now().timeIntervalSince($0) < FailoverClient.coolDown } ?? false }
+        lock.withLock { failedAt.map { now().timeIntervalSince($0) < restFor } ?? false }
     }
 
     var lastPrimaryError: Error? { lock.withLock { error } }
 
     func primaryFailed(_ error: Error) {
+        let rest = FailoverClient.rest(after: error)
         lock.withLock {
             failedAt = now()
+            restFor = rest
             self.error = error
         }
     }
@@ -179,6 +241,7 @@ final class FailoverState: @unchecked Sendable {
     func primaryAnswered() {
         lock.withLock {
             failedAt = nil
+            restFor = FailoverClient.coolDown
             error = nil
         }
     }

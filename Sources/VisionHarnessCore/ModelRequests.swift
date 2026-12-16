@@ -1,0 +1,306 @@
+import Foundation
+
+// MARK: - Model requests in flight, shared by every chat
+//
+// Ten or twenty chats, each with subagents, send their model requests through a handful of shared URLSessions (one
+// per pinned certificate for OpenAI-compatible servers, one for Bedrock). Three things here are shared between them
+// on purpose:
+//
+//   - `ModelRequests`: every model session, so the app can drop all in-flight requests at once after a long sleep
+//     (a socket the server gave up on long ago otherwise waits out the whole idle timer before anything retries).
+//   - `ModelRequestGate`: a per-host queue for servers that run only a few requests at a time (Ollama, llama.cpp),
+//     so the waiting happens in the app, where Stop ends it and no URLSession timer counts it.
+//   - `RouteCooldown`: when one chat hears "slow down" (a 429 with Retry-After, a used-up quota), every chat on the
+//     same route waits too, instead of each finding the limit on its own.
+
+public enum ModelRequests {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var sessions: [ObjectIdentifier: URLSession] = [:]
+
+    /// Remember a session that carries model requests, so `cancelAllInFlight` reaches it. Sessions are long-lived
+    /// and shared (a handful per app run), so they are kept, not weakly held.
+    static func register(_ session: URLSession) {
+        lock.withLock { sessions[ObjectIdentifier(session)] = session }
+    }
+
+    /// How many model sessions are known, for tests.
+    static var registeredCount: Int { lock.withLock { sessions.count } }
+
+    /// Cancel every model request in flight on the OpenAI-compatible sessions and Bedrock's. Safe to call from any
+    /// thread. Each request is cancelled after a random delay in `jitter` (seconds), so twenty chats don't all
+    /// retry in the same instant.
+    ///
+    /// Meant for the app to call after the Mac wakes from a long sleep: a stream whose server gave up during the
+    /// sleep never gets a reset, and would otherwise wait out the idle timer. The clients already turn a
+    /// cancellation that isn't the chat's own Stop into a retryable connection error, so each chat simply retries.
+    /// Requests that are only waiting for a model slot (`ModelRequestGate`) aren't touched: nothing was sent yet.
+    public static func cancelAllInFlight(jitter: ClosedRange<TimeInterval> = 0...3) {
+        let all = lock.withLock { Array(sessions.values) }
+        for session in all {
+            session.getAllTasks { tasks in
+                for task in tasks where task.state == .running || task.state == .suspended {
+                    let delay = jitter.upperBound > jitter.lowerBound
+                        ? TimeInterval.random(in: jitter) : max(0, jitter.lowerBound)
+                    if delay <= 0 {
+                        task.cancel()
+                    } else {
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { task.cancel() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - A queue per model server
+
+/// A cancellable first-come, first-served queue per host, for servers that can only run a few requests at a time.
+///
+/// A route with `maxParallelRequests` set takes a slot here before its request goes out, and gives it back when the
+/// reply ends (or fails, or is stopped). A route without it (the default — hosted services, and vLLM/SGLang, which
+/// batch) never waits. Waiting here costs nothing on the network: no URLSession timer is running, so a long queue
+/// can't time out and turn into retries or failovers, and Stop ends the wait at once.
+public final class ModelRequestGate: @unchecked Sendable {
+    public static let shared = ModelRequestGate()
+
+    /// Who hears about a request waiting for a slot: the number of requests ahead of it (0 = next) while it waits,
+    /// then nil once it has its slot. Set as a task-local by the engine around `client.stream`, so it reaches the
+    /// client's own request task (and the backups' through `FailoverClient`) without changing the stream's events.
+    @TaskLocal public static var waitObserver: (@Sendable (Int?) -> Void)? = nil
+
+    private struct Waiter {
+        let id: UInt64
+        let continuation: CheckedContinuation<Bool, Error>
+        let observer: (@Sendable (Int?) -> Void)?
+    }
+
+    private struct Lane {
+        var limit: Int
+        var running = 0
+        var queue: [Waiter] = []
+    }
+
+    private let lock = NSLock()
+    private var lanes: [String: Lane] = [:]
+    private var nextID: UInt64 = 0
+
+    public init() {}
+
+    /// A held slot. `release()` gives it back (once; later calls do nothing), and so does dropping the last
+    /// reference, so a slot can't leak on a path that forgot to release it.
+    public final class Slot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var giveBack: (@Sendable () -> Void)?
+
+        init(_ giveBack: (@Sendable () -> Void)?) { self.giveBack = giveBack }
+
+        public func release() {
+            let action = lock.withLock { () -> (@Sendable () -> Void)? in
+                let action = giveBack
+                giveBack = nil
+                return action
+            }
+            action?()
+        }
+
+        deinit { giveBack?() }
+    }
+
+    /// The queue a route's requests share: its server (host and port), whatever the model or key.
+    public static func key(for profile: ProviderProfile) -> String {
+        guard let url = URL(string: profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let host = url.host?.lowercased() else { return profile.baseURL.lowercased() }
+        let port = url.port ?? (url.scheme?.lowercased() == "http" ? 80 : 443)
+        return "\(host):\(port)"
+    }
+
+    /// A slot for one of `profile`'s requests (no wait when it sets no limit).
+    public func acquire(for profile: ProviderProfile) async throws -> Slot {
+        try await acquire(key: Self.key(for: profile), limit: profile.maxParallelRequests)
+    }
+
+    /// A slot on `key`'s queue, which lets `limit` requests run at once; nil or 0 = no limit, no wait. Throws
+    /// `CancellationError` when the task is cancelled while it waits.
+    public func acquire(key: String, limit: Int?) async throws -> Slot {
+        guard let limit, limit > 0 else { return Slot(nil) }
+        try Task.checkCancellation()
+        let observer = Self.waitObserver
+        let id: UInt64 = lock.withLock {
+            nextID &+= 1
+            return nextID
+        }
+        let waited = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, Error>) in
+                enum Outcome { case run, cancelled, queued(Int) }
+                // Cancellation is checked under the lock: a cancel that lands before the waiter is queued is seen
+                // here, and one that lands after finds it in the queue (`onCancel` below takes the same lock).
+                let outcome: Outcome = lock.withLock {
+                    if Task.isCancelled { return .cancelled }
+                    var lane = lanes[key] ?? Lane(limit: limit)
+                    lane.limit = limit
+                    if lane.running < lane.limit, lane.queue.isEmpty {
+                        lane.running += 1
+                        lanes[key] = lane
+                        return .run
+                    }
+                    lane.queue.append(Waiter(id: id, continuation: continuation, observer: observer))
+                    lanes[key] = lane
+                    return .queued(lane.queue.count - 1)
+                }
+                switch outcome {
+                case .run: continuation.resume(returning: false)
+                case .cancelled: continuation.resume(throwing: CancellationError())
+                case .queued(let ahead): observer?(ahead)
+                }
+            }
+        } onCancel: {
+            let removed: Waiter? = lock.withLock {
+                guard var lane = lanes[key], let index = lane.queue.firstIndex(where: { $0.id == id }) else { return nil }
+                let waiter = lane.queue.remove(at: index)
+                lanes[key] = lane
+                return waiter
+            }
+            removed?.continuation.resume(throwing: CancellationError())
+            // The ones behind it moved up.
+            if removed != nil { announcePositions(key) }
+        }
+        if waited { observer?(nil) }
+        return Slot { [self] in release(key: key) }
+    }
+
+    /// How many requests hold a slot on `key`, and how many wait, for tests and diagnostics.
+    public func load(key: String) -> (running: Int, waiting: Int) {
+        lock.withLock { (lanes[key]?.running ?? 0, lanes[key]?.queue.count ?? 0) }
+    }
+
+    private func release(key: String) {
+        var admitted: [Waiter] = []
+        lock.withLock {
+            guard var lane = lanes[key] else { return }
+            lane.running = max(0, lane.running - 1)
+            while lane.running < lane.limit, !lane.queue.isEmpty {
+                admitted.append(lane.queue.removeFirst())
+                lane.running += 1
+            }
+            lanes[key] = lane.running == 0 && lane.queue.isEmpty ? nil : lane
+        }
+        for waiter in admitted { waiter.continuation.resume(returning: true) }
+        if !admitted.isEmpty { announcePositions(key) }
+    }
+
+    /// Tell everyone still waiting on `key` where they stand now.
+    private func announcePositions(_ key: String) {
+        let waiting: [(@Sendable (Int?) -> Void)?] = lock.withLock { lanes[key]?.queue.map(\.observer) ?? [] }
+        for (ahead, observer) in waiting.enumerated() { observer?(ahead) }
+    }
+}
+
+// MARK: - Cooling down a route together
+
+/// A per-route "don't send before" time, shared by every chat. Set when a server says to slow down (a 429 or 503
+/// with Retry-After, a used-up quota, a plain 429 for a few seconds); checked before each request goes out, which
+/// then fails at once with the time left instead of adding another refused request.
+public final class RouteCooldown: @unchecked Sendable {
+    public static let shared = RouteCooldown()
+
+    /// Until when a route rests, and the refusal that started it (repeated to the chats that wait on it).
+    public struct Hold: Sendable, Equatable {
+        public let until: Date
+        public let status: Int
+        public let body: String
+    }
+
+    private let lock = NSLock()
+    private var holds: [String: Hold] = [:]
+
+    public init() {}
+
+    /// The route a cool-down covers: the server and the key used on it (a rate limit belongs to the key), never
+    /// the key itself.
+    public static func key(for profile: ProviderProfile) -> String {
+        var base = profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while base.hasSuffix("/") { base.removeLast() }
+        let key = profile.apiKey ?? ""
+        return key.isEmpty ? base : "\(base)|\(key.hashValue)"
+    }
+
+    /// Rest `key` for `seconds` from `now` — unless it already rests longer.
+    public func hold(_ key: String, for seconds: TimeInterval, status: Int, body: String, now: Date = Date()) {
+        guard seconds > 0 else { return }
+        let until = now.addingTimeInterval(seconds)
+        lock.withLock {
+            // Expired holds go as new ones come, so the table stays the size of the routes in trouble.
+            holds = holds.filter { $0.value.until > now }
+            if let current = holds[key], current.until >= until { return }
+            holds[key] = Hold(until: until, status: status, body: body)
+        }
+    }
+
+    /// The hold on `key` now, if it still runs.
+    public func active(_ key: String, now: Date = Date()) -> Hold? {
+        lock.withLock {
+            guard let hold = holds[key] else { return nil }
+            if hold.until <= now {
+                holds[key] = nil
+                return nil
+            }
+            return hold
+        }
+    }
+
+    /// Forget every hold (tests).
+    public func reset() { lock.withLock { holds.removeAll() } }
+}
+
+// MARK: - Watching a stream go quiet
+
+/// When the last byte of a streamed reply arrived, by the wall clock (which keeps counting while the Mac sleeps: a
+/// stream that was silent through a long sleep is very likely dead).
+///
+/// Disarmed until the reply has started (`arm`): a server prefilling a long prompt legitimately sends nothing for
+/// minutes, and URLSession's long idle timer covers that part. Once output is flowing, a reply that stops for
+/// `limit` seconds is given up on and retried.
+final class StreamIdleWatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private let limit: TimeInterval
+    private var last: Date?
+    private var fired = false
+
+    init(limit: TimeInterval) { self.limit = limit }
+
+    /// Output has started: from now on, silence counts.
+    func arm() { lock.withLock { if last == nil { last = Date() } } }
+
+    /// Bytes arrived.
+    func touch() { lock.withLock { if last != nil { last = Date() } } }
+
+    /// Whether the watchdog gave up on the stream.
+    var didFire: Bool { lock.withLock { fired } }
+
+    /// Seconds left before the stream counts as dead; nil while disarmed. Marks it fired once it runs out.
+    func remaining(now: Date = Date()) -> TimeInterval? {
+        lock.withLock {
+            guard let last else { return nil }
+            let left = limit - now.timeIntervalSince(last)
+            if left <= 0 { fired = true }
+            return left
+        }
+    }
+
+    /// A task that calls `onIdle` once the armed stream has been silent for the limit, and then stops. Cancel it
+    /// when the stream ends. It looks at least every few seconds, so a stream that went silent across a sleep is
+    /// caught soon after wake rather than when the (sleep-paused) task timer would fire.
+    func watch(_ onIdle: @escaping @Sendable () -> Void) -> Task<Void, Never> {
+        Task { [self] in
+            while !Task.isCancelled {
+                let left = remaining()
+                if let left, left <= 0 {
+                    onIdle()
+                    return
+                }
+                let wait = min(max(left ?? 1, 0.05), left == nil ? 1 : 5)
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+        }
+    }
+}

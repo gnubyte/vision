@@ -257,7 +257,9 @@ the primary in one click.
 - **Backups.** If the primary fails before it has said anything — unreachable, timed out, key refused,
   model gone, rate-limited, a server error — the same request goes to each backup in order, and the chat
   says so: "Spark didn't answer (the server refused the connection), so this turn ran on Kimi Code." For
-  the next minute the primary is tried last. If every backup fails too, the primary's error stands and the
+  the next minute the primary is tried last — ten minutes after a timeout (a server that takes the request
+  and says nothing costs the whole wait each time), or as long as a rate limit asked — and every chat on that
+  primary shares what one learned. If every backup fails too, the primary's error stands and the
   usual retries take over. A reply that has started is never switched mid-way, and subagents don't use
   backups — the fleet already moves their tasks.
 - One self-hosted machine counts as one subagent server however many of its models are listed (a Spark
@@ -402,7 +404,24 @@ call that names a known tool. Values written as text are typed by the tool's sch
   is asked (twice at most) to carry on or to say what it did.
 - **Compaction keeps up with the real window.** The size estimate is corrected by the prompt size the server
   reports, and an overflow error that names no limit (llama.cpp, `context_length_exceeded`) compacts and
-  retries instead of ending the run.
+  retries instead of ending the run. A long turn keeps compacting for as long as each compaction makes room
+  (it stops after two in a row that don't), and on a small window one tool result keeps at most about 12% of
+  it, so a 32K route doesn't run out of compactions mid-task.
+
+### Many chats at once
+
+- **Twenty chats stream side by side.** A local server over plain http gets up to 64 connections, not the
+  system's 6, and the quick model and window checks have their own connections, so they never queue behind
+  long replies.
+- **A stream that stops mid-reply is retried** after 150 s without a byte (the long silence before the first
+  token, while a server reads a big prompt, still gets ten minutes).
+- **Servers that run a few requests at a time** (Ollama, llama.cpp `--parallel`): a route with a request
+  limit (`maxParallelRequests`, stored with the route; none by default) lets the rest wait in the app, with "Waiting for a free model slot (n ahead)…" in the
+  status line, until Stop or their turn — not under a network timer that turns a long queue into retries.
+- **Rate limits are shared.** A 429 or 503's Retry-After (or a rate limit's reset) is honoured, every chat on
+  the same route and key waits with the one that heard it, and retries are spread by ±20% so they don't
+  arrive together. A used-up quota ("insufficient_quota", a plan's usage limit) is tried again every 15
+  minutes rather than every 30 seconds.
 
 ### Staying on task, and seeing the screen right
 

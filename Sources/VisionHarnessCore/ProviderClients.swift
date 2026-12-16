@@ -53,6 +53,7 @@ public enum ProviderClients {
         let main = single(profile, events)
         guard !backups.isEmpty else { return main }
         return FailoverClient(primary: main, backups: backups.map { single($0, events) },
+                              shareKey: FailoverClient.shareKey(for: profile),
                               onFailover: events.failover ?? { _ in })
     }
 

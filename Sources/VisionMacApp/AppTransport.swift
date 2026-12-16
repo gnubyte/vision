@@ -3502,6 +3502,16 @@ public final class AppTransport {
 
         case .steered(let messages):
             steered(messages, sessionID: sessionID)
+
+        case .waitingForModelSlot(let ahead):
+            // The route's server is out of request slots (its `maxParallelRequests`): say so in the status line,
+            // so a queued chat doesn't look hung, and clear it when the request goes out.
+            let prefix = "Waiting for a free model slot"
+            if let ahead {
+                vm.activity = ahead == 0 ? "\(prefix) (next in line)…" : "\(prefix) (\(ahead) ahead)…"
+            } else if vm.activity?.hasPrefix(prefix) == true {
+                vm.activity = nil
+            }
         }
     }
 

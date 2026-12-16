@@ -214,6 +214,10 @@ public struct ProviderProfile: Codable, Hashable, Sendable {
     /// A Guardian local model that the deployment's OpenAI-shaped proxy lists, so it runs this app's tools like
     /// any other route. Nil or false: it can only be reached through Guardian's chat.
     public var guardianProxied: Bool?
+    /// How many requests this route's server may be sent at once (Ollama's `OLLAMA_NUM_PARALLEL`, llama.cpp's
+    /// `--parallel`): more wait their turn in the app (see `ModelRequestGate`), where Stop works and no network
+    /// timer runs. Nil = no limit, the right thing for hosted services and for servers that batch (vLLM, SGLang).
+    public var maxParallelRequests: Int?
 
     public init(kind: Kind, name: String, baseURL: String, apiKey: String? = nil,
                 model: String, temperature: Double? = nil, maxOutputTokens: Int? = nil,
@@ -223,7 +227,7 @@ public struct ProviderProfile: Codable, Hashable, Sendable {
                 awsProfile: String? = nil, awsRegion: String? = nil,
                 subagentWorker: Bool? = nil, subagentParallel: Int? = nil,
                 pinnedCertificate: String? = nil, enabled: Bool? = nil, backup: Bool? = nil,
-                isPrivate: Bool? = nil, interactiveOnly: Bool? = nil) {
+                isPrivate: Bool? = nil, interactiveOnly: Bool? = nil, maxParallelRequests: Int? = nil) {
         self.kind = kind
         self.name = name
         self.baseURL = baseURL
@@ -244,6 +248,7 @@ public struct ProviderProfile: Codable, Hashable, Sendable {
         self.backup = backup
         self.isPrivate = isPrivate
         self.interactiveOnly = interactiveOnly
+        self.maxParallelRequests = maxParallelRequests
     }
 
     /// Stable identity for a configured route: survives reordering, and two
@@ -486,6 +491,10 @@ public enum LLMError: LocalizedError, Sendable {
     /// sign-in that ran out). Retried by `status` like `.http` unless
     /// `permanent`; `body` is the server's own wording, for the retry status line.
     case rejected(status: Int, message: String, body: String, permanent: Bool)
+    /// The server said to slow down (429, or a 503 with Retry-After) and how long to wait: `retryAfter` seconds,
+    /// from its Retry-After header, its rate-limit reset, a used-up quota, or another chat's refusal on the same
+    /// route (see `RouteCooldown`). Retried like `.http` with the same status, after at least that long.
+    case throttled(status: Int, retryAfter: TimeInterval?, body: String)
 
     public var errorDescription: String? {
         switch self {
@@ -494,6 +503,8 @@ public enum LLMError: LocalizedError, Sendable {
             "Could not reach the model server (\(why)). Is it running and is the address right?"
         case .http(let code, let body): "The model server replied \(code): \(String(body.prefix(300)))"
         case .rejected(_, let message, _, _): message
+        case .throttled(let code, let wait, let body):
+            "The model server is limiting requests (\(code)\(wait.map { ", try again in \(Int($0.rounded(.up))) s" } ?? "")): \(String(body.prefix(300)))"
         case .overflow(let limit, let detail):
             limit > 0
                 ? "Conversation is too long for the \(limit.formatted())-token window (\(detail.prefix(120)))."

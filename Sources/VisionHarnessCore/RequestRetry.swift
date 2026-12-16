@@ -71,6 +71,119 @@ public enum RequestRetry {
     /// How many times an HTTP 500 is retried before it is reported.
     public static let serverErrorRetries = 8
 
+    // MARK: How long to wait
+
+    /// How long a used-up quota ("insufficient_quota", a plan's "usage limit reached, resets in 5 hours") is
+    /// left alone before trying again. It won't heal in seconds, and twenty chats asking every 30 s for hours is
+    /// pointless traffic; unattended work still resumes on its own once the window resets.
+    public static let quotaWait: TimeInterval = 15 * 60
+
+    /// The longest wait a server's hint is taken at: a bad header must not park a chat for a day.
+    public static let longestHint: TimeInterval = 3_600
+
+    /// The wait before the next attempt: the policy's backoff, or what the server (or another chat on the same
+    /// route) asked for if that is longer, spread by ±20% so twenty chats that failed together don't retry in
+    /// lockstep. `jitter` is a test hook.
+    public static func wait(backoff: TimeInterval, after error: Error,
+                            jitter: Double = Double.random(in: 0.8...1.2)) -> TimeInterval {
+        let floor = max(0, backoff, hint(for: error) ?? 0)
+        return floor * min(max(jitter, 0.8), 1.2)
+    }
+
+    /// The wait an error itself asks for, if any: a throttled reply's Retry-After, or the long wait of a used-up
+    /// quota when the server named no time.
+    public static func hint(for error: Error) -> TimeInterval? {
+        guard let llm = error as? LLMError else { return nil }
+        switch llm {
+        case .throttled(let code, let wait, let body):
+            if let wait { return min(max(0, wait), longestHint) }
+            return code == 429 && isQuotaExhausted(body) ? quotaWait : nil
+        case .http(429, let body), .rejected(429, _, let body, false):
+            return isQuotaExhausted(body) ? quotaWait : nil
+        default:
+            return nil
+        }
+    }
+
+    /// Whether a 429's body says the quota or plan allowance is used up (as opposed to "slow down"): OpenAI's
+    /// `insufficient_quota`, "You exceeded your current quota", a coding plan's "usage limit … resets …".
+    public static func isQuotaExhausted(_ body: String) -> Bool {
+        let text = body.lowercased()
+        if text.contains("insufficient_quota") || text.contains("exceeded your current quota") { return true }
+        let saysLimit = text.contains("usage limit") || text.contains("quota")
+        return saysLimit && (text.contains("reset") || text.contains("exceeded") || text.contains("exhausted"))
+    }
+
+    /// The seconds a Retry-After header asks for: a number of seconds, or an HTTP date. Nil when there is none or
+    /// it can't be read.
+    public static func retryAfter(header: String?, now: Date = Date()) -> TimeInterval? {
+        guard let text = header?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return nil }
+        if let seconds = Double(text), seconds.isFinite, seconds >= 0 { return seconds }
+        for format in ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy"] {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = format
+            if let date = formatter.date(from: text) { return max(0, date.timeIntervalSince(now)) }
+        }
+        return nil
+    }
+
+    /// The wait a refused reply's headers ask for: Retry-After (also as `retry-after-ms`), else the reset time of
+    /// whichever OpenAI-style rate limit is used up (`x-ratelimit-remaining-requests: 0` with
+    /// `x-ratelimit-reset-requests: 6m0s`, and the same for tokens). `headers` are matched without regard to case.
+    public static func retryAfter(headers: [AnyHashable: Any], now: Date = Date()) -> TimeInterval? {
+        var lower: [String: String] = [:]
+        for (key, value) in headers {
+            guard let name = key as? String else { continue }
+            lower[name.lowercased()] = (value as? String) ?? "\(value)"
+        }
+        if let ms = lower["retry-after-ms"].flatMap(Double.init), ms.isFinite, ms >= 0 { return ms / 1_000 }
+        if let seconds = retryAfter(header: lower["retry-after"], now: now) { return seconds }
+        var reset: TimeInterval?
+        for kind in ["requests", "tokens"] {
+            guard lower["x-ratelimit-remaining-\(kind)"].flatMap(Double.init) == 0,
+                  let wait = lower["x-ratelimit-reset-\(kind)"].flatMap(duration) else { continue }
+            reset = max(reset ?? 0, wait)
+        }
+        return reset
+    }
+
+    /// A rate-limit reset written as a duration: "20ms", "1.5s", "6m0s", "1h2m3s", or plain seconds.
+    static func duration(_ text: String) -> TimeInterval? {
+        let text = text.trimmingCharacters(in: .whitespaces).lowercased()
+        if let seconds = Double(text), seconds.isFinite, seconds >= 0 { return seconds }
+        var total: TimeInterval = 0
+        var number = ""
+        var matched = false
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if ch.isNumber || ch == "." {
+                number.append(ch)
+                index = text.index(after: index)
+                continue
+            }
+            guard let value = Double(number) else { return nil }
+            let rest = text[index...]
+            if rest.hasPrefix("ms") {
+                total += value / 1_000
+                index = text.index(index, offsetBy: 2)
+            } else {
+                switch ch {
+                case "h": total += value * 3_600
+                case "m": total += value * 60
+                case "s": total += value
+                default: return nil
+                }
+                index = text.index(after: index)
+            }
+            number = ""
+            matched = true
+        }
+        return matched && number.isEmpty ? total : nil
+    }
+
     /// Classify a model-call failure.
     public static func disposition(for error: Error) -> RetryDisposition {
         if error is CancellationError { return .fail }
@@ -88,6 +201,8 @@ public enum RequestRetry {
                 // for a model id will not appear by waiting, unlike a
                 // self-hosted server that is swapping models.
                 return permanent ? .fail : disposition(httpStatus: code, body: body)
+            case .throttled(let code, _, let body):
+                return disposition(httpStatus: code, body: body)
             }
         }
         if let url = error as? URLError { return disposition(urlCode: url.code) }
@@ -153,6 +268,9 @@ public enum RequestRetry {
     public static func reason(for error: Error) -> String {
         if let llm = error as? LLMError {
             switch llm {
+            case .throttled(let code, _, let body):
+                if isQuotaExhausted(body) { return "the usage quota is used up for now (HTTP \(code))" }
+                return "the server is limiting requests (HTTP \(code))"
             case .http(let code, let body), .rejected(let code, _, let body, _):
                 let snippet = body.trimmingCharacters(in: .whitespacesAndNewlines)
                     .replacingOccurrences(of: "\n", with: " ")

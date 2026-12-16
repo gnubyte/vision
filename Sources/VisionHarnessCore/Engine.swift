@@ -37,6 +37,10 @@ public enum EngineEvent: Sendable {
     /// Messages the user sent mid-run reached the model (see `SteeringInbox`), oldest first. They went as one
     /// user message.
     case steered([SteerMessage])
+    /// The route's server runs only a few requests at a time and all are busy: the model call waits its turn in
+    /// the app (see `ModelRequestGate`). `ahead` is how many requests are in line before it (0 = next); nil once
+    /// it has its slot and the request goes out.
+    case waitingForModelSlot(ahead: Int?)
 }
 
 /// Everything a run returns to its caller.
@@ -146,8 +150,9 @@ public struct EngineConfig: Sendable {
     /// the transcript as it approaches the limit (see `Engine.compaction`).
     /// Nil disables in-run compaction.
     public var contextWindow: Int?
-    /// How many times one run may compact, as a runaway guard (0 = never).
-    public var maxCompactions: Int
+    /// The most times one run may compact, as a runaway guard (0 = never). Nil = automatic: a run keeps compacting
+    /// for as long as compacting works (see `CompactionBudget`), up to a fifth of its step budget.
+    public var maxCompactions: Int?
     /// Thinking level sent with every model call; nil = the provider default.
     public var thinking: ThinkingLevel?
     /// How many tool-image messages (screenshots, frames) stay in the request;
@@ -181,7 +186,7 @@ public struct EngineConfig: Sendable {
 
     public init(maxIterations: Int = 30, toolTimeout: TimeInterval = 300,
                 model: String, temperature: Double? = nil, maxOutputTokens: Int? = nil,
-                contextWindow: Int? = nil, maxCompactions: Int = 4,
+                contextWindow: Int? = nil, maxCompactions: Int? = nil,
                 thinking: ThinkingLevel? = nil,
                 maxToolImageMessages: Int = 3, visionEnabled: Bool = true,
                 retry: RetryPolicy = .standard) {
@@ -338,7 +343,8 @@ public struct Engine: Sendable {
         var finalText = ""
         var lastReplyText = ""
         var lastPromptTokens: Int? = nil
-        var compacted = 0
+        // How many more times this run may compact (see `CompactionBudget`).
+        var compactions = CompactionBudget(ceiling: config.maxCompactions ?? CompactionBudget.ceiling(steps: config.maxIterations))
         // The same failing call made again and again (the same edit that doesn't match, the same command that
         // fails): after the third identical failure in a row the result says so, which is usually what it takes
         // for a model to change course instead of spending the whole step budget.
@@ -365,6 +371,14 @@ public struct Engine: Sendable {
         // The picture budget for this run; lowered when the server names a smaller limit than the route's.
         var imageBudget = config.imageBudget
         var imageLimitCorrections = 0
+
+        // Whether the transcript is back under the compaction trigger, by the same (corrected) estimate that set it
+        // off — what tells a compaction that made room from one that didn't.
+        func fitsAfterCompaction() -> Bool {
+            guard let window = config.contextWindow, window > 0 else { return true }
+            let used = Int(Double(TokenEstimate.request(systemPrompt: systemPrompt, messages: messages)) * estimateScale)
+            return used < Int(Double(window) * Compaction.triggerFraction)
+        }
 
         // What a tool may touch while it runs — with the route as it stands now (a retry may have moved it).
         func makeContext() -> ToolContext {
@@ -419,14 +433,14 @@ public struct Engine: Sendable {
                 // Re-checked on every attempt — a retry after an outage may
                 // still need it, and a failed summarizer gets another chance.
                 if let window = config.contextWindow, window > 0,
-                   compaction != nil, compacted < config.maxCompactions {
+                   compaction != nil, compactions.allowed {
                     let used = Int(Double(TokenEstimate.request(systemPrompt: systemPrompt, messages: messages)) * estimateScale)
                     if used >= Int(Double(window) * Compaction.triggerFraction) {
                         do {
                             let out = try await compaction!(used, messages)
                             if out.count < messages.count {
                                 messages = out
-                                compacted += 1
+                                compactions.record(fits: fitsAfterCompaction())
                                 progress?.update(messages)
                             }
                         } catch {
@@ -462,7 +476,12 @@ public struct Engine: Sendable {
                 finishReason = nil
                 meter.callStarted()
                 do {
-                    for try await event in client.stream(request) {
+                    // A server that is out of request slots makes the call wait in the app; the chat hears where it
+                    // stands. (A task-local, so it reaches the client's own request task and any backup's.)
+                    let events = ModelRequestGate.$waitObserver.withValue({ ahead in sink(.waitingForModelSlot(ahead: ahead)) }) {
+                        client.stream(request)
+                    }
+                    for try await event in events {
                         if Task.isCancelled { throw CancellationError() }
                         switch event {
                         case .text(let d):
@@ -487,6 +506,7 @@ public struct Engine: Sendable {
                     // Only a reply that arrived whole counts as recovery — a
                     // stream that starts and is cut off again is another failure.
                     if failures > 0 { sink(.recovered(attempts: failures)) }
+                    compactions.answered()
                     break modelCall
                 } catch {
                     meter.callFailed()
@@ -494,7 +514,7 @@ public struct Engine: Sendable {
                     // The server said the request overflowed its real window. If we
                     // can still compact, do it and retry this call.
                     if case LLMError.overflow = error,
-                       compaction != nil, compacted < config.maxCompactions {
+                       compaction != nil, compactions.allowed {
                         // The server's word beats our estimate (which undercounts
                         // code and JSON): report at least a full window so the
                         // hook compacts even when the estimate looks fine.
@@ -502,7 +522,9 @@ public struct Engine: Sendable {
                                        config.contextWindow ?? 0)
                         if let out = try? await compaction!(used, messages), out.count < messages.count {
                             messages = out
-                            compacted += 1
+                            // An overflow straight after a compaction means that compaction didn't make room,
+                            // whatever the estimate says.
+                            compactions.record(fits: !compactions.unanswered && fitsAfterCompaction())
                             progress?.update(messages)
                             continue modelCall
                         }
@@ -524,7 +546,9 @@ public struct Engine: Sendable {
                     // A subagent on a fleet gives up early so its task can move to another server.
                     if let cap = config.retry.maxFailures, failures > cap { throw error }
                     guard config.retry.shouldRetry(error, attempt: max(1, limitedFailures)) else { throw error }
-                    let delay = max(0, config.retry.delay(failures))
+                    // The backoff, or what the server (or another chat on the route) asked for if longer, spread so
+                    // chats that failed together don't retry together.
+                    let delay = RequestRetry.wait(backoff: config.retry.delay(failures), after: error)
                     sink(.retrying(attempt: failures, delay: delay, reason: RequestRetry.reason(for: error)))
                     if delay > 0 {
                         try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -645,7 +669,9 @@ public struct Engine: Sendable {
                 }
                 // The start and the end, with the gap marked — never the end alone, which dropped the top of a
                 // file or the first search hits without saying so.
-                let truncated = OutputBudget.middleOut(resultOutput, head: 26_000, tail: 14_000)
+                // On a small window, one result may take only its share (see `toolResultBudget`).
+                let budget = Self.toolResultBudget(contextWindow: config.contextWindow)
+                let truncated = OutputBudget.middleOut(resultOutput, head: budget.head, tail: budget.tail)
                 messages.append(.toolResult(id: call.id, name: call.name, output: truncated))
                 progress?.update(messages)
                 sink(.toolFinished(id: call.id, name: call.name,
@@ -800,7 +826,10 @@ public struct Engine: Sendable {
                                  thinking: config.thinking)
         var text = ""
         do {
-            for try await event in client.stream(request) {
+            let events = ModelRequestGate.$waitObserver.withValue({ ahead in sink(.waitingForModelSlot(ahead: ahead)) }) {
+                client.stream(request)
+            }
+            for try await event in events {
                 if Task.isCancelled { throw CancellationError() }
                 if case .text(let delta) = event {
                     text += delta
@@ -1020,6 +1049,18 @@ public struct Engine: Sendable {
         return min(1.6, max(1.0, Double(counted) / Double(estimated)))
     }
 
+    /// The characters one tool result may keep (the start and the end, the middle cut): 40K, or about 12% of a
+    /// small window (at roughly four characters a token), so on a 32K route a single big result can't take a third
+    /// of the window and force a compaction every couple of steps. Never under 6K, which a useful result needs.
+    static func toolResultBudget(contextWindow: Int?) -> (head: Int, tail: Int) {
+        var total = 40_000
+        if let window = contextWindow, window > 0 {
+            total = min(total, max(6_000, Int(Double(window) * 4 * 0.12)))
+        }
+        let head = total * 13 / 20
+        return (head, total - head)
+    }
+
     /// Whether a tool call's arguments stop mid-way: not empty, and not JSON.
     static func argumentsWereCutOff(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1091,4 +1132,37 @@ public struct Engine: Sendable {
         let first = output.split(separator: "\n").first.map(String.init) ?? output
         return String(first.prefix(120))
     }
+}
+
+/// How many more times a run may compact. Not a fixed count: a long run on a small window needs many compactions,
+/// and each one that brings the transcript back under the trigger is doing its job. What stops compaction is two
+/// in a row that didn't make room (the summary is as big as what it replaced, or the server still overflows),
+/// or a ceiling far above what a working run needs.
+struct CompactionBudget: Sendable {
+    let ceiling: Int
+    private(set) var done = 0
+    private(set) var fruitlessInARow = 0
+    /// A compaction happened and no model call has answered since.
+    private(set) var unanswered = false
+
+    /// Two compactions in a row that didn't make room end it.
+    static let fruitlessLimit = 2
+
+    init(ceiling: Int) { self.ceiling = max(0, ceiling) }
+
+    /// The automatic ceiling for a run of `steps` steps: a fifth of them, and never fewer than the four a run
+    /// always had.
+    static func ceiling(steps: Int) -> Int { max(4, steps / 5) }
+
+    var allowed: Bool { done < ceiling && fruitlessInARow < Self.fruitlessLimit }
+
+    /// A compaction happened; `fits` says whether it brought the transcript under the trigger.
+    mutating func record(fits: Bool) {
+        done += 1
+        fruitlessInARow = fits ? 0 : fruitlessInARow + 1
+        unanswered = true
+    }
+
+    /// A model call answered: whatever the last compaction left fit.
+    mutating func answered() { unanswered = false }
 }
