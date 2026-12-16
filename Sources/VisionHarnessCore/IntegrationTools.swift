@@ -154,6 +154,9 @@ public struct MeshyGenerate3DTool: ToolExecutor {
     }
 
     public func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
+        // The engine's watchdog starts with the call, before the permission question: time the user spends answering
+        // comes out of the wait, so the wait (not the watchdog) runs out first and the answer still names the task id.
+        let began = Date()
         guard let key = keys.key(for: .meshy) else {
             return ToolResult(output: "Error: no Meshy key is saved. Ask the user to add one in Settings ▸ Integrations.")
         }
@@ -221,7 +224,8 @@ public struct MeshyGenerate3DTool: ToolExecutor {
         let progress = ProgressLog()
         let finished: MeshyTask
         do {
-            finished = try await client.wait(for: taskID, firstWait: firstWait, timeout: timeout,
+            let remaining = max(30, timeout - Date().timeIntervalSince(began))
+            finished = try await client.wait(for: taskID, firstWait: firstWait, timeout: remaining,
                                              onProgress: { progress.add($0) })
         } catch is CancellationError {
             return ToolResult(output: (lines + ["Stopped waiting (cancelled). The task may still finish on Meshy's side: task_id \(taskID)."]).joined(separator: "\n"))
@@ -250,7 +254,7 @@ public struct MeshyGenerate3DTool: ToolExecutor {
             var saved = "Saved the model to \(IntegrationFiles.shown(url, policy: context.policy)) (\(size))"
             // An .obj names its materials in an .mtl beside it.
             if format == .obj, let mtlURL = finished.modelURLs["mtl"], let mtl = try? await client.download(mtlURL) {
-                let mtlFile = url.deletingPathExtension().appendingPathExtension("mtl")
+                let mtlFile = IntegrationFiles.unused(url.deletingPathExtension().appendingPathExtension("mtl"))
                 if (try? IntegrationFiles.write(mtl, to: mtlFile)) != nil {
                     files.append(FileChange(mtlFile, .created))
                     saved += " and its materials to \(IntegrationFiles.shown(mtlFile, policy: context.policy))"

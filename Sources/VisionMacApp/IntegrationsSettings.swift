@@ -117,6 +117,7 @@ private struct IntegrationSection: View {
         }
         problem = nil
         model.config.setIntegrationKey(key, for: integration)
+        forgetAccountDetails()
         draft = ""
         masked = Integration.mask(key)
         test()
@@ -124,9 +125,16 @@ private struct IntegrationSection: View {
 
     private func remove() {
         model.config.setIntegrationKey(nil, for: integration)
+        forgetAccountDetails()
         masked = nil
         result = nil
         problem = nil
+    }
+
+    /// A new or removed key may be another account's: its remembered voice list goes, and is listed again from the
+    /// new key when the voice picker next appears.
+    private func forgetAccountDetails() {
+        if integration == .elevenLabs { ReadAloudSettings.cachedVoices = [] }
     }
 
     /// Ask the service whether the saved key works (off the main thread), and show what it said.
