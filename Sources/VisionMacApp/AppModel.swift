@@ -699,7 +699,8 @@ final class AppModel {
         session.isAgent = true
         session.person = person
         let title = person?.displayName ?? "Agent"
-        transport.renameSession(session.id, to: title, byUser: person != nil)
+        // A person's thread is named after them; "Agent" is a placeholder the model may rename.
+        transport.renameSession(session.id, to: title, source: person != nil ? .fixed : .auto)
         transport.log.updateMeta(session.id) {
             $0.kind = "agent"
             $0.person = person

@@ -274,6 +274,9 @@ struct SidebarView: View {
     @ViewBuilder
     private func menu(for session: SessionVM) -> some View {
         Button("Rename…") { renaming = session.id }
+        // The model names the chat from what it is about now; the title then keeps up with the chat again.
+        Button("Rename with AI") { transport.renameWithAI(session.id) }
+            .disabled(session.person != nil)
         if session.running {
             Button("Stop Agent") { transport.stopSession(session.id) }
         }

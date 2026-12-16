@@ -83,10 +83,16 @@ public final class AppTransport {
     @ObservationIgnored let goalCheckpoints: GoalCheckpointStore
     /// The auto-merge running now: merges go one at a time, since worktree chats share their main checkout.
     @ObservationIgnored var autoMergeChain: Task<Void, Never>?
-    /// Chats whose titles the user set by hand — auto-naming never overrides.
-    @ObservationIgnored private var userRenamed: Set<String> = []
-    /// Chats the harness has already auto-named (it names once, not every turn).
-    @ObservationIgnored private var autoNamed: Set<String> = []
+    /// The naming request waiting or under way for each chat (one at a time per chat), with a token so a finished
+    /// request only clears its own entry (see `scheduleNaming`).
+    @ObservationIgnored private var namingTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    /// Chats whose naming request has gone to the model (past waiting for the chat to be idle): a turn starting
+    /// stops it, since a naming request never runs beside the chat's own turn.
+    @ObservationIgnored private var namingAsking: Set<String> = []
+    /// How often a title that only drifts is looked at again (tests shorten it).
+    @ObservationIgnored var namingRule = ChatNaming.Rule.standard
+    /// How long a waiting naming request sleeps between looks at whether its chat is idle (tests shorten it).
+    @ObservationIgnored var namingIdlePoll: TimeInterval = 0.3
     /// Per-chat unsent prompt drafts, persisted as the user types.
     @ObservationIgnored private let draftsDirectory: URL
     /// Automations currently running (by id), so two ticks never double-run. Observed: the Automations screen
@@ -516,8 +522,10 @@ public final class AppTransport {
         let vm = SessionVM(id: id, title: "New chat", cwd: cwd, preset: resolved)
         vm.historyBucket = cwd == nil ? .chat : .code
         if cwd == nil { vm.workFolder = workFolder }
+        vm.titleSource = .auto
         sessions.insert(vm, at: 0)
         log.upsert(id: id, cwd: cwd, title: "New chat", preset: resolved.rawValue, scratch: vm.workFolder)
+        log.updateMeta(id) { $0.titleSource = TitleSource.auto.rawValue }
         if select { selectedID = id }
         return vm
     }
@@ -535,6 +543,7 @@ public final class AppTransport {
         resolveAllGates(for: id, with: false)
         runTasks[id]?.cancel()
         runTasks[id] = nil
+        cancelNaming(id)
         engines[id] = nil
         engineKeys[id] = nil
         computerGrants[id] = nil
@@ -919,12 +928,12 @@ public final class AppTransport {
             } else if task.cwd == nil, let folder = task.workFolder {
                 // Queued from a chat without a project: a chat without one, working in that chat's folder.
                 vm = newSession(cwd: nil, select: false, workFolder: folder)
-                renameSession(vm.id, to: "🚀 \(task.title)")
+                renameSession(vm.id, to: "🚀 \(task.title)", source: .fixed)
                 queue.attachSession(taskID, vm.id)
             } else {
                 let cwd = task.cwd ?? projectContext?.root.path ?? sessions.first?.cwd
                 vm = newSession(cwd: cwd, select: false)
-                renameSession(vm.id, to: "🚀 \(task.title)")
+                renameSession(vm.id, to: "🚀 \(task.title)", source: .fixed)
                 queue.attachSession(taskID, vm.id)
             }
             // The user may be mid-turn in that chat (answering a blocked
@@ -1123,17 +1132,22 @@ public final class AppTransport {
         }
     }
 
+    /// The user renamed a chat: the title is theirs, and the harness never changes it again.
     public func renameSession(_ id: String, to title: String) {
-        renameSession(id, to: title, byUser: true)
+        renameSession(id, to: title, source: .user)
     }
 
-    /// Rename a chat. `byUser: false` is the harness's own auto-naming, which
-    /// a later manual rename may override (and which never overrides one).
-    public func renameSession(_ id: String, to title: String, byUser: Bool) {
+    /// Rename a chat, noting where the title came from (kept with the chat). Only an `.auto` title is ever changed
+    /// by the harness afterwards; a user's or a `.fixed` one stays.
+    public func renameSession(_ id: String, to title: String, source: TitleSource) {
         guard let vm = sessions.first(where: { $0.id == id }) else { return }
-        if byUser { userRenamed.insert(id) }
         vm.title = title
-        log.touch(id, title: title)
+        vm.titleSource = source
+        log.updateMeta(id) {
+            $0.title = title
+            $0.titleSource = source.rawValue
+            $0.updatedAt = .now
+        }
         promptHistory.retitle(chatID: id, title: title)
     }
 
@@ -1158,6 +1172,8 @@ public final class AppTransport {
             vm.isAgent = row.kind == "agent"
             vm.person = row.person
             vm.guardianChatID = row.guardianChatID
+            vm.titleSource = row.titleSource.flatMap(TitleSource.init(rawValue:))
+            vm.titleCheckedAt = row.titleCheckedAt
             if let bucket = row.bucket {
                 vm.historyBucket = bucket == "code" ? .code : .chat
             } else {
@@ -2452,6 +2468,11 @@ public final class AppTransport {
         let sessionID = vm.id
         vm.running = true
         vm.stopping = false
+        // A naming request already talking to the model stops: it never runs beside the chat's own turn.
+        cancelNaming(sessionID, onlyIfAsking: true)
+        // What the turn starts from, to tell afterwards whether it changed files or finished its step list.
+        let editsBefore = vm.fileEdits.count
+        let planDoneBefore = Self.stepListDone(vm.todos)
         // While it runs, what the user sends goes into this turn (see `steer`).
         vm.acceptsSteering = true
         // How the turn ended, for what was sent into it and never read: a turn that ended by itself sends it next.
@@ -2519,6 +2540,9 @@ public final class AppTransport {
             // Only work that finished merges by itself: a goal the model declared complete, or a turn that passed
             // validation (a resumed goal may carry an earlier turn's phase card, so its verdict is the goal's own).
             if finished, goal != nil || vm.turnPhase?.lastValidationFailure == nil { autoMergeAfterTurn(vm) }
+            // The chat's name may want to follow what the turn did.
+            chatTurnFinished(vm, editsBefore: editsBefore, goal: goal, goalCompleted: goal != nil && finished,
+                             planCompleted: !planDoneBefore && Self.stepListDone(vm.todos))
         } catch is CancellationError {
             endedByItself = false
             phasesAbandon(vm, reason: "Stopped before finishing.", completed: false)
@@ -2543,6 +2567,11 @@ public final class AppTransport {
             banner = message
             awsSignInProfile = Self.expiredAWSProfile(for: error, route: config.activeProvider)
         }
+    }
+
+    /// A step list with every step done.
+    static func stepListDone(_ todos: [TodoItem]) -> Bool {
+        !todos.isEmpty && todos.allSatisfy { $0.status == .completed }
     }
 
     /// Why the queue won't start on the main model.
@@ -2859,9 +2888,12 @@ public final class AppTransport {
         let vm = newSession(cwd: ref.worktreePath)
         vm.worktree = ref
         vm.title = title
-        userRenamed.insert(vm.id)
+        vm.titleSource = .user
         log.upsert(id: vm.id, cwd: ref.worktreePath, title: title, preset: vm.preset.rawValue)
-        log.updateMeta(vm.id) { $0.worktree = ref }
+        log.updateMeta(vm.id) {
+            $0.worktree = ref
+            $0.titleSource = TitleSource.user.rawValue
+        }
         vm.worktreeStatus = WorktreeStatus()
         return vm
     }
@@ -3032,6 +3064,7 @@ public final class AppTransport {
         guard let vm = sessions.first(where: { $0.id == id }), !vm.running else { return }
         hydrate(vm)
         let wasAgent = vm.isAgent
+        cancelNaming(id)
         resolveAllGates(for: id, with: false)
         engines[id] = nil
         engineKeys[id] = nil
@@ -3133,10 +3166,10 @@ public final class AppTransport {
         log.recordItem(sessionID, kind: "user", text: displayText, toolName: nil, argSummary: nil, output: nil, isError: false)
         // A working title immediately (the first line), then the model names
         // the chat properly once it replies — unless the user renamed it.
-        if vm.title == "New chat", !userRenamed.contains(sessionID) {
+        if vm.title == "New chat", titleSource(of: vm) == .auto {
             let first = displayText.split(separator: "\n").first.map(String.init) ?? displayText
             let title = String(first.prefix(48))
-            if !title.isEmpty { renameSession(sessionID, to: title, byUser: false) }
+            if !title.isEmpty { renameSession(sessionID, to: title, source: .auto) }
         }
 
         // Keep the branch level with origin before work begins (unless the
@@ -3244,13 +3277,6 @@ public final class AppTransport {
         vm.retry = nil
         transcripts[sessionID] = result.messages
         vm.lastUsage = result.usage
-        // Name the chat from what it turned out to be about (async, best-effort;
-        // once per chat, never for a queue task's own 🚀 chat).
-        if queueSessions[sessionID] == nil,
-           let lastAssistant = result.messages.last(where: { $0.role == .assistant && ($0.content ?? "").count > 40 })?.content,
-           !userRenamed.contains(sessionID) {
-            autoNameIfNeeded(vm, userText: modelText, replyText: lastAssistant)
-        }
         // A mask report still waiting for an answer to sit on goes on the turn's last answer.
         if let pending = vm.pendingMask, let answer = vm.currentAnswerID {
             vm.masked[answer] = pending
@@ -3837,46 +3863,157 @@ public final class AppTransport {
 
     // MARK: - Automatic chat names
 
-    /// Name a new chat after the model's reply: a few words describing the
-    /// work, not the first line of the prompt. Runs once per chat (a queue
-    /// task's "🚀" chat and a renamed chat are left alone), and the prefix
-    /// title stands if the naming call fails.
-    func autoNameIfNeeded(_ vm: SessionVM, userText: String, replyText: String) {
-        guard !userRenamed.contains(vm.id), !autoNamed.contains(vm.id) else { return }
-        autoNamed.insert(vm.id)
-        guard let profile = config.activeProvider else { return }
-        let sessionID = vm.id
-        let user = String(userText.prefix(1_500))
-        let reply = String(replyText.prefix(1_500))
-        Task { @MainActor [weak self] in
-            guard let self, !self.userRenamed.contains(sessionID) else { return }
-            let request = LLMRequest(
-                systemPrompt: """
-                You name chat sessions. Reply with a 3-6 word title for the conversation: \
-                plain words, no quotes, no punctuation at the end, no "Chat about". \
-                Name the work, not the greeting.
-                """,
-                messages: [.user("User's first message:\n\(user)\n\nAssistant's reply:\n\(reply)\n\nTitle:")],
-                tools: [], model: profile.model, maxTokens: 24, thinking: .off)
-            var title = ""
-            do {
-                for try await event in ProviderClients.make(profile).stream(request) {
-                    if case .text(let delta) = event { title += delta }
-                }
-            } catch {
-                return  // naming is best-effort; the prefix title stands
-            }
-            var cleaned = title
-                .replacingOccurrences(of: "\"", with: "")
-                .replacingOccurrences(of: "Title:", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: ".…-—*#"))
-            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-            // Multi-line or absurd answers are ignored, not truncated into nonsense.
-            guard cleaned.count >= 3, cleaned.count <= 60, !cleaned.contains("\n") else { return }
-            guard !self.userRenamed.contains(sessionID) else { return }
-            self.renameSession(sessionID, to: cleaned, byUser: false)
+    /// Where a chat's title came from. A chat stored before that was kept has it worked out now, from its title and
+    /// its first message (`ChatNaming.inferredSource`, in the safe direction), and kept.
+    func titleSource(of vm: SessionVM) -> TitleSource {
+        if let known = vm.titleSource { return known }
+        hydrate(vm)
+        let first = vm.entries.lazy.compactMap { $0.message }.first { $0.role == .user }?.text
+        let inferred = ChatNaming.inferredSource(title: vm.title, firstPrompt: first, isAgent: vm.isAgent,
+                                                 hasPerson: vm.person != nil)
+        vm.titleSource = inferred
+        log.updateMeta(vm.id) { $0.titleSource = inferred.rawValue }
+        return inferred
+    }
+
+    /// A chat's turn finished: note what it did, and ask the model about the title if it is time (see
+    /// `ChatNaming.decide`). Queue tasks' chats keep the names their tasks gave them.
+    private func chatTurnFinished(_ vm: SessionVM, editsBefore: Int, goal: String?, goalCompleted: Bool,
+                                  planCompleted: Bool) {
+        guard queueSessions[vm.id] == nil else { return }
+        vm.namingActivity.turns += 1
+        let edits = vm.fileEdits.count > editsBefore ? vm.fileEdits[editsBefore...].map { $0.edit.path } : []
+        vm.namingActivity.add(files: edits.map { URL(fileURLWithPath: $0).lastPathComponent })
+        if goalCompleted { vm.namingActivity.goalCompleted = true }
+        if planCompleted { vm.namingActivity.planCompleted = true }
+        if let goal { vm.namingActivity.goal = goal }
+        let decision = ChatNaming.decide(mode: config.chatNaming, source: titleSource(of: vm),
+                                         lastChecked: vm.titleCheckedAt, activity: vm.namingActivity, rule: namingRule)
+        switch decision {
+        case .none:
+            return
+        case .name:
+            // A first name wants a reply that says something ("Hi!" names nothing); a later turn tries again.
+            guard Self.latestReply(of: vm).count > 40 else { return }
+        case .rename:
+            break
         }
+        scheduleNaming(vm, manual: false)
+    }
+
+    /// Rename with AI (the sidebar): name the chat from what it is about now, whoever named it before. The new title
+    /// is the harness's, so it keeps up with the chat from then on.
+    public func renameWithAI(_ id: String) {
+        guard let vm = sessions.first(where: { $0.id == id }) else { return }
+        if let pending = namingTasks.removeValue(forKey: id) { pending.task.cancel() }
+        namingAsking.remove(id)
+        scheduleNaming(vm, manual: true)
+    }
+
+    /// Start a chat's naming request unless one is already waiting or under way. It waits for the chat to be idle
+    /// first (a naming request never runs beside the chat's own turn), and goes when the chat is deleted or archived.
+    private func scheduleNaming(_ vm: SessionVM, manual: Bool) {
+        let id = vm.id
+        guard namingTasks[id] == nil else { return }
+        let token = UUID()
+        let task = Task { [weak self] in
+            await self?.runNaming(id, manual: manual)
+            guard let self, self.namingTasks[id]?.token == token else { return }
+            self.namingTasks[id] = nil
+            self.namingAsking.remove(id)
+        }
+        namingTasks[id] = (token, task)
+    }
+
+    /// Stop a chat's naming request (the chat went, or its turn started while the model was being asked). What the
+    /// chat did since the last look is kept, so the next turn that finishes asks again.
+    private func cancelNaming(_ id: String, onlyIfAsking: Bool = false) {
+        guard !onlyIfAsking || namingAsking.contains(id) else { return }
+        namingTasks.removeValue(forKey: id)?.task.cancel()
+        namingAsking.remove(id)
+    }
+
+    /// One naming request: wait until the chat is idle, ask the chat's own model (through the same client — and so
+    /// the same sensitive-data shield — its turns use), and apply the answer if the title is still the harness's.
+    /// Best-effort: a failure leaves the title as it is.
+    private func runNaming(_ id: String, manual: Bool) async {
+        var vm: SessionVM?
+        while true {
+            guard !Task.isCancelled, let current = sessions.first(where: { $0.id == id }) else { return }
+            if !isBusy(current) {
+                vm = current
+                break
+            }
+            try? await Task.sleep(nanoseconds: UInt64(max(0.01, namingIdlePoll) * 1_000_000_000))
+        }
+        guard let vm else { return }
+        if !manual {
+            guard config.chatNaming != .off, titleSource(of: vm) == .auto else { return }
+        }
+        guard let profile = namingRoute(for: vm) else {
+            if manual { banner = "Couldn't name “\(vm.title)”: it has no model to ask." }
+            return
+        }
+        hydrate(vm)
+        let canKeep = !manual && vm.titleCheckedAt != nil
+        let context = ChatNaming.Context(
+            currentTitle: vm.title, prompts: Self.recentPrompts(of: vm), reply: Self.latestReply(of: vm),
+            files: vm.namingActivity.files, goal: vm.namingActivity.goal ?? vm.lastGoal)
+        let request = ChatNaming.request(context, canKeep: canKeep, model: profile.model)
+        namingAsking.insert(id)
+        var answer = ""
+        var failed = false
+        do {
+            for try await event in ProviderClients.make(profile).stream(request) {
+                if case .text(let delta) = event { answer += delta }
+            }
+        } catch {
+            failed = true
+        }
+        namingAsking.remove(id)
+        guard !Task.isCancelled, sessions.contains(where: { $0 === vm }) else { return }
+        // The user renamed it while the model was thinking: their title stands.
+        if !manual, titleSource(of: vm) != .auto { return }
+        // Asked and answered (or failed): the counting starts again, so a model that can't name the chat isn't
+        // asked after every turn.
+        vm.titleCheckedAt = Date()
+        vm.namingActivity = ChatNaming.Activity()
+        let checkedAt = vm.titleCheckedAt
+        log.updateMeta(id) { $0.titleCheckedAt = checkedAt }
+        switch failed ? .unusable : ChatNaming.read(answer, current: vm.title) {
+        case .title(let title):
+            renameSession(id, to: title, source: .auto)
+        case .keep:
+            if manual, vm.titleSource != .auto { renameSession(id, to: vm.title, source: .auto) }
+        case .unusable:
+            if manual { banner = "Couldn't name “\(vm.title)”: the model didn't answer with a title." }
+        }
+    }
+
+    /// The model a chat's naming request goes to: the route its turns use (so nothing goes anywhere the
+    /// conversation doesn't already go). None for a person's thread or a route Guardian holds the conversation of.
+    private func namingRoute(for vm: SessionVM) -> ProviderProfile? {
+        guard vm.person == nil else { return nil }
+        let route = engineKeys[vm.id]?.profile ?? config.activeProvider
+        guard let route, !route.isGuardianChatOnly else { return nil }
+        return route
+    }
+
+    /// The last few things the user asked in a chat, oldest first (goal rounds' "keep going" lines left out).
+    static func recentPrompts(of vm: SessionVM, limit: Int = 3) -> [String] {
+        var prompts: [String] = []
+        for entry in vm.entries.reversed() {
+            guard let body = entry.message, body.role == .user, body.steer == nil, !body.text.hasPrefix("↻ round") else { continue }
+            prompts.append(body.text)
+            if prompts.count == limit { break }
+        }
+        return prompts.reversed()
+    }
+
+    /// The chat's latest reply.
+    static func latestReply(of vm: SessionVM) -> String {
+        vm.entries.reversed().lazy.compactMap { $0.message }
+            .first { $0.role == .assistant && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }?.text ?? ""
     }
 
     // MARK: - Automations
@@ -3888,7 +4025,7 @@ public final class AppTransport {
         runningAutomations.insert(automation.id)
         let startedAt = Date()
         let vm = newSession(cwd: automation.projectPath, select: false)
-        renameSession(vm.id, to: "⏰ \(automation.name)", byUser: false)
+        renameSession(vm.id, to: "⏰ \(automation.name)", source: .fixed)
         // The durable prompt ledger: an automation run is a prompt from the
         // Automations surface, with its outcome and duration stamped after.
         let ledgerRecord = promptHistory.add(.init(
@@ -3967,6 +4104,7 @@ public final class AppTransport {
 
     public func stopAll() {
         stopQueue()
+        for id in Array(namingTasks.keys) { cancelNaming(id) }
         for id in runTasks.keys { stopSession(id) }
         for pool in backgroundPools.values { pool.stopAll() }
     }

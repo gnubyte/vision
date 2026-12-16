@@ -159,6 +159,13 @@ public final class SessionVM: Identifiable {
     /// conversation list; code is project work). Agent threads are their own.
     public enum HistoryBucket: String, Sendable { case chat, code }
     public var historyBucket: HistoryBucket = .chat
+    /// Where the title came from; nil for a chat stored before that was kept, worked out when it first matters
+    /// (`AppTransport.titleSource(of:)`).
+    @ObservationIgnored public var titleSource: TitleSource?
+    /// When the model last named the chat, or looked at its name and kept it. Nil: never.
+    @ObservationIgnored public var titleCheckedAt: Date?
+    /// What the chat has done since then, for deciding when to look at its name again. Not kept across launches.
+    @ObservationIgnored var namingActivity = ChatNaming.Activity()
     /// The Guardian person this thread talks to (Agent mode).
     public var person: GuardianPerson?
     /// The conversation on Guardian's side, for routes that keep it there.

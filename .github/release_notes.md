@@ -9,6 +9,16 @@ prompt on first launch — right-click the app and choose **Open**, or run:
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.22.1
+
+- **Chat names keep up with the chat.** The chat's own model names it from its
+  first reply, then renames it when the work has clearly moved on — after a
+  turn that changed files or finished a goal or its plan, or every few turns —
+  and keeps the name otherwise. A title you typed is never changed, across
+  relaunches too; **Rename with AI** in the sidebar names a chat now. **Settings
+  ▸ General ▸ Chats ▸ Name chats**: Off, From the first reply, or Keep up with
+  the chat (the default).
+
 ## What's new in 0.22.0 — voice, Siri, every agent at a glance, a smoother app, and a new face
 
 - **A new logo.** The skull is Vision's icon on the Mac and on iPhone.

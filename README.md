@@ -756,7 +756,7 @@ behind it.
 | `/help` | Lists these. |
 
 New chats are named automatically: the first line stands in at once, then the model names the chat
-from what it turned out to be about. Renaming by hand sticks.
+from what it turned out to be about. Renaming by hand sticks (see the sidebar, below).
 
 Long chats also compact automatically at 75% of the window (keeping up to ~96K recent tokens verbatim),
 including in the middle of one long tool-heavy turn.
@@ -802,6 +802,18 @@ Chats sit under collapsible projects, or newest-first with the **Projects | Rece
 started, in your time zone, beside how long ago it was last active. **Chat Archive**
 keeps every chat that leaves the sidebar under `archive/` in the data folder: JSON plus a readable Markdown
 copy. Search titles and messages, read them, restore them.
+
+Chat titles keep up with the chat. The first line of the first message stands in at once; when the first reply
+arrives, the chat's own model names the chat in a few words. As the work moves on the model is asked again — right
+after a turn that changed files or finished a `/goal` or its plan, otherwise at most every three turns and ten
+minutes — and either keeps the name or gives a new one; the sidebar row just shows the new title. The request is
+tiny (no thinking, a couple of dozen tokens), goes to the same model the chat talks to and through the same
+sensitive-data shield, never runs while the chat's own turn does, and failing changes nothing. Only titles the
+harness made are touched: **Rename…** sets a title that stays (kept with the chat, so a relaunch remembers), and
+queue tasks' 🚀, automations' ⏰ and people's threads keep their own. **Rename with AI** in a chat's sidebar menu
+names it now, whoever named it before, and lets it keep up again. **Settings ▸ General ▸ Chats ▸ Name chats**:
+**Off**, **From the first reply**, or **Keep up with the chat** (the default). Chats from earlier versions count as
+named by you unless the title is plainly the harness's ("New chat", or the start of the first message).
 
 **Active Agents**, under Memory & Skills, is everything working right now in every mode, with the count on the
 button. Unfold it (it remembers) for the list, grouped: **Chats**, **Code Agents**, **Agent Threads**, **Queue &
@@ -1205,6 +1217,7 @@ VisionMacApp/              SwiftUI
   ChatBars.swift           the folder and worktree bars, the finish sheet, the archive browser
   AutoWorktreeSupport.swift  "Use worktree": the per-repository choice, "Creating worktree…", archive clean-up
   ChatArchive.swift        chats kept on disk after they leave the sidebar
+  ChatNaming.swift         chat titles that keep up with the chat: when to ask, the request, reading the answer
   SendToGuardian.swift     send a chat to Guardian; the backup import sheet
   ModelRoutesSettings.swift  Settings › AI Models: a row per route (on, primary, subagent, backup, private)
   SensitiveDataSettings.swift  Settings › AI Models › Sensitive data

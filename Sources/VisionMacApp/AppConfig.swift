@@ -51,6 +51,7 @@ public final class AppConfig {
         static let editorPane = "code.editorPane.v1"
         static let windowLayout = "window.layout.v1"
         static let turnStyle = "turn.style.v1"
+        static let chatNaming = "chats.naming.v1"
         static let maxImages = "images.perRequest.v1"
         static let learnedImageLimits = "images.learnedLimits.v1"
         static let additionalFolders = "additionalFolders.v1"
@@ -148,6 +149,8 @@ public final class AppConfig {
     // How a turn is presented.
     /// Whether a turn gets the Planning → Execution → Results card (see `TurnStyle`).
     public var turnStyle: TurnStyle = .automatic { didSet { save(turnStyle.rawValue, Keys.turnStyle) } }
+    /// How the model names chats: not at all, once from the first reply, or keeping up as the work moves on.
+    public var chatNaming: ChatNamingMode = .keepUp { didSet { save(chatNaming.rawValue, Keys.chatNaming) } }
 
     // Pictures.
     /// The most pictures sent in one request, for a server that hasn't said otherwise. Older ones roll off.
@@ -535,6 +538,7 @@ public final class AppConfig {
         editorPane = EditorPaneMode(rawValue: defaults.string(forKey: Keys.editorPane) ?? "") ?? .hidden
         windowLayout = WindowLayout(rawValue: defaults.string(forKey: Keys.windowLayout) ?? "") ?? .focus
         turnStyle = TurnStyle(rawValue: defaults.string(forKey: Keys.turnStyle) ?? "") ?? .automatic
+        chatNaming = ChatNamingMode(rawValue: defaults.string(forKey: Keys.chatNaming) ?? "") ?? .keepUp
         maxImagesPerRequest = defaults.object(forKey: Keys.maxImages) as? Int ?? ImageBudget.defaultMaxImages
         learnedImageLimits = defaults.dictionary(forKey: Keys.learnedImageLimits) as? [String: Int] ?? [:]
     }

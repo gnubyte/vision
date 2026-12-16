@@ -84,6 +84,20 @@ private struct GeneralSettings: View {
 
             VoiceSettingsSection()
 
+            Section("Chats") {
+                Picker("Name chats", selection: Binding(
+                    get: { model.config.chatNaming },
+                    set: { model.config.chatNaming = $0 })) {
+                    ForEach(ChatNamingMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                Text(model.config.chatNaming.detail)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help("The naming request goes to the chat's own model, through the same sensitive-data shield as its turns, after the turn has finished. Rename… in the sidebar sets a title that stays; Rename with AI names the chat now and lets it keep up again.")
+            }
+
             Section("How the agent answers") {
                 Picker("Planning", selection: Binding(
                     get: { model.config.turnStyle },

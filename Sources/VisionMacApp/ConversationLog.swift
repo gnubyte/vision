@@ -69,6 +69,11 @@ public struct LogSession: Identifiable, Hashable, Codable, Sendable {
     public var archiveReason: String?
     /// When the chat began. Nil in files from before it was kept: then it is the first row's time, when that has one.
     public var startedAt: Date?
+    /// Where the title came from: a `TitleSource` raw value ("user", "auto", "fixed"). Nil in files from before it
+    /// was kept: then it is worked out, in the safe direction, the first time it matters (`ChatNaming.inferredSource`).
+    public var titleSource: String?
+    /// When the model last named the chat, or looked at its name and kept it. Nil: never.
+    public var titleCheckedAt: Date?
 }
 
 /// One row as it is stored. Fields added later are optional, so older files still read.
