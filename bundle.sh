@@ -152,8 +152,25 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-# Ad-hoc sign so the app launches without a developer identity.
-codesign --force --deep --sign - "$APP" 2>/dev/null || echo "   (unsigned — Gatekeeper may prompt on first launch)"
+# Sign with a stable identity when this Mac has one, so a rebuild is the same app to macOS: the Keychain stops
+# asking for each saved key again and Screen Recording, Accessibility and Microphone grants carry over between
+# installs. VISION_SIGN_IDENTITY picks one ("-" forces ad-hoc); otherwise the first valid Developer ID Application,
+# then Apple Development, identity in the keychain. Without one (CI), ad-hoc as before.
+SIGN_IDENTITY="${VISION_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+  IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  for KIND in "Developer ID Application" "Apple Development"; do
+    SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | awk -v kind="$KIND" '$0 ~ "\"" kind ":" { print $2; exit }')"
+    [ -n "$SIGN_IDENTITY" ] && break
+  done
+fi
+if [ -n "$SIGN_IDENTITY" ] && [ "$SIGN_IDENTITY" != "-" ] \
+   && codesign --force --deep --sign "$SIGN_IDENTITY" "$APP" 2>/dev/null; then
+  echo "==> signed with $(codesign -dvv "$APP" 2>&1 | sed -n 's/^Authority=//p' | head -1)"
+else
+  [ -n "$SIGN_IDENTITY" ] && [ "$SIGN_IDENTITY" != "-" ] && echo "   (signing with that identity failed — ad-hoc instead)"
+  codesign --force --deep --sign - "$APP" 2>/dev/null || echo "   (unsigned — Gatekeeper may prompt on first launch)"
+fi
 
 # Build a distributable DMG (app + an Applications drag target).
 DMG="$ROOT/build/Vision.dmg"
