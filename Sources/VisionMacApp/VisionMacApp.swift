@@ -7,6 +7,9 @@ import VisionHarnessCore
 @main
 enum VisionLauncher {
     @MainActor static func main() {
+        // Before anything opens a file or a socket: room for 10-20 chats' commands and streams (the GUI default is
+        // 256 open files), and a write to a closed pipe or socket fails instead of killing the app.
+        ProcessHygiene.configureAtLaunch()
         if let snapshot = Snapshot.options(arguments: CommandLine.arguments,
                                            environment: ProcessInfo.processInfo.environment) {
             Snapshot.prepare(snapshot)

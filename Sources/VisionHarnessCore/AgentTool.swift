@@ -274,6 +274,8 @@ public struct AgentTool: ToolExecutor {
         // Out of steps, a subagent still owes its caller a report.
         config.wrapUpAtLimit = true
         config.depth = context.depth + 1
+        // What it starts belongs to the parent's chat, which can read and stop it, and which stops it on deletion.
+        config.processOwner = context.processOwner
 
         let client = target.client
         let model = target.model

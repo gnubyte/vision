@@ -24,12 +24,14 @@ public struct RunShellCommandTool: ToolExecutor {
             return .init(output: "Error: command is required.")
         }
         let timeoutSec = min(600, max(5, Self.int(args, "timeout", default: 120)))
+        // A timeout the model chose says how long it expects this to take, quiet stretches included.
+        let idle = PTY.idleLimit(TimeInterval(timeoutSec), explicitTimeout: JSONArgs.dictionary(args)["timeout"] != nil)
 
         // The pty is the controlling terminal; output streams straight into a
-        // bounded tail. A prompt-block (no output for ~45s) or the total
+        // bounded tail. A prompt-block (silent at a prompt for ~45s) or the total
         // deadline stops the run and `timedOut` is set.
         let result = await PTY.runCommand(command, cwd: context.workspace,
-                                          timeout: TimeInterval(timeoutSec))
+                                          timeout: TimeInterval(timeoutSec), idleLimit: idle)
         // The terminal's control bytes (colours, cursor moves, a progress bar redrawn a thousand times) are noise
         // to a model and crowd out the error at the end: clean first, then fit.
         let text = PTYText.clean(String(decoding: result.output, as: UTF8.self))
@@ -39,7 +41,7 @@ public struct RunShellCommandTool: ToolExecutor {
             return .init(output: "Error: the command was stopped before it finished.\n\(Self.terminalText(text))")
         }
         if result.timedOut {
-            let idle = Int(PTY.idleLimit(TimeInterval(timeoutSec)))
+            let idle = Int(idle)
             let note: String
             if text.isEmpty {
                 note = "Command timed out after \(timeoutSec)s (it produced no output)."
