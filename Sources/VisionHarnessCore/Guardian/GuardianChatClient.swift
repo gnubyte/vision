@@ -121,18 +121,24 @@ public final class GuardianChatClient: ProviderClient, @unchecked Sendable {
                                                                      data: attachment.data))
                     }
                     var usage: LLMUsage?
+                    var sawDone = false
                     for try await event in client.sendChatMessage(chatID: chat, content: text, attachmentIDs: attachmentIDs) {
                         switch event {
                         case .accepted: break
                         case .text(let delta): continuation.yield(.text(delta))
                         case .toolCall(let name): continuation.yield(.reasoning("Guardian is using \(name)…\n"))
                         case .done(let tokensIn, let tokensOut):
+                            sawDone = true
                             if let tokensIn, let tokensOut {
                                 usage = LLMUsage(promptTokens: tokensIn, completionTokens: tokensOut)
                             }
                         case .failed(let message): throw LLMError.sse(message)
                         }
                     }
+                    // A stream that closed without Guardian saying the turn is done (a server restarting, a proxy
+                    // dropping an idle response) ended partway through the reply: half an answer is never kept as the
+                    // whole one.
+                    guard sawDone else { throw LLMError.sse("Guardian's reply was cut off") }
                     openChat = nil
                     continuation.yield(.done(calls: [], finish: "stop", usage: usage))
                     continuation.finish()

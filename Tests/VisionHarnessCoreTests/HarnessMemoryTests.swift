@@ -93,4 +93,18 @@ final class HarnessMemoryTests: XCTestCase {
         XCTAssertEqual(Compaction.keyFacts(from: "## Key facts\nNone\n"), [])
         XCTAssertTrue(Compaction.keyFacts(from: "No key facts section here").isEmpty)
     }
+
+    func testAnUnreadableMemoryFileIsSetAsideNotWrittenOver() throws {
+        let memory = makeMemory()
+        // Not UTF-8: the old code read it as "" and wrote the one new line over it.
+        let damaged = Data([0xFF, 0xFE, 0x00, 0xD8, 0x41])
+        try damaged.write(to: memory.memoryFile)
+        memory.append("Deploys on Fridays.", durable: true)
+
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        let aside = try XCTUnwrap(names.first { $0.hasPrefix("MEMORY.unreadable-") && $0.hasSuffix(".md") })
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent(aside)), damaged, "what it held can be recovered")
+        let fresh = try String(contentsOf: memory.memoryFile, encoding: .utf8)
+        XCTAssertTrue(fresh.contains("Deploys on Fridays."))
+    }
 }

@@ -150,6 +150,16 @@ public final class GoalCheckpointStore: @unchecked Sendable {
         self.directory = directory
     }
 
+    /// Told (on the store's queue) when a checkpoint couldn't be written, with the reason. The app puts it in its
+    /// banner: a full disk otherwise stopped saving the Resume Goal checkpoint without a word, and that only showed
+    /// after the next crash.
+    public var onWriteError: (@Sendable (String) -> Void)? {
+        get { handlerLock.withLock { _onWriteError } }
+        set { handlerLock.withLock { _onWriteError = newValue } }
+    }
+    private let handlerLock = NSLock()
+    private var _onWriteError: (@Sendable (String) -> Void)?
+
     private func url(_ chatID: String) -> URL {
         let safe = chatID.replacingOccurrences(of: "/", with: "_")
         return directory.appendingPathComponent("\(safe).json")
@@ -168,10 +178,16 @@ public final class GoalCheckpointStore: @unchecked Sendable {
     public func save(_ checkpoint: GoalCheckpoint) {
         let target = url(checkpoint.chatID)
         let directory = self.directory
-        io.async {
-            guard let data = try? Self.encoder.encode(checkpoint) else { return }
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try? data.write(to: target, options: .atomic)
+        io.async { [weak self] in
+            do {
+                let data = try Self.encoder.encode(checkpoint)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try data.write(to: target, options: .atomic)
+            } catch {
+                // The earlier checkpoint stays as it was (the write is atomic); what's lost is this round's progress.
+                Log.persistence.error("goal checkpoint not saved for \(checkpoint.chatID, privacy: .public): \(error.localizedDescription, privacy: .private)")
+                self?.onWriteError?(error.localizedDescription)
+            }
         }
     }
 

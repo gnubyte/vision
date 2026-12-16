@@ -436,6 +436,11 @@ public final class GuardianClient: @unchecked Sendable {
     /// Blend the org's learned durations into the local runner: each kind's
     /// local mean moves halfway toward Guardian's when Guardian has more
     /// evidence than this Mac does. Called on sign-in and after pushes.
+    ///
+    /// On the main actor: the runner's samples are plain state that the app's turns change on the main actor too
+    /// (`TurnPhaseRunner` is Sendable only by that discipline), so merging from the global executor raced them. Only
+    /// the merge runs there; the request itself is awaited off it.
+    @MainActor
     public func syncEtas(into runner: TurnPhaseRunner) async throws {
         let shared = try await etaSummary()
         for (kind, entry) in shared where entry.count > 0 {
