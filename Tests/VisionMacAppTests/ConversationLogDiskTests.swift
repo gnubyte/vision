@@ -105,8 +105,41 @@ final class ConversationLogDiskTests: XCTestCase {
         log.flush(wait: true)
         try FileManager.default.removeItem(at: log.directory.appendingPathComponent("m.blobs"))
         let rows = try XCTUnwrap(ConversationLog.readRows(at: log.storedFile("m").url, sessionID: "m"))
-        XCTAssertEqual(rows.map(\.output), [ChatBlobs.unavailableNote, nil])
+        XCTAssertTrue(rows.first?.output?.hasPrefix(ChatBlobs.unavailableNote) ?? false, "\(rows.map(\.output))")
+        XCTAssertNil(rows.last?.output)
         XCTAssertEqual(rows.last?.text, "ok", "the rest of the chat is there")
+    }
+
+    /// A blob that couldn't be read for a moment (out of file descriptors, a permission glitch) shows the note, but
+    /// the chat keeps pointing at it: rewriting the chat, even after a compaction's resync, neither stores the note in
+    /// its place nor sweeps the blob away, so the output is back at the next load.
+    func testABlobThatCouldNotBeReadForAMomentIsNotLost() throws {
+        let log = makeLog()
+        log.upsert(id: "t", cwd: nil, title: "T", preset: nil)
+        log.recordItem("t", kind: "tool", text: nil, toolName: "run", argSummary: nil, output: Self.output(5), isError: false)
+        log.flush(wait: true)
+        let blobs = log.directory.appendingPathComponent("t.blobs")
+        let blob = try XCTUnwrap(try FileManager.default.contentsOfDirectory(at: blobs, includingPropertiesForKeys: nil).first)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: blob.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: blob.path) }
+
+        // Read back while the blob can't be opened, then rewritten the way a finished turn does it.
+        let reopened = ConversationLog(dir: log.directory)
+        reopened.writeDelay = 0
+        let rows = reopened.loadItems("t")
+        XCTAssertTrue(rows.first?.output?.hasPrefix(ChatBlobs.unavailableNote) ?? false)
+        let replayed = rows.map { row -> LogItemRow in
+            // A resync rebuilds the rows from the model's transcript: only the text survives, not the row itself.
+            LogItemRow(sessionID: "t", seq: row.seq, kind: row.kind, text: row.text, toolName: row.toolName,
+                       argSummary: row.argSummary, output: row.output.map { String($0) }, isError: row.isError, at: row.at)
+        }
+        reopened.resync("t", rows: replayed)
+        reopened.recordItem("t", kind: "notice", text: "later", toolName: nil, argSummary: nil, output: nil, isError: false)
+        reopened.flush(wait: true)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: blob.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: blob.path), "not swept")
+        XCTAssertEqual(ConversationLog(dir: log.directory).loadItems("t").first?.output, Self.output(5))
     }
 
     func testAnUnreadableFileIsSetAsideNotWrittenOver() async throws {
@@ -384,6 +417,20 @@ final class ConversationLogDiskTests: XCTestCase {
         let third = try transport()
         XCTAssertNil(third.queue.tasks.first?.attachments)
         XCTAssertTrue(third.queue.tasks.first?.log.last?.text.contains("shot.png") ?? false)
+    }
+
+    /// The kept copy removed while the app runs (the attachments folder cleared by hand): the next write of the queue
+    /// keeps it again rather than pointing at a file that is gone.
+    func testAKeptAttachmentRemovedWhileRunningIsKeptAgainOnTheNextWrite() throws {
+        let picture = Data((0..<50_000).map { UInt8(($0 * 7) % 251) })
+        let first = try transport()
+        first.queueAdd("with a picture", attachments: [MessageAttachment(kind: .image, name: "again.png", data: picture)])
+        first.flushQueue(wait: true)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("support/attachments"))
+        first.queueAdd("another task")
+        first.flushQueue(wait: true)
+        let second = try transport()
+        XCTAssertEqual(second.queue.tasks.first?.attachments?.first?.data, picture)
     }
 
     func testFinishedTasksBeyondTheNewestTwoHundredMoveToTheHistoryFile() throws {

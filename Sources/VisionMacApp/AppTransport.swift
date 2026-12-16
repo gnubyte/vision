@@ -753,7 +753,12 @@ public final class AppTransport {
             guard var list = task.attachments, !list.isEmpty else { return task }
             for index in list.indices where keptAttachmentName(list[index].data) == nil {
                 let key = keptKey(task, index, list[index])
-                guard let name = keptNames.get(key) ?? store.save(list[index])?.lastPathComponent else { continue }
+                // A name worked out before counts only while its file is still there (a stat, not a hash): the
+                // attachments folder cleared while the app runs would otherwise leave the queue pointing at nothing.
+                let cached = keptNames.get(key).flatMap { name in
+                    FileManager.default.fileExists(atPath: store.root.appendingPathComponent(name).path) ? name : nil
+                }
+                guard let name = cached ?? store.save(list[index])?.lastPathComponent else { continue }
                 keptNames.set(key, name)
                 list[index].data = keptAttachmentMarker + Data(name.utf8)
             }
@@ -3452,7 +3457,8 @@ public final class AppTransport {
             throw error
         }
         vm.retry = nil
-        transcripts[sessionID] = result.messages
+        // (Not for a chat deleted while its run finished: nothing would ever free it.)
+        if sessions.contains(where: { $0.id == sessionID }) { transcripts[sessionID] = result.messages }
         vm.lastUsage = result.usage
         // A mask report still waiting for an answer to sit on goes on the turn's last answer.
         if let pending = vm.pendingMask, let answer = vm.currentAnswerID {
@@ -3934,8 +3940,9 @@ public final class AppTransport {
         let reader: @Sendable (String) async -> ChatTranscript? = { [weak self] id in
             let source = await MainActor.run { () -> (title: String, entries: [ChatEntry]?, rows: [LogItemRow]?, file: URL)? in
                 guard let self, let vm = self.sessions.first(where: { $0.id == id }) else { return nil }
-                if vm.loaded { return (vm.title, vm.entries, nil, self.log.storedFile(id).url) }
-                return (vm.title, nil, self.log.itemsInMemory(id), self.log.storedFile(id).url)
+                // (Just where the file is: `storedFile` also adds up the chat's blobs, a stat each, on the main thread.)
+                if vm.loaded { return (vm.title, vm.entries, nil, self.log.storedURL(id)) }
+                return (vm.title, nil, self.log.itemsInMemory(id), self.log.storedURL(id))
             }
             guard let source else { return nil }
             let entries = source.entries

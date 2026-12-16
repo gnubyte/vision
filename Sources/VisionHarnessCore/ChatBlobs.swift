@@ -18,6 +18,24 @@ public enum ChatBlobs {
     /// What a row shows when its blob is gone (deleted by hand, a partial backup): a short note, never a failure.
     public static let unavailableNote = "(This output is no longer available: its stored copy is missing.)"
 
+    /// The note a row shows in place of blob `ref` it couldn't read. The blob's name rides along at its end, so the
+    /// next write of the chat stores the reference again rather than the note: a blob that was only unreadable for a
+    /// moment (out of file descriptors, a permission glitch) is back at the next load instead of being swept away.
+    /// The note goes through the timeline, the model's transcript and a resync's rebuilt rows as plain text, which
+    /// is why the name is in the text and not beside it.
+    public static func unavailable(_ ref: String) -> String {
+        isValidRef(ref) ? "\(unavailableNote) [\(ref)]" : unavailableNote
+    }
+
+    /// The blob a row's text says couldn't be read (`unavailable(_:)`), if that is what the text is.
+    public static func unavailableRef(_ text: String) -> String? {
+        let tail = 67   // " [" + 64 hex digits + "]"
+        guard text.utf8.count == unavailableNote.utf8.count + tail, text.hasPrefix(unavailableNote + " ["),
+              text.hasSuffix("]") else { return nil }
+        let ref = String(text.dropFirst(unavailableNote.count + 2).dropLast())
+        return isValidRef(ref) ? ref : nil
+    }
+
     /// The folder a chat file's blobs live in: `<id>.json` → `<id>.blobs`.
     public static func directory(forChatFile file: URL) -> URL {
         file.deletingPathExtension().appendingPathExtension("blobs")

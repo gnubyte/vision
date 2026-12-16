@@ -143,11 +143,11 @@ private struct StoredItem: Codable {
     }
 
     /// The row, its output read back from its blob when it has one (`blobs` is the chat's blob folder). A blob that
-    /// is gone leaves a short note in its place.
+    /// can't be read leaves a short note in its place, naming the blob so later writes keep pointing at it.
     func row(sessionID: String, blobs: URL) -> LogItemRow {
         var output = output
         if output == nil, let outputBlob {
-            output = ChatBlobs.read(outputBlob, in: blobs) ?? ChatBlobs.unavailableNote
+            output = ChatBlobs.read(outputBlob, in: blobs) ?? ChatBlobs.unavailable(outputBlob)
         }
         return LogItemRow(sessionID: sessionID, seq: seq, kind: kind, text: text, toolName: toolName,
                           argSummary: argSummary, output: output, isError: isError, at: at ?? TranscriptStamp.unknown,
@@ -388,6 +388,9 @@ public final class ConversationLog {
     public func itemsInMemory(_ id: String) -> [LogItemRow]? {
         items[id] ?? unwritten[id]?.items
     }
+
+    /// Where the chat's file is (or will be), without looking at the disk.
+    public func storedURL(_ id: String) -> URL { fileURL(id) }
 
     /// Where the chat's file is, and roughly how much there is to read to load it (0 when there is none): the file
     /// and the output kept beside it.
@@ -656,7 +659,15 @@ public final class ConversationLog {
             var known = slots.knownBlobs(id)
             var blobBytes = 0
             for index in stored.indices {
-                guard let output = stored[index].output, ChatBlobs.belongsInBlob(output) else { continue }
+                guard let output = stored[index].output else { continue }
+                // The note left for a blob that couldn't be read: the row goes on naming the blob (and the sweep below
+                // keeps it), so the output comes back once the blob reads again.
+                if let ref = ChatBlobs.unavailableRef(output) {
+                    stored[index].output = nil
+                    stored[index].outputBlob = ref
+                    continue
+                }
+                guard ChatBlobs.belongsInBlob(output) else { continue }
                 let ref = ChatBlobs.ref(for: output)
                 if !known.contains(ref) {
                     blobBytes += try ChatBlobs.write(output, ref: ref, in: blobs)
