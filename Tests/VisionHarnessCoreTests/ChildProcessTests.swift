@@ -148,6 +148,32 @@ final class ChildProcessTests: XCTestCase {
         XCTAssertGreaterThan(diff.output.utf8.count, 300_000)
     }
 
+    func testACommitRunsToTheEndEvenWhenCancelled() async throws {
+        // A commit (or rebase, or merge) stopped part-way leaves the checkout broken: Stop waits for it instead.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("vision-git-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let run = GitSync.processRunner()
+        let initialized = await run(dir.path, ["init", "-q"], 15)
+        XCTAssertEqual(initialized.code, 0, initialized.output)
+        try "x\n".write(to: dir.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        // A slow pre-commit hook: the commit is still running when the cancel lands.
+        let hook = dir.appendingPathComponent(".git/hooks/pre-commit")
+        try "#!/bin/sh\nsleep 1\n".write(to: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+        _ = await run(dir.path, ["add", "-A"], 15)
+        let call = Task {
+            await run(dir.path, ["-c", "user.name=Vision Tests", "-c", "user.email=tests@example.invalid",
+                                 "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one"], 15)
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        call.cancel()
+        let result = await call.value
+        XCTAssertEqual(result.code, 0, result.output)
+        let log = await run(dir.path, ["log", "--oneline"], 15)
+        XCTAssertTrue(log.output.contains("one"), log.output)
+    }
+
     func testTheGitRunnerStopsWhenCancelled() async {
         // `git -c alias` running a shell command that never ends stands in for a hung fetch or hook.
         let marker = "vision-git-cancel-\(UUID().uuidString.prefix(8))"

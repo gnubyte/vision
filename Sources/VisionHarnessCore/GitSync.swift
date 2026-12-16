@@ -29,6 +29,8 @@ public struct GitSyncReport: Sendable, Equatable {
         case divergedRebased
         case needsAttention(String)
         case failed(String)
+        /// The turn was stopped while the sync ran: nothing to report.
+        case cancelled
     }
 
     public let outcome: Outcome
@@ -37,7 +39,7 @@ public struct GitSyncReport: Sendable, Equatable {
     /// The notice to post into the chat (nil = nothing worth saying).
     public var notice: String? {
         switch outcome {
-        case .notARepository, .noRemote, .upToDate: return nil
+        case .notARepository, .noRemote, .upToDate, .cancelled: return nil
         case .pulled(let n): return "🔄 Git sync: pulled \(n) new commit\(n == 1 ? "" : "s") from origin into “\(branch ?? "?")”."
         case .pushed(let n): return "🔄 Git sync: pushed \(n) local commit\(n == 1 ? "" : "s") on “\(branch ?? "?")” to origin."
         case .divergedRebased: return "🔄 Git sync: “\(branch ?? "?")” had diverged from origin — rebased it on top and pushed."
@@ -85,8 +87,18 @@ public struct GitSync: Sendable {
 
     // MARK: The check
 
-    /// Fetch and reconcile the branch `workspace` has checked out.
+    /// Fetch and reconcile the branch `workspace` has checked out. Stopping the
+    /// turn part-way ends the check quietly: the git call that was stopped
+    /// failing is not news, and nothing new is started that changes the branch.
     public func check(workspace: URL) async -> GitSyncReport {
+        let report = await reconcile(workspace: workspace)
+        if Task.isCancelled, case .failed = report.outcome {
+            return GitSyncReport(outcome: .cancelled, branch: report.branch)
+        }
+        return report
+    }
+
+    private func reconcile(workspace: URL) async -> GitSyncReport {
         let cwd = workspace.path
         guard await isRepo(cwd) else { return GitSyncReport(outcome: .notARepository) }
         let remotes = await local(cwd, ["remote"])
@@ -127,6 +139,8 @@ public struct GitSync: Sendable {
         if behind == 0 && ahead == 0 {
             return GitSyncReport(outcome: .upToDate, branch: branch)
         }
+        // Stopped: the reads may have been cut short, so don't act on them.
+        if Task.isCancelled { return GitSyncReport(outcome: .cancelled, branch: branch) }
 
         if behind > 0 && ahead > 0 {
             // Diverged. Rebase only a clean tree; abort on any conflict.
@@ -260,20 +274,64 @@ extension GitSync {
             if !FileManager.default.isExecutableFile(atPath: git) {
                 git = "/opt/homebrew/bin/git"
             }
-            let result = await ChildProcess.run(git, args, timeout: timeout,
-                                                currentDirectory: URL(fileURLWithPath: cwd),
+            let directory = URL(fileURLWithPath: cwd)
+            let result: ChildProcessResult
+            if changesTheRepository(args) {
+                // Run to the end (or the timeout) even when the caller is
+                // cancelled: a rebase, merge or commit killed part-way leaves
+                // the checkout broken, and the cleanup after it (rebase
+                // --abort) would never start in a cancelled task.
+                result = await Task {
+                    await ChildProcess.run(git, args, timeout: timeout, currentDirectory: directory,
+                                           mergeError: true, outputCap: maxOutput)
+                }.value
+            } else {
+                result = await ChildProcess.run(git, args, timeout: timeout, currentDirectory: directory,
                                                 mergeError: true, outputCap: maxOutput)
+            }
             if let launchError = result.launchError {
                 return (127, launchError)
             }
             if result.cancelled {
-                return (130, "git \(args.first ?? "") was cancelled")
+                return (130, "git \(subcommand(args) ?? "") was cancelled")
             }
             if result.timedOut {
-                return (124, "git \(args.first ?? "") timed out after \(Int(timeout))s")
+                return (124, "git \(subcommand(args) ?? "") timed out after \(Int(timeout))s")
             }
             return (result.status, String(decoding: result.output, as: UTF8.self))
         }
         return runner
+    }
+
+    /// Subcommands that change the repository as they go. Reads (status, diff,
+    /// log, rev-parse) and fetch/push (whose ref updates land whole or not at
+    /// all) are safe to stop at any point; these are not.
+    static let repositoryChangingCommands: Set<String> = [
+        "add", "am", "apply", "branch", "checkout", "cherry-pick", "clean", "commit", "merge", "mv", "pull",
+        "rebase", "reset", "restore", "revert", "rm", "stash", "switch", "tag", "worktree",
+    ]
+
+    /// Whether `args` (as given to git, global options first) runs one of
+    /// `repositoryChangingCommands`.
+    static func changesTheRepository(_ args: [String]) -> Bool {
+        subcommand(args).map { repositoryChangingCommands.contains($0) } ?? false
+    }
+
+    /// The subcommand in `args`, past git's global options (`-c name=value`).
+    static func subcommand(_ args: [String]) -> String? {
+        var index = 0
+        while index < args.count {
+            let arg = args[index]
+            if arg == "-c" || arg == "-C" || arg == "--git-dir" || arg == "--work-tree" {
+                index += 2  // the option and its value
+                continue
+            }
+            if arg.hasPrefix("-") {
+                index += 1
+                continue
+            }
+            return arg
+        }
+        return nil
     }
 }
