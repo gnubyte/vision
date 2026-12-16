@@ -65,9 +65,26 @@ final class GuardianChatStreamTests: XCTestCase {
 
     func testAReplyCutOffBeforeDoneIsAnErrorNotAnAnswer() async {
         let result = await run("event: delta\ndata: {\"text\":\"Half an ans\"}\n\n")
-        guard case LLMError.sse(let why)? = result.error else {
+        guard let error = result.error as? LLMError else {
             return XCTFail("a stream that closed without done must not be kept as the whole reply: \(String(describing: result.error))")
         }
-        XCTAssertTrue(why.contains("cut off"), why)
+        XCTAssertTrue(error.errorDescription?.contains("cut off") ?? false, "\(error)")
+    }
+
+    func testAReplyCutOffAfterGuardianTookTheMessageIsNotSentAgain() async {
+        // Guardian has the message (and may be running its tools on it): a retry would post it a second time, and
+        // keep doing so for as long as something between here and Guardian cuts long replies off.
+        let result = await run("event: accepted\ndata: {\"chatId\":\"chat-1\"}\n\nevent: delta\ndata: {\"text\":\"Half an ans\"}\n\n")
+        let error = try? XCTUnwrap(result.error)
+        XCTAssertNotNil(error)
+        XCTAssertEqual(error.map { RequestRetry.disposition(for: $0) }, .fail, "not retried: that would re-post the message")
+        XCTAssertTrue((error as? LLMError)?.errorDescription?.contains("cut off") ?? false)
+        XCTAssertEqual(result.text, "Half an ans", "what arrived is still shown")
+    }
+
+    func testAStreamThatClosedBeforeAnythingArrivedIsRetried() async {
+        let result = await run("")
+        let error = try? XCTUnwrap(result.error)
+        XCTAssertEqual(error.map { RequestRetry.disposition(for: $0) }, .untilAvailable)
     }
 }

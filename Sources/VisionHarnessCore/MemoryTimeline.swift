@@ -93,12 +93,13 @@ extension HarnessMemory {
 
     /// The records, before they are changed and written back. A file that is there but doesn't decode (written by a
     /// newer build, or damaged) is moved aside first: writing back only the new record would lose every earlier
-    /// line's date and chat for good.
-    func readTimelineRecordsForChange() -> [MemoryTimelineRecord] {
-        guard let data = try? Data(contentsOf: timelineFile) else { return [] }
+    /// line's date and chat for good. Nil when such a file couldn't be moved aside: then it mustn't be written.
+    func readTimelineRecordsForChange() -> [MemoryTimelineRecord]? {
+        guard let data = try? Data(contentsOf: timelineFile) else {
+            return FileManager.default.fileExists(atPath: timelineFile.path) ? nil : []
+        }
         if let records = try? Self.recordDecoder.decode([MemoryTimelineRecord].self, from: data) { return records }
-        Self.setAside(timelineFile)
-        return []
+        return Self.setAside(timelineFile) == nil ? nil : []
     }
 
     func writeTimelineRecords(_ records: [MemoryTimelineRecord]) {
@@ -113,7 +114,7 @@ extension HarnessMemory {
 
     /// Note when (and from which chat) a line was saved. The caller holds `timelineLock`.
     func appendTimelineRecord(file: URL, line: String, at date: Date, source: MemorySource?) {
-        var records = readTimelineRecordsForChange()
+        guard var records = readTimelineRecordsForChange() else { return }
         records.append(MemoryTimelineRecord(file: file.lastPathComponent, line: line, at: date, source: source))
         writeTimelineRecords(records)
     }
@@ -237,8 +238,8 @@ extension HarnessMemory {
         } catch {
             return false
         }
-        var records = readTimelineRecordsForChange()
-        if let match = records.firstIndex(where: { $0.file == entry.fileName && $0.line == entry.rawLine }) {
+        if var records = readTimelineRecordsForChange(),
+           let match = records.firstIndex(where: { $0.file == entry.fileName && $0.line == entry.rawLine }) {
             if let replacement { records[match].line = replacement } else { records.remove(at: match) }
             writeTimelineRecords(records)
         }

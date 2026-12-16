@@ -51,6 +51,18 @@ final class SessionProgressTests: XCTestCase {
         XCTAssertNil(vm.quietFor(now: later))
     }
 
+    func testAChatWaitingForAModelSlotIsNotCalledQuiet() {
+        let vm = SessionVM(id: "c", title: "Chat", cwd: nil)
+        vm.running = true
+        vm.noteProgress(at: start)
+        // Twenty chats on a server that takes two requests at a time: most of them wait their turn, for minutes.
+        vm.activity = SessionVM.modelSlotActivityPrefix + " (3 ahead)…"
+        XCTAssertNil(vm.quietFor(now: start.addingTimeInterval(300), threshold: SessionVM.inactiveAfter),
+                     "waiting in line for the server isn't the model going quiet")
+        vm.activity = nil
+        XCTAssertNotNil(vm.quietFor(now: start.addingTimeInterval(300), threshold: SessionVM.inactiveAfter))
+    }
+
     func testActiveAgentsMarksAChatQuietForAMinute() {
         let vm = SessionVM(id: "c", title: "Chat", cwd: nil)
         vm.running = true
@@ -103,6 +115,9 @@ final class IdleWaitersTests: XCTestCase {
         cancelled.cancel()
         await cancelled.value
         try await waitUntil { waiters.isEmpty }
+
+        // A wait that ended takes its timeout with it (it used to sleep on for the full 30 s, one per wake-up).
+        try await waitUntil { waiters.timers == 0 }
 
         let started = Date()
         await waiters.wait(for: "c", timeout: 0.05)
@@ -283,6 +298,20 @@ final class SessionHealthHostTests: XCTestCase {
         XCTAssertEqual(stateMentioning(vm.id), [], "every per-chat entry goes with the chat")
     }
 
+    func testAChatDeletedMidTurnLeavesNothingBehind() async throws {
+        FakeModelServer.reset { _, _ in .slow(0.4, "Done.") }
+        let vm = transport.newSession(cwd: nil)
+        transport.send("hello", sessionID: vm.id)
+        try await waitUntil("the request at the model") { !FakeModelServer.seen.isEmpty }
+        XCTAssertTrue(vm.running)
+        transport.deleteSession(vm.id)
+        // What the cancelled turn does on its way out (its defer, salvage, naming, steering) mustn't put any of it back.
+        try await waitUntil("the turn to end") { !vm.running }
+        try await Task.sleep(nanoseconds: 600_000_000)
+        AppTransport.waitForDraftWrites()
+        XCTAssertEqual(stateMentioning(vm.id), [], "a chat deleted while it worked leaves nothing behind either")
+    }
+
     func testAnArchivedChatLeavesNothingBehindEither() async throws {
         let vm = transport.newSession(cwd: nil)
         try await ask("hello", in: vm)
@@ -357,6 +386,28 @@ final class SessionHealthHostTests: XCTestCase {
         for old in made.prefix(extra) { XCTAssertFalse(left.contains { $0 === old }, "the oldest runs go to the archive") }
         XCTAssertTrue(left.contains { $0 === other })
         XCTAssertTrue(transport.archive.chats.contains { $0.id == made[0].id }, "where they can be brought back")
+        await transport.archive.pendingWrite?.value
+    }
+
+    func testALongBacklogOfRunsIsArchivedAFewAtATime() async {
+        // An app that ran an automation every 15 minutes for weeks before this cap existed: the first run after the
+        // update mustn't archive (and read from disk) hundreds of chats in one go on the main thread.
+        let backlog = 40
+        var made: [SessionVM] = []
+        for i in 0..<(AppTransport.automationRunsKept + backlog) {
+            let vm = transport.newSession(cwd: nil, select: false)
+            transport.renameSession(vm.id, to: "⏰ Digest", source: .fixed)
+            vm.updatedAt = Date(timeIntervalSince1970: 1_000_000 + Double(i))
+            made.append(vm)
+        }
+        transport.archiveOldAutomationRuns(named: "Digest")
+        let left = transport.sessions.filter { $0.title == "⏰ Digest" }
+        XCTAssertEqual(left.count, AppTransport.automationRunsKept + backlog - AppTransport.automationRunsArchivedPerRun)
+        XCTAssertFalse(left.contains { $0 === made[0] }, "the oldest go first")
+        XCTAssertTrue(left.contains { $0 === made.last! })
+        // Each later run takes a few more, so the backlog drains.
+        for _ in 0..<20 { transport.archiveOldAutomationRuns(named: "Digest") }
+        XCTAssertEqual(transport.sessions.filter { $0.title == "⏰ Digest" }.count, AppTransport.automationRunsKept)
         await transport.archive.pendingWrite?.value
     }
 

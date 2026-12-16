@@ -59,13 +59,22 @@ final class ProgressClock {
 /// cancelled, and after its timeout, so a missed wake-up can only delay it.
 @MainActor
 final class IdleWaiters {
-    private var waiters: [String: [UUID: CheckedContinuation<Void, Never>]] = [:]
+    private struct Waiter {
+        let continuation: CheckedContinuation<Void, Never>
+        /// Ends the wait after its timeout; cancelled when the wait ends another way, so a chat woken often doesn't
+        /// leave a sleeping task behind for every wait.
+        var timer: Task<Void, Never>?
+    }
+
+    private var waiters: [String: [UUID: Waiter]] = [:]
 
     var isEmpty: Bool { waiters.isEmpty }
     /// The chats something is waiting on.
     var waitingIDs: [String] { Array(waiters.keys) }
     /// How many waits are open, for tests.
     var count: Int { waiters.values.reduce(0) { $0 + $1.count } }
+    /// How many timeout tasks are still alive, for tests.
+    private(set) var timers = 0
 
     /// Wait until `resumeAll(id)`, cancellation, or `timeout` seconds, whichever comes first.
     func wait(for id: String, timeout: TimeInterval) async {
@@ -76,11 +85,15 @@ final class IdleWaiters {
                     continuation.resume()
                     return
                 }
-                waiters[id, default: [:]][token] = continuation
-                Task { @MainActor [weak self] in
+                waiters[id, default: [:]][token] = Waiter(continuation: continuation, timer: nil)
+                let timer = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: UInt64(max(0.01, timeout) * 1_000_000_000))
-                    self?.resume(id, token)
+                    guard let self else { return }
+                    self.timers -= 1
+                    if !Task.isCancelled { self.resume(id, token) }
                 }
+                timers += 1
+                waiters[id]?[token]?.timer = timer
             }
         } onCancel: {
             Task { @MainActor [weak self] in self?.resume(id, token) }
@@ -90,13 +103,17 @@ final class IdleWaiters {
     /// Wake every wait for `id`.
     func resumeAll(_ id: String) {
         guard let list = waiters.removeValue(forKey: id) else { return }
-        for continuation in list.values { continuation.resume() }
+        for waiter in list.values {
+            waiter.timer?.cancel()
+            waiter.continuation.resume()
+        }
     }
 
     private func resume(_ id: String, _ token: UUID) {
-        guard let continuation = waiters[id]?.removeValue(forKey: token) else { return }
+        guard let waiter = waiters[id]?.removeValue(forKey: token) else { return }
         if waiters[id]?.isEmpty == true { waiters[id] = nil }
-        continuation.resume()
+        waiter.timer?.cancel()
+        waiter.continuation.resume()
     }
 }
 

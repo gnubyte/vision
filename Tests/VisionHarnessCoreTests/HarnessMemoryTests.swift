@@ -107,4 +107,20 @@ final class HarnessMemoryTests: XCTestCase {
         let fresh = try String(contentsOf: memory.memoryFile, encoding: .utf8)
         XCTAssertTrue(fresh.contains("Deploys on Fridays."))
     }
+
+    func testTwoUnreadableFilesInTheSameSecondAreBothKept() throws {
+        let memory = makeMemory()
+        let first = Data([0xFF, 0xFE, 0x01])
+        let second = Data([0xFF, 0xFE, 0x02])
+        try first.write(to: memory.memoryFile)
+        memory.append("One.", durable: true)
+        try second.write(to: memory.memoryFile)
+        memory.append("Two.", durable: true)
+
+        let asides = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+            .filter { $0.hasPrefix("MEMORY.unreadable-") }
+            .map { try Data(contentsOf: dir.appendingPathComponent($0)) }
+        XCTAssertEqual(Set(asides), [first, second], "the second isn't written over because the first took its name")
+    }
 }
+

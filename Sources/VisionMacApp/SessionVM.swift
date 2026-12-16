@@ -222,10 +222,13 @@ public final class SessionVM: Identifiable {
 
     /// How long the chat's model has been quiet, when that's worth saying: a turn is running, nothing has arrived
     /// for at least `threshold` seconds, and nothing else explains the silence — no tool running (its own line
-    /// says what is happening), no retry (it has a countdown), no question waiting for the user, not stopping.
-    /// A silent stream looked exactly like a working one; this is what tells them apart.
+    /// says what is happening), no retry (it has a countdown), no question waiting for the user, not stopping, not
+    /// waiting in line for a model server's free slot (with many chats on one server that is most of them, often
+    /// for minutes, and its status line already says so). A silent stream looked exactly like a working one; this
+    /// is what tells them apart.
     public func quietFor(now: Date, threshold: TimeInterval = SessionVM.quietAfter) -> TimeInterval? {
         guard running, !stopping, retry == nil, runningToolName == nil, pendingGates.isEmpty,
+              !(activity?.hasPrefix(Self.modelSlotActivityPrefix) ?? false),
               let last = lastProgressAt else { return nil }
         let quiet = now.timeIntervalSince(last)
         return quiet >= threshold ? quiet : nil
@@ -235,6 +238,8 @@ public final class SessionVM: Identifiable {
     public static let quietAfter: TimeInterval = 30
     /// After this many, Active Agents says the chat has shown no activity.
     public static let inactiveAfter: TimeInterval = 60
+    /// How the status line starts while the turn waits for a free slot on its model server (`AppTransport.apply`).
+    public static let modelSlotActivityPrefix = "Waiting for a free model slot"
     public var stopping: Bool = false
     /// The running turn takes messages while it works (an ordinary turn or a `/goal`; not a queue task or a
     /// compaction): Return in the composer sends into it.

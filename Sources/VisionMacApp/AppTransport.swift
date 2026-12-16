@@ -3612,7 +3612,7 @@ public final class AppTransport {
         case .waitingForModelSlot(let ahead):
             // The route's server is out of request slots (its `maxParallelRequests`): say so in the status line,
             // so a queued chat doesn't look hung, and clear it when the request goes out.
-            let prefix = "Waiting for a free model slot"
+            let prefix = SessionVM.modelSlotActivityPrefix
             if let ahead {
                 vm.activity = ahead == 0 ? "\(prefix) (next in line)…" : "\(prefix) (\(ahead) ahead)…"
             } else if vm.activity?.hasPrefix(prefix) == true {
@@ -4256,17 +4256,22 @@ public final class AppTransport {
     /// How many of one automation's run chats stay in the sidebar; older ones go to the archive (where they can be
     /// searched and brought back). An automation every 15 minutes made about a hundred chats a day.
     static let automationRunsKept = 20
+    /// At most this many go to the archive per run, oldest first. Archiving reads each chat from disk on the main
+    /// thread, and an app that ran an automation for weeks before the cap existed has hundreds waiting: they drain
+    /// a few per run instead of freezing the window on the first one.
+    static let automationRunsArchivedPerRun = 5
 
-    /// Archive the runs of the automation called `name` beyond the newest `automationRunsKept`. A run is a chat the
-    /// automation named (`⏰ <name>`, a fixed title the user hasn't changed); one that is working, waiting on the
-    /// user, or open on screen stays.
+    /// Archive the runs of the automation called `name` beyond the newest `automationRunsKept` (a few at a time,
+    /// see `automationRunsArchivedPerRun`). A run is a chat the automation named (`⏰ <name>`, a fixed title the user
+    /// hasn't changed); one that is working, waiting on the user, or open on screen stays.
     func archiveOldAutomationRuns(named name: String) {
         let title = "⏰ \(name)"
         let runs = sessions.filter { $0.title == title && $0.titleSource == .fixed }
             .sorted { $0.updatedAt > $1.updatedAt }
         guard runs.count > Self.automationRunsKept else { return }
-        for vm in runs.dropFirst(Self.automationRunsKept)
-        where vm.id != selectedID && isIdleForEviction(vm) {
+        let oldestFirst = runs.dropFirst(Self.automationRunsKept).reversed()
+            .filter { $0.id != selectedID && isIdleForEviction($0) }
+        for vm in oldestFirst.prefix(Self.automationRunsArchivedPerRun) {
             archiveSession(vm.id, reason: "An older run of the automation “\(name)” (the newest \(Self.automationRunsKept) stay in the sidebar).")
         }
     }

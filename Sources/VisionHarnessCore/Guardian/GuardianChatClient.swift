@@ -122,11 +122,17 @@ public final class GuardianChatClient: ProviderClient, @unchecked Sendable {
                     }
                     var usage: LLMUsage?
                     var sawDone = false
+                    // Guardian took the message (or has started answering it): from here a retry would post it again.
+                    var taken = false
                     for try await event in client.sendChatMessage(chatID: chat, content: text, attachmentIDs: attachmentIDs) {
                         switch event {
-                        case .accepted: break
-                        case .text(let delta): continuation.yield(.text(delta))
-                        case .toolCall(let name): continuation.yield(.reasoning("Guardian is using \(name)…\n"))
+                        case .accepted: taken = true
+                        case .text(let delta):
+                            taken = true
+                            continuation.yield(.text(delta))
+                        case .toolCall(let name):
+                            taken = true
+                            continuation.yield(.reasoning("Guardian is using \(name)…\n"))
                         case .done(let tokensIn, let tokensOut):
                             sawDone = true
                             if let tokensIn, let tokensOut {
@@ -137,8 +143,17 @@ public final class GuardianChatClient: ProviderClient, @unchecked Sendable {
                     }
                     // A stream that closed without Guardian saying the turn is done (a server restarting, a proxy
                     // dropping an idle response) ended partway through the reply: half an answer is never kept as the
-                    // whole one.
-                    guard sawDone else { throw LLMError.sse("Guardian's reply was cut off") }
+                    // whole one. Once Guardian has the message it isn't retried, though: there is no way to pick the
+                    // reply up again, a retry would post the message a second time (and run a person's tools on it
+                    // again), and a proxy that cuts every long reply off would make that endless. What arrived stays
+                    // on screen with the reason. Nothing arrived at all: the message likely never got there, so the
+                    // ordinary retry sends it.
+                    guard sawDone else {
+                        guard taken else { throw LLMError.sse("Guardian's reply was cut off") }
+                        throw LLMError.rejected(status: 200,
+                                                message: "Guardian's reply was cut off before it finished (the connection closed). What arrived is shown; send the message again for the rest.",
+                                                body: "reply cut off", permanent: true)
+                    }
                     openChat = nil
                     continuation.yield(.done(calls: [], finish: "stop", usage: usage))
                     continuation.finish()
