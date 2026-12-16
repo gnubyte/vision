@@ -13,7 +13,15 @@ import Darwin
 /// the chat's folder), each preceded by a little streamed text, then a streamed answer at `tokensPerSecond`.
 /// Faults are injected per request: HTTP 429 / 500, a connection dropped mid-stream, a 90 s stall mid-stream,
 /// a 200 KB answer, a tool that prints 200 KB.
+///
+/// The `.pty` script drives the background-process tools instead: each turn starts a program with process_start
+/// (most of them exit on their own: `sleep 2; echo done`, a short build-like loop, a command that fails at once), then
+/// reads it with process_read or ends it with process_stop, and the first turn of every fifth chat starts one that is
+/// left running. Every program that exits by itself is a pty whose child went away under it, the case that once left a
+/// read source spinning a core and kept the pty and its descriptor for the rest of the app's life.
 final class SoakModelServer: @unchecked Sendable {
+    enum Script: Sendable { case mixed, pty }
+
     struct Faults: Sendable {
         var rate429 = 0.015
         var rate500 = 0.01
@@ -43,6 +51,11 @@ final class SoakModelServer: @unchecked Sendable {
         var injectedStalls = 0
         var bigTexts = 0
         var bigToolOutputs = 0
+        /// `.pty` script: process_start calls sent, of them how many start a program that is meant to keep running.
+        var processStarts = 0
+        var processLeftRunning = 0
+        var processReads = 0
+        var processStops = 0
         var largestRequestBytes = 0
         var lastRequestBytes = 0
         var bytesOut = 0
@@ -52,6 +65,7 @@ final class SoakModelServer: @unchecked Sendable {
     }
 
     let faults: Faults
+    let script: Script
     /// Answer speed per stream; 0 = as fast as the socket takes it.
     let tokensPerSecond: Double
     /// The context window `/v1/models` reports.
@@ -66,8 +80,9 @@ final class SoakModelServer: @unchecked Sendable {
 
     var stats: Stats { lock.withLock { _stats } }
 
-    init(faults: Faults = Faults(), tokensPerSecond: Double = 150, contextWindow: Int = 64_000) {
+    init(faults: Faults = Faults(), script: Script = .mixed, tokensPerSecond: Double = 150, contextWindow: Int = 64_000) {
         self.faults = faults
+        self.script = script
         self.tokensPerSecond = tokensPerSecond
         self.contextWindow = contextWindow
     }
@@ -241,6 +256,8 @@ final class SoakModelServer: @unchecked Sendable {
         var lastUser = ""
         var roundsThisTurn = 0
         var workspace: String?
+        /// The newest background process this turn started ("Started p12 (pid …)" in a tool result).
+        var startedProcess: String?
     }
 
     private func look(at body: Data) -> Seen {
@@ -256,7 +273,13 @@ final class SoakModelServer: @unchecked Sendable {
             } else if let parts = content as? [[String: Any]] {
                 seen.lastUser = parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
             }
-            seen.roundsThisTurn = messages[(lastUserIndex + 1)...].filter { ($0["role"] as? String) == "assistant" }.count
+            let thisTurn = messages[(lastUserIndex + 1)...]
+            seen.roundsThisTurn = thisTurn.filter { ($0["role"] as? String) == "assistant" }.count
+            for message in thisTurn where (message["role"] as? String) == "tool" {
+                guard let text = message["content"] as? String,
+                      let range = text.range(of: #"Started (p[0-9]+)"#, options: .regularExpression) else { continue }
+                seen.startedProcess = String(text[range].dropFirst("Started ".count))
+            }
         }
         return seen
     }
@@ -306,6 +329,50 @@ final class SoakModelServer: @unchecked Sendable {
         }
     }
 
+    /// `.pty` script: the tool calls of one turn, in order. The id a read or stop needs comes from the turn's own
+    /// process_start result; when the start was refused (the chat's limit) they fall back to process_list.
+    private func ptyPlan(_ seen: Seen, seed: UInt64) -> [(name: String, args: [String: Any])] {
+        let chat = Self.number(after: "of chat ", in: seen.lastUser) ?? 0
+        let turn = Self.number(after: "Turn ", in: seen.lastUser) ?? 1
+        let id = seen.startedProcess
+        func read(_ until: String, _ timeout: Int) -> (String, [String: Any]) {
+            guard let id else { return ("process_list", [:]) }
+            return ("process_read", ["id": id, "until": until, "timeout": timeout])
+        }
+        func stop() -> (String, [String: Any]) {
+            guard let id else { return ("process_list", [:]) }
+            return ("process_stop", ["id": id])
+        }
+        if turn == 0, chat % 5 == 0 {
+            // Left running until the end of the run, like a dev server the user asked for.
+            return [("process_start", ["command": "while :; do echo tick; sleep 5; done", "description": "watcher"]),
+                    ("process_list", [:])]
+        }
+        switch seed % 5 {
+        case 0:
+            return [("process_start", ["command": "sleep 2; echo done", "description": "short job"]), read("done", 10)]
+        case 1:
+            let build = #"for i in 1 2 3 4 5 6; do echo "[$i/6] compiling module$i.swift"; sleep 0.4; done; echo "build ok""#
+            return [("process_start", ["command": build, "description": "build"]), read("build ok", 15),
+                    ("run_shell_command", ["command": "echo checked && ls", "description": "check"])]
+        case 2:
+            return [("process_start", ["command": "while true; do echo serving; sleep 1; done", "description": "server"]),
+                    read("serving", 5), stop()]
+        case 3:
+            // Exits at once and is never read again: nothing but the pty itself notices it went.
+            return [("process_start", ["command": "echo quick; exit 3", "description": "fails fast"])]
+        default:
+            // Ignores TERM, so process_stop has to follow up with KILL.
+            return [("process_start", ["command": "trap '' TERM; while :; do echo stubborn; sleep 1; done",
+                                       "description": "stubborn"]), stop()]
+        }
+    }
+
+    private static func number(after marker: String, in text: String) -> Int? {
+        guard let range = text.range(of: marker) else { return nil }
+        return Int(text[range.upperBound...].prefix { $0.isNumber })
+    }
+
     private func sseLine(_ object: [String: Any]) -> Data {
         let json = try! JSONSerialization.data(withJSONObject: object)
         return Data("data: ".utf8) + json + Data("\n\n".utf8)
@@ -349,7 +416,8 @@ final class SoakModelServer: @unchecked Sendable {
         guard sendAll(fd, Data(head.utf8)) else { return false }
 
         let turnSeed = Self.fnv(seen.lastUser)
-        let wantedRounds = Int(turnSeed % 5)        // 0…4 tool rounds this turn
+        let plan = script == .pty ? ptyPlan(seen, seed: turnSeed >> 11) : []
+        let wantedRounds = script == .pty ? plan.count : Int(turnSeed % 5)        // 0…4 tool rounds this turn
         let reqSeed = turnSeed &+ UInt64(seen.roundsThisTurn) &* 0x9E3779B97F4A7C15
         let callTools = seen.hasTools && seen.roundsThisTurn < wantedRounds
         var tokens: [String]
@@ -413,9 +481,25 @@ final class SoakModelServer: @unchecked Sendable {
         var tail = Data()
         let promptTokens = body.count / 4
         if callTools {
-            let parallel = (reqSeed >> 40) % 10 == 0   // now and then two calls in one reply
-            var calls: [(String, [String: Any])] = [toolCall(round: seen.roundsThisTurn, seed: reqSeed)]
-            if parallel { calls.append(toolCall(round: seen.roundsThisTurn + 1, seed: reqSeed >> 3)) }
+            var calls: [(String, [String: Any])]
+            if script == .pty {
+                let call = plan[seen.roundsThisTurn]
+                calls = [call]
+                lock.withLock {
+                    switch call.name {
+                    case "process_start":
+                        _stats.processStarts += 1
+                        if (call.args["description"] as? String) == "watcher" { _stats.processLeftRunning += 1 }
+                    case "process_read": _stats.processReads += 1
+                    case "process_stop": _stats.processStops += 1
+                    default: break
+                    }
+                }
+            } else {
+                let parallel = (reqSeed >> 40) % 10 == 0   // now and then two calls in one reply
+                calls = [toolCall(round: seen.roundsThisTurn, seed: reqSeed)]
+                if parallel { calls.append(toolCall(round: seen.roundsThisTurn + 1, seed: reqSeed >> 3)) }
+            }
             for (i, call) in calls.enumerated() {
                 let args = String(decoding: try! JSONSerialization.data(withJSONObject: call.1), as: UTF8.self)
                 let id = "call_\(reqSeed % 1_000_000)_\(i)"

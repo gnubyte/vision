@@ -30,6 +30,31 @@ enum ProcessProbe {
         return got > 0 ? Int(got) / stride : -1
     }
 
+    /// Open descriptors on a pseudo-terminal: pty masters (`/dev/ptmx`) and any slave (`/dev/ttys…`) this process
+    /// holds. Each live background process should account for one master; a program that exited should hold none.
+    static func ptyFDs() -> Int {
+        let pid = getpid()
+        let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard needed > 0 else { return -1 }
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        var buffer = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(needed) / stride + 64)
+        let got = buffer.withUnsafeMutableBytes { raw in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, raw.baseAddress, Int32(raw.count))
+        }
+        guard got > 0 else { return -1 }
+        var count = 0
+        for fd in buffer.prefix(Int(got) / stride) where fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+            var info = vnode_fdinfowithpath()
+            let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+            guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size else { continue }
+            let path = withUnsafeBytes(of: &info.pvip.vip_path) { raw in
+                String(cString: raw.bindMemory(to: CChar.self).baseAddress!)
+            }
+            if path == "/dev/ptmx" || path.hasPrefix("/dev/ttys") { count += 1 }
+        }
+        return count
+    }
+
     static func threads() -> Int {
         var info = proc_taskinfo()
         let r = proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout<proc_taskinfo>.size))

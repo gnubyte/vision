@@ -124,6 +124,9 @@ final class SoakTests: XCTestCase {
         var lastProgress = Date()
         var stuckReported = false
         var longestNoProgress: Double = 0
+        /// Longest stretch without a change in which nothing on screen said why either: no "model quiet" note, no
+        /// retry countdown, no tool running, no slot wait, no question for the user.
+        var longestInvisible: Double = 0
         init(index: Int, vm: SessionVM) { self.index = index; self.vm = vm }
     }
 
@@ -134,12 +137,33 @@ final class SoakTests: XCTestCase {
         return "\(vm.entries.count)|\(textCount)|\(vm.retry?.attempt ?? -1)|\(vm.activity ?? "")|\(vm.pendingGates.count)"
     }
 
+    /// Whether a chat that shows no change says why (what the person looking at it sees).
+    private func explainsSilence(_ vm: SessionVM, now: Date) -> Bool {
+        vm.quietFor(now: now) != nil || vm.retry != nil || vm.runningToolName != nil || vm.stopping
+            || !vm.pendingGates.isEmpty || (vm.activity?.hasPrefix(SessionVM.modelSlotActivityPrefix) ?? false)
+    }
+
     func testSoakConcurrentSessions() async throws {
+        try await runConcurrentSoak(script: .mixed)
+    }
+
+    /// The same 20 chats, driving process_start / process_read / process_stop instead: programs that exit on their own,
+    /// a build-like loop, servers that are stopped (one ignores TERM), and a few left running. Watches the test
+    /// process's CPU, its pty descriptors and its children; after the chats go quiet, a process whose program exited
+    /// must hold no pty and cost no CPU.
+    func testSoakPTYSessions() async throws {
+        try await runConcurrentSoak(script: .pty)
+    }
+
+    private func runConcurrentSoak(script: SoakModelServer.Script) async throws {
+        let pty = script == .pty
+        let tag = pty ? "pty " : ""
         let minutes = Self.number("VISION_SOAK_MINUTES", 12)
         let sessionCount = Int(Self.number("VISION_SOAK_SESSIONS", 20))
         var faults = SoakModelServer.Faults()
         faults.stallSeconds = Self.number("VISION_SOAK_STALL", 90)
-        server = SoakModelServer(faults: faults, tokensPerSecond: Self.number("VISION_SOAK_TPS", 150), contextWindow: 64_000)
+        server = SoakModelServer(faults: faults, script: script, tokensPerSecond: Self.number("VISION_SOAK_TPS", 150),
+                                 contextWindow: 64_000)
         try server.start()
         transport = makeTransport(contextWindow: 64_000)
         let lag = MainLagMonitor()
@@ -171,7 +195,8 @@ final class SoakTests: XCTestCase {
 
         let started = Date()
         let end = started.addingTimeInterval(minutes * 60)
-        say("start sessions=\(sessionCount) minutes=\(minutes) tps=\(server.tokensPerSecond) port=\(server.port) "
+        let ptys0 = ProcessProbe.ptyFDs()
+        say("\(tag)start script=\(script) sessions=\(sessionCount) minutes=\(minutes) tps=\(server.tokensPerSecond) port=\(server.port) "
             + "cpus=\(ProcessInfo.processInfo.activeProcessorCount) ramGB=\(ProcessInfo.processInfo.physicalMemory >> 30)")
 
         // One driver per chat: send a prompt, wait for the turn to end, send the next. Now and then the user
@@ -222,14 +247,17 @@ final class SoakTests: XCTestCase {
 
         // Sampling.
         struct Sample { var t: Double; var mb: Double; var fds: Int; var threads: Int; var kids: Int; var zombies: Int
-                        var lagMax: Double; var turns: Int; var running: Int; var entries: Int; var diskMB: Double
-                        var logMB: Double; var cpu: Double }
+                                var lagMax: Double; var turns: Int; var running: Int; var entries: Int; var diskMB: Double
+                        var logMB: Double; var cpu: Double; var cpuPct: Double; var ptys: Int; var liveProcs: Int
+                        var procs: Int; var logWrittenMB: Double }
         var samples: [Sample] = []
         var stuckEvents: [String] = []
         let disk0 = ProcessProbe.diskBytesWritten()
+        let logWritten0 = transport.log.bytesWritten
         let cpu0 = ProcessProbe.cpuSeconds()
         let interval = 5.0
         var nextSample = started
+        var lastCPU = (t: 0.0, s: 0.0)
         while Date() < end.addingTimeInterval(1) {
             nextSample = nextSample.addingTimeInterval(interval)
             let wait = nextSample.timeIntervalSinceNow
@@ -244,6 +272,7 @@ final class SoakTests: XCTestCase {
                 } else {
                     let idle = now.timeIntervalSince(t.lastProgress)
                     t.longestNoProgress = max(t.longestNoProgress, idle)
+                    if !explainsSilence(t.vm, now: now) { t.longestInvisible = max(t.longestInvisible, idle) }
                     if idle > 120, !t.stuckReported {
                         t.stuckReported = true
                         let event = "stuck chat=\(t.index) idle=\(Int(idle))s activity=\(t.vm.activity ?? "-") "
@@ -255,6 +284,11 @@ final class SoakTests: XCTestCase {
                 }
             }
             let kids = ProcessProbe.children()
+            let elapsed = now.timeIntervalSince(started)
+            let cpuNow = ProcessProbe.cpuSeconds() - cpu0
+            let cpuPct = 100 * (cpuNow - lastCPU.s) / max(0.001, elapsed - lastCPU.t)
+            lastCPU = (elapsed, cpuNow)
+            let processes = ProcessManager.shared.all()
             let s = Sample(t: now.timeIntervalSince(started), mb: ProcessProbe.footprintMB(), fds: ProcessProbe.openFDs(),
                            threads: ProcessProbe.threads(), kids: kids.total, zombies: kids.zombies,
                            lagMax: lag.takeWindowMax(), turns: tracks.map(\.turnsDone).reduce(0, +),
@@ -262,14 +296,37 @@ final class SoakTests: XCTestCase {
                            entries: tracks.map { $0.vm.entries.count }.reduce(0, +),
                            diskMB: Double(ProcessProbe.diskBytesWritten() - disk0) / 1_048_576,
                            logMB: Double(ProcessProbe.folderBytes(logDir)) / 1_048_576,
-                           cpu: ProcessProbe.cpuSeconds() - cpu0)
+                           cpu: cpuNow, cpuPct: cpuPct, ptys: ProcessProbe.ptyFDs(),
+                           liveProcs: processes.filter(\.isRunning).count, procs: processes.count,
+                           logWrittenMB: Double(transport.log.bytesWritten - logWritten0) / 1_048_576)
             samples.append(s)
             let st = server.stats
-            say(String(format: "sample t=%.0fs mem=%.1fMB fds=%d threads=%d children=%d zombies=%d mainLagMax=%.0fms turns=%d running=%d entries=%d diskWrittenMB=%.0f logMB=%.1f cpuS=%.0f streams=%d conns=%d reqKB=%d",
-                       s.t, s.mb, s.fds, s.threads, s.kids, s.zombies, s.lagMax, s.turns, s.running, s.entries,
-                       s.diskMB, s.logMB, s.cpu, st.activeStreams, st.activeConnections, st.lastRequestBytes / 1024))
+            say(String(format: "%@sample t=%.0fs mem=%.1fMB fds=%d threads=%d children=%d zombies=%d mainLagMax=%.0fms turns=%d running=%d entries=%d diskWrittenMB=%.0f logWrittenMB=%.0f logMB=%.1f cpuS=%.0f cpu=%.0f%% ptys=%d procs=%d/%d streams=%d conns=%d reqKB=%d",
+                       tag, s.t, s.mb, s.fds, s.threads, s.kids, s.zombies, s.lagMax, s.turns, s.running, s.entries,
+                       s.diskMB, s.logWrittenMB, s.logMB, s.cpu, s.cpuPct, s.ptys, s.liveProcs, s.procs, st.activeStreams,
+                       st.activeConnections, st.lastRequestBytes / 1024))
         }
         for d in drivers { d.cancel() }
+
+        // PTY script: let every chat finish (Stop in a chat leaves its background processes alone, as it does for
+        // the person), then measure a quiet spell. What is left is the programs left running on purpose and the
+        // exited ones still listed for reading; neither may spin a core, and only the live ones may hold a pty.
+        var quiet: (cpuPct: Double, ptys: Int, live: Int, exited: Int, kids: Int)?
+        if pty {
+            for t in tracks where t.vm.running { transport.stopSession(t.vm.id) }
+            let settleStart = Date()
+            while tracks.contains(where: { $0.vm.running }), Date().timeIntervalSince(settleStart) < 60 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            let cpuA = ProcessProbe.cpuSeconds()
+            let quietStart = Date()
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            let pct = 100 * (ProcessProbe.cpuSeconds() - cpuA) / Date().timeIntervalSince(quietStart)
+            let processes = ProcessManager.shared.all()
+            let live = processes.filter(\.isRunning).count
+            quiet = (pct, ProcessProbe.ptyFDs() - ptys0, live, processes.count - live, ProcessProbe.children().total)
+        }
 
         // Wind down: Stop everything, as quitting would, and see that it all lets go.
         let windStart = Date()
@@ -285,6 +342,7 @@ final class SoakTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 3_000_000_000)
         let kidsAfter = ProcessProbe.children()
         let fdsAfter = ProcessProbe.openFDs()
+        let ptysAfter = ProcessProbe.ptyFDs() - ptys0
         let memAfter = ProcessProbe.footprintMB()
 
         // Relaunch cost: what reading every chat's file back takes (ConversationLog.init runs at launch).
@@ -307,7 +365,7 @@ final class SoakTests: XCTestCase {
         let threadSlope = slope(warm.map { ($0.t / 3600, Double($0.threads)) })
         let allTurnSeconds = tracks.flatMap(\.turnSeconds).sorted()
         func pct(_ p: Double) -> Double { allTurnSeconds.isEmpty ? 0 : allTurnSeconds[min(allTurnSeconds.count - 1, Int(Double(allTurnSeconds.count) * p))] }
-        say("---- summary ----")
+        say("---- \(tag)summary ----")
         say(String(format: "memory start=%.1fMB end=%.1fMB peak=%.1fMB afterStop=%.1fMB slope(after 2min)=%.1fMB/h slope(all)=%.1fMB/h",
                    samples.first?.mb ?? 0, samples.last?.mb ?? 0, samples.map(\.mb).max() ?? 0, memAfter, memSlope, memSlopeAll))
         say(String(format: "fds start=%d end=%d peak=%d afterStop=%d slope=%.1f/h  threads start=%d end=%d peak=%d slope=%.1f/h",
@@ -322,10 +380,21 @@ final class SoakTests: XCTestCase {
                    allTurnSeconds.count, tracks.map { "\($0.turnsDone)" }.joined(separator: ","),
                    tracks.map(\.turnsStopped).reduce(0, +), tracks.map(\.refusedSends).reduce(0, +), pct(0.5), pct(0.95),
                    allTurnSeconds.last ?? 0))
-        say(String(format: "longestNoProgress=%.0fs stuckEvents=%d windDown=%.1fs logFlush=%.2fs gatesAnswered=%d",
-                   tracks.map(\.longestNoProgress).max() ?? 0, stuckEvents.count, windDown, flushSeconds, gatesAnswered))
-        say(String(format: "disk written=%.0fMB (%.1f MB/min) logFolder=%.1fMB cpu=%.0fs (%.0f%% of one core avg)",
-                   samples.last?.diskMB ?? 0, (samples.last?.diskMB ?? 0) / max(1, minutes), samples.last?.logMB ?? 0,
+        say(String(format: "longestNoProgress=%.0fs longestUnexplained=%.0fs stuckEvents=%d windDown=%.1fs logFlush=%.2fs gatesAnswered=%d",
+                   tracks.map(\.longestNoProgress).max() ?? 0, tracks.map(\.longestInvisible).max() ?? 0,
+                   stuckEvents.count, windDown, flushSeconds, gatesAnswered))
+        let cpuWarm = warm.map(\.cpuPct)
+        say(String(format: "cpu%% p50=%.0f max=%.0f (samples after 2 min)  ptys peak=%d end=%d afterStop=%d (above start)  processes live peak=%d listed peak=%d",
+                   cpuWarm.sorted().dropFirst(cpuWarm.count / 2).first ?? 0, cpuWarm.max() ?? 0,
+                   (samples.map(\.ptys).max() ?? 0) - ptys0, (samples.last?.ptys ?? 0) - ptys0, ptysAfter,
+                   samples.map(\.liveProcs).max() ?? 0, samples.map(\.procs).max() ?? 0))
+        if let quiet {
+            say(String(format: "pty quiet spell (chats idle, 10 s): cpu=%.1f%% ptysHeld=%d liveProcesses=%d exitedListed=%d children=%d",
+                       quiet.cpuPct, quiet.ptys, quiet.live, quiet.exited, quiet.kids))
+        }
+        say(String(format: "disk written=%.0fMB (%.1f MB/min) of which chat logs wrote=%.0fMB logFolder=%.1fMB cpu=%.0fs (%.0f%% of one core avg)",
+                   samples.last?.diskMB ?? 0, (samples.last?.diskMB ?? 0) / max(1, minutes), samples.last?.logWrittenMB ?? 0,
+                   samples.last?.logMB ?? 0,
                    samples.last?.cpu ?? 0, 100 * (samples.last?.cpu ?? 0) / max(1, samples.last?.t ?? 1)))
         say(String(format: "reopen ConversationLog(all chats)=%.2fs longestChat entries=%d rows=%d load+replay=%.3fs replayed=%d",
                    reopenSeconds, longest.vm.entries.count, rows.count, loadSeconds, replayed.count))
@@ -333,7 +402,8 @@ final class SoakTests: XCTestCase {
             + "429=\(st.injected429) 500=\(st.injected500) drops=\(st.injectedDrops) stalls=\(st.injectedStalls) "
             + "bigText=\(st.bigTexts) bigTool=\(st.bigToolOutputs) maxConcurrentStreams=\(st.maxActiveStreams) "
             + "maxConns=\(st.maxActiveConnections) connsAccepted=\(st.connectionsAccepted) "
-            + "largestRequestKB=\(st.largestRequestBytes / 1024) outMB=\(st.bytesOut >> 20) clientGone=\(st.clientGoneMidStream) clientGoneSide=\(st.clientGoneSide)")
+            + "largestRequestKB=\(st.largestRequestBytes / 1024) outMB=\(st.bytesOut >> 20) clientGone=\(st.clientGoneMidStream) clientGoneSide=\(st.clientGoneSide) "
+            + "processStarts=\(st.processStarts) leftRunning=\(st.processLeftRunning) processReads=\(st.processReads) processStops=\(st.processStops)")
         for (message, count) in errorCounts.sorted(by: { $0.value > $1.value }) {
             say("error x\(count): \(message)")
         }
@@ -341,10 +411,10 @@ final class SoakTests: XCTestCase {
 
         // CSV of every sample for plotting.
         let outDir = Self.env["VISION_SOAK_OUT"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory
-        let csv = "t,mb,fds,threads,children,zombies,lagMaxMs,turns,running,entries,diskMB,logMB,cpuS\n"
-            + samples.map { "\($0.t),\($0.mb),\($0.fds),\($0.threads),\($0.kids),\($0.zombies),\($0.lagMax),\($0.turns),\($0.running),\($0.entries),\($0.diskMB),\($0.logMB),\($0.cpu)" }
+        let csv = "t,mb,fds,threads,children,zombies,lagMaxMs,turns,running,entries,diskMB,logMB,cpuS,cpuPct,ptys,liveProcs,procs,logWrittenMB\n"
+            + samples.map { "\($0.t),\($0.mb),\($0.fds),\($0.threads),\($0.kids),\($0.zombies),\($0.lagMax),\($0.turns),\($0.running),\($0.entries),\($0.diskMB),\($0.logMB),\($0.cpu),\($0.cpuPct),\($0.ptys),\($0.liveProcs),\($0.procs),\($0.logWrittenMB)" }
                 .joined(separator: "\n")
-        let csvURL = outDir.appendingPathComponent("vision-soak-samples.csv")
+        let csvURL = outDir.appendingPathComponent(pty ? "vision-soak-pty-samples.csv" : "vision-soak-samples.csv")
         try? csv.write(to: csvURL, atomically: true, encoding: .utf8)
         say("csv \(csvURL.path)")
 
@@ -358,6 +428,15 @@ final class SoakTests: XCTestCase {
         XCTAssertTrue(stuckEvents.isEmpty, "chats stopped making progress: \(stuckEvents)")
         XCTAssertEqual(kidsAfter.total - kidsAfter.zombies, 0, "child processes outlived Stop")
         XCTAssertLessThan(lagSummary.max, 2000, "the main thread froze for 2 s or more")
+        if let quiet {
+            XCTAssertGreaterThan(server.stats.processStarts, 0, "the PTY script never started a process")
+            // Each live program holds its pty master; an exited one holds nothing. Slack of 2 for a program caught
+            // between exiting and its pty closing.
+            XCTAssertLessThanOrEqual(quiet.ptys, quiet.live + 2, "exited background processes kept their pty")
+            // Idle: a few watchers printing every 5 s. One spinning read source alone is ~100%.
+            XCTAssertLessThan(quiet.cpuPct, 50, "a quiet app with exited background processes is using CPU")
+            XCTAssertLessThanOrEqual(ptysAfter, 0, "ptys outlived Stop All")
+        }
     }
 
     // MARK: - One very long chat
