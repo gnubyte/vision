@@ -291,6 +291,41 @@ public enum PlanCatalog {
 
     public static func plan(_ id: String) -> SubscriptionPlan? { plans.first { $0.id == id } }
 
+    // MARK: Retired models
+
+    /// Models a plan has stopped serving (or is about to), and what a saved route on one moves to. A route keeps
+    /// working after the service retires its model instead of failing every request: Kimi Code's k3 models retire
+    /// 2026-12-18, Moonshot's K2 models by the end of December 2026, the Qwen Coding Plan no longer lists the
+    /// qwen3-coder models, and Fireworks took gpt-oss-120b off serverless (its replacement is a model of the same
+    /// price, not the same family).
+    public static let retiredModels: [String: [String: String]] = [
+        "kimi-code": ["k3": "k3.1-pro", "k3-256k": "k3.1-pro"],
+        "moonshot-api": ["kimi-k2.7-code": "kimi-k3.1-pro"],
+        "qwen-coding": ["qwen3-coder-plus": "qwen3.7-plus", "qwen3-coder-next": "qwen3.7-plus"],
+        "fireworks": ["accounts/fireworks/models/gpt-oss-120b": "accounts/fireworks/models/glm-5p3-flash"],
+    ]
+
+    /// The routes with any retired model moved to its replacement (a context window pinned to the old model goes
+    /// back to Auto), and each move made. Only routes recognised as a plan's (by address) are touched. A route's
+    /// identity is its name and model, so whoever stored the old one (the main-model setting, the route's key in the
+    /// Keychain) must follow it: `moves` says from what to what.
+    public static func movingOffRetiredModels(_ routes: [ProviderProfile])
+        -> (routes: [ProviderProfile], moves: [(from: ProviderProfile, to: ProviderProfile)]) {
+        var moves: [(from: ProviderProfile, to: ProviderProfile)] = []
+        let moved = routes.map { route -> ProviderProfile in
+            guard let plan = plan(for: route), let next = retiredModels[plan.id]?[route.model] else { return route }
+            var updated = route
+            updated.model = next
+            updated.contextWindow = nil
+            // Another route already on the replacement under the same name keeps its identity; this one would
+            // clash with it, so it stays as it is (the user can remove it).
+            guard !routes.contains(where: { $0.routeID == updated.routeID }) else { return route }
+            moves.append((route, updated))
+            return updated
+        }
+        return (moved, moves)
+    }
+
     /// The plan a route was made from, recognised by its address (nil for anything else).
     public static func plan(for route: ProviderProfile) -> SubscriptionPlan? {
         let base = route.baseURL.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))

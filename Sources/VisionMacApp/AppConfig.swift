@@ -447,6 +447,25 @@ public final class AppConfig {
 
     private static let keychainService = AppIdentity.KeychainService.provider
 
+    /// Routes moved off a retired model while the settings loaded, until their followers have been updated.
+    private var retiredModelMoves: [(from: ProviderProfile, to: ProviderProfile)] = []
+
+    /// A moved route keeps everything stored under its old identity: its API key is copied to the new one (the old
+    /// entry stays, harmless), and if it was the main model it still is. Then the routes and the main model are saved.
+    private func followRetiredModelMoves() {
+        guard !retiredModelMoves.isEmpty else { return }
+        for move in retiredModelMoves {
+            if let key = secrets.read(service: Self.keychainService, account: move.from.routeID), !key.isEmpty,
+               (secrets.read(service: Self.keychainService, account: move.to.routeID) ?? "").isEmpty {
+                secrets.write(key, service: Self.keychainService, account: move.to.routeID)
+            }
+            if activeRoute == move.from.routeID { activeRoute = move.to.routeID }
+        }
+        retiredModelMoves = []
+        if let data = try? JSONEncoder().encode(providers) { defaults.set(data, forKey: Keys.providers) }
+        if let activeRoute { defaults.set(activeRoute, forKey: Keys.activeModel) }
+    }
+
     public func setAPIKey(_ key: String, for provider: ProviderProfile) {
         secrets.write(key, service: Self.keychainService, account: provider.routeID)
     }
@@ -508,11 +527,15 @@ public final class AppConfig {
         if let data = defaults.data(forKey: Keys.providers),
            let decoded = try? JSONDecoder().decode([ProviderProfile].self, from: data),
            !decoded.isEmpty {
-            providers = decoded
+            // A route on a model its service retired moves to the replacement (see `followRetiredModelMoves`).
+            let moved = PlanCatalog.movingOffRetiredModels(decoded)
+            providers = moved.routes
+            retiredModelMoves = moved.moves
         } else {
             providers = ProviderProfile.presets
         }
         activeRoute = defaults.string(forKey: Keys.activeModel)
+        followRetiredModelMoves()
         // The main model can't be switched off: a settings file that says otherwise has it on.
         if let main = providers.firstIndex(where: { $0.routeID == activeRoute }), !providers[main].isEnabled {
             providers[main].enabled = nil

@@ -303,4 +303,38 @@ final class PlanCatalogTests: XCTestCase {
         let qwen = ProviderProfile(kind: .openAICompat, name: "Spark", baseURL: "http://spark.local:8002/v1", model: "qwen3.8")
         XCTAssertEqual((try body(qwen, .off)["chat_template_kwargs"] as? [String: Any])?["enable_thinking"] as? Bool, false)
     }
+
+    func testRoutesOnRetiredModelsMoveToTheirReplacements() {
+        var k3 = ProviderProfile(kind: .openAICompat, name: "Kimi Code", baseURL: "https://api.kimi.ai/coding/v1/", model: "k3-256k")
+        k3.contextWindow = 262_144
+        let k2 = ProviderProfile(kind: .openAICompat, name: "Moonshot", baseURL: "https://api.moonshot.ai/v1", model: "kimi-k2.7-code")
+        let coder = ProviderProfile(kind: .openAICompat, name: "Qwen", baseURL: "https://coding-intl.dashscope.aliyuncs.com/v1",
+                                    model: "qwen3-coder-plus")
+        let fine = ProviderProfile(kind: .openAICompat, name: "Kimi Code (China)", baseURL: "https://api.kimi.com/coding/v1", model: "k3.1-pro")
+        // The same model id at an address that isn't a plan's is somebody's own server: left alone.
+        let own = ProviderProfile(kind: .openAICompat, name: "Box", baseURL: "http://10.0.0.5:8000/v1", model: "k3")
+
+        let result = PlanCatalog.movingOffRetiredModels([k3, k2, coder, fine, own])
+        XCTAssertEqual(result.moves.map(\.from.model), ["k3-256k", "kimi-k2.7-code", "qwen3-coder-plus"])
+        XCTAssertEqual(result.routes.map(\.model), ["k3.1-pro", "kimi-k3.1-pro", "qwen3.7-plus", "k3.1-pro", "k3"])
+        XCTAssertNil(result.routes[0].contextWindow, "a window pinned to the old model goes back to Auto")
+        XCTAssertEqual(result.moves[0].to.routeID, "Kimi Code|k3.1-pro", "the identity follows the model")
+        XCTAssertTrue(PlanCatalog.movingOffRetiredModels([fine, own]).moves.isEmpty)
+        // A route already on the replacement under the same name keeps its place; the retired one isn't merged in.
+        let both = PlanCatalog.movingOffRetiredModels([ProviderProfile(kind: .openAICompat, name: "Kimi Code (China)",
+                                                                       baseURL: "https://api.kimi.com/coding/v1", model: "k3"), fine])
+        XCTAssertTrue(both.moves.isEmpty)
+    }
+
+    func testEveryReplacementIsAModelItsPlanServes() {
+        for (planID, moves) in PlanCatalog.retiredModels {
+            let plan = PlanCatalog.plan(planID)
+            XCTAssertNotNil(plan, planID)
+            let served = Set(plan?.models.map(\.id) ?? [])
+            for (old, next) in moves {
+                XCTAssertTrue(served.contains(next), "\(planID): \(next) (for \(old)) isn't in the plan's list")
+                XCTAssertFalse(served.contains(old), "\(planID): \(old) is still offered")
+            }
+        }
+    }
 }
