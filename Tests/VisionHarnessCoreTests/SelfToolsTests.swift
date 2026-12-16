@@ -131,6 +131,20 @@ final class PromptHistoryStoreTests: XCTestCase {
         XCTAssertEqual(history.count, 5)
         XCTAssertEqual(history.all.first?.text, "prompt 7")
     }
+
+    func testSettleUnfinishedStopsOnlyOlderWorkingRecords() {
+        let history = PromptHistoryStore(fileURL: nil)
+        let launch = Date()
+        history.add(.init(id: "old", chatID: "c", chatTitle: "T", mode: .chat, text: "cut off", at: launch.addingTimeInterval(-60)))
+        history.add(.init(id: "done", chatID: "c", chatTitle: "T", mode: .chat, text: "finished",
+                          at: launch.addingTimeInterval(-50), outcome: .completed(evidence: 1)))
+        history.add(.init(id: "new", chatID: "c", chatTitle: "T", mode: .chat, text: "working now", at: launch.addingTimeInterval(5)))
+        XCTAssertEqual(history.settleUnfinished(before: launch), 1)
+        XCTAssertEqual(history.record(withID: "old")?.outcome, .stopped)
+        XCTAssertEqual(history.record(withID: "done")?.outcome, .completed(evidence: 1))
+        XCTAssertEqual(history.record(withID: "new")?.outcome, .working, "a turn started since isn't touched")
+        XCTAssertEqual(history.settleUnfinished(before: launch), 0)
+    }
 }
 
 // MARK: - Self tools (the harness managing itself)

@@ -469,6 +469,21 @@ public final class PromptHistoryStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// At launch: records still "working…" from before `date` belong to turns the app quit or crashed in the middle
+    /// of. Nothing will ever finish them, so they read "stopped" rather than working forever. Returns how many.
+    @discardableResult
+    public func settleUnfinished(before date: Date) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        var settled = 0
+        for i in records.indices where records[i].outcome == .working && records[i].at < date {
+            records[i].outcome = .stopped
+            settled += 1
+        }
+        if settled > 0 { persistLocked() }
+        return settled
+    }
+
     /// A chat's title changed: keep the ledger's titles in step.
     public func retitle(chatID: String, title: String) {
         lock.lock()

@@ -55,6 +55,12 @@ public final class SteeringInbox: @unchecked Sendable {
         return waiting.count
     }
 
+    /// What is waiting now, oldest first, left in place (the app keeps a copy on disk until the model reads it).
+    public var waitingMessages: [SteerMessage] {
+        lock.lock(); defer { lock.unlock() }
+        return waiting
+    }
+
     /// Queue a message for the run's next step; the returned message's id lets the UI match the delivery to its bubble.
     @discardableResult
     public func post(_ text: String, attachments: [MessageAttachment] = []) -> SteerMessage {
