@@ -242,9 +242,10 @@ final class ConversationLogDiskTests: XCTestCase {
         let log = makeLog()
         log.writeDelay = 0.05
         log.upsert(id: "r", cwd: nil, title: "R", preset: nil)
-        // About 600 KB of rows (text stays in the rows): the turn's writes wait over a second.
-        for index in 0..<600 {
-            log.recordItem("r", kind: "assistant", text: "\(index) " + String(repeating: "y", count: 1_000),
+        // About 600 KB of rows in the file itself (text stays in the rows, and 60 rows are too few to seal any): the
+        // turn's writes wait over a second.
+        for index in 0..<60 {
+            log.recordItem("r", kind: "assistant", text: "\(index) " + String(repeating: "y", count: 10_000),
                            toolName: nil, argSummary: nil, output: nil, isError: false)
         }
         log.flush(wait: true)
@@ -265,8 +266,8 @@ final class ConversationLogDiskTests: XCTestCase {
         let log = makeLog()
         log.writeDelay = 0.05
         log.upsert(id: "n", cwd: nil, title: "N", preset: nil)
-        for index in 0..<600 {
-            log.recordItem("n", kind: "assistant", text: "\(index) " + String(repeating: "y", count: 1_000),
+        for index in 0..<60 {
+            log.recordItem("n", kind: "assistant", text: "\(index) " + String(repeating: "y", count: 10_000),
                            toolName: nil, argSummary: nil, output: nil, isError: false)
         }
         log.flush(wait: true)
@@ -383,6 +384,117 @@ final class ConversationLogDiskTests: XCTestCase {
         log.flush(wait: true)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path).count, 1)
         XCTAssertEqual(ConversationLog(dir: log.directory).loadItems("w")[1].output, Self.output(2))
+    }
+
+    // MARK: Sealed runs
+
+    /// A chat's own answers and short tool output stay in its rows, so with output in blobs alone a long chat's file
+    /// still grew with every row, and each save of a multi-hour chat rewrote all of it (the soak test measured the
+    /// bytes written per turn rising in a straight line). Older rows are sealed in write-once runs instead.
+    private func recordShortTurns(_ log: ConversationLog, _ id: String, _ range: Range<Int>) {
+        for index in range {
+            log.recordItem(id, kind: "user", text: "prompt \(index)", toolName: nil, argSummary: nil, output: nil, isError: false)
+            log.recordItem(id, kind: "assistant", text: String(repeating: "answer \(index). ", count: 60), toolName: nil,
+                           argSummary: nil, output: nil, isError: false)
+        }
+    }
+
+    func testOlderRowsAreSealedSoAWriteStaysSmallHoweverLongTheChat() throws {
+        let log = makeLog()
+        log.upsert(id: "s", cwd: nil, title: "Sealed", preset: nil)
+        recordShortTurns(log, "s", 0..<1_000)   // 2,000 rows, ~1.7 MB of text
+        log.flush(wait: true)
+        let url = log.storedURL("s")
+        let size = { (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int ?? 0 }
+        XCTAssertLessThan(size(), 300_000, "only the newest rows are in the file itself")
+        let before = log.bytesWritten
+        let encodesBefore = log.encodeCount
+        log.recordItem("s", kind: "notice", text: "one more", toolName: nil, argSummary: nil, output: nil, isError: false)
+        log.flush(wait: true)
+        XCTAssertLessThan(log.bytesWritten - before, 300_000, "one more row doesn't rewrite the chat's history")
+        XCTAssertEqual(log.encodeCount - encodesBefore, 1)
+        let reread = ConversationLog(dir: log.directory).loadItems("s")
+        XCTAssertEqual(reread.count, 2_001)
+        XCTAssertEqual(reread.map(\.seq), Array(0..<2_001))
+        XCTAssertEqual(reread[0].text, "prompt 0")
+        XCTAssertEqual(reread[1_999].text, String(repeating: "answer 999. ", count: 60))
+        XCTAssertEqual(reread.last?.text, "one more")
+    }
+
+    func testASealedRunIsWrittenOnceAndTheNewestRowsStillChange() throws {
+        let log = makeLog()
+        log.upsert(id: "u", cwd: nil, title: "U", preset: nil)
+        recordShortTurns(log, "u", 0..<200)
+        log.flush(wait: true)
+        let blobs = log.directory.appendingPathComponent("u.blobs")
+        let runs = try FileManager.default.contentsOfDirectory(atPath: blobs.path).count
+        XCTAssertEqual(runs, ConversationLog.sealableRuns(400))
+        // The answer getting its footer is in the newest rows, never in a run.
+        log.updateLast("u", kind: "assistant") { $0.text = "edited" }
+        log.flush(wait: true)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path).count, runs, "no run rewritten")
+        XCTAssertEqual(ConversationLog(dir: log.directory).loadItems("u").last?.text, "edited")
+        // Details only (the timeline released): the runs stay named.
+        log.release("u")
+        log.touch("u", title: "Renamed")
+        log.flush(wait: true)
+        XCTAssertEqual(ConversationLog(dir: log.directory).loadItems("u").count, 400)
+    }
+
+    func testCompactionReplacesTheRunsAndSweepsTheOldOnes() throws {
+        let log = makeLog()
+        log.upsert(id: "r", cwd: nil, title: "R", preset: nil)
+        recordShortTurns(log, "r", 0..<400)
+        log.flush(wait: true)
+        let kept = Array(log.loadItems("r").suffix(500)).enumerated().map { index, row -> LogItemRow in
+            var row = row
+            row.seq = index
+            return row
+        }
+        log.resync("r", rows: kept)
+        log.flush(wait: true)
+        let blobs = log.directory.appendingPathComponent("r.blobs")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blobs.path).count,
+                       ConversationLog.sealableRuns(500), "the runs of the old rows are gone")
+        let reread = ConversationLog(dir: log.directory).loadItems("r")
+        XCTAssertEqual(reread.map(\.text), kept.map(\.text))
+    }
+
+    func testAMissingSealedRunMakesTheChatUnreadableNotShorter() async throws {
+        let log = makeLog()
+        log.upsert(id: "m", cwd: nil, title: "M", preset: nil)
+        recordShortTurns(log, "m", 0..<300)
+        log.flush(wait: true)
+        let blobs = log.directory.appendingPathComponent("m.blobs")
+        let first = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: blobs.path).first)
+        try FileManager.default.removeItem(at: blobs.appendingPathComponent(first))
+        XCTAssertNil(ConversationLog.readRows(at: log.storedURL("m"), sessionID: "m"),
+                     "a chat with a gap isn't shown as if it were whole")
+    }
+
+    func testArchiveAndChatSearchReadSealedRows() async throws {
+        let log = makeLog()
+        let archive = ChatArchive(directory: root.appendingPathComponent("archive"))
+        log.upsert(id: "q", cwd: nil, title: "Q", preset: nil)
+        log.recordItem("q", kind: "user", text: "remember the wombat-quasar", toolName: nil, argSummary: nil,
+                       output: nil, isError: false)
+        recordShortTurns(log, "q", 0..<300)
+        log.flush(wait: true)
+        let search = await SearchChatsTool(directory: log.directory)
+            .execute(args: #"{"query":"wombat-quasar"}"#, in: ToolContext(
+                workspace: root, policy: PermissionPolicy(preset: .fullAccess, workspaceRoot: root),
+                client: OpenAIClient(profile: ProviderProfile(kind: .openAICompat, name: "none",
+                                                              baseURL: "http://127.0.0.1:9/v1", model: "none")),
+                registry: ToolRegistry.standard()))
+        XCTAssertTrue(search.output.contains("wombat-quasar"), search.output)
+        archive.archive("q", from: log, reason: "done")
+        await archive.pendingWrite?.value
+        let chat = try XCTUnwrap(archive.chats.first { $0.id == "q" })
+        XCTAssertTrue(ChatArchive.transcript(of: chat).contains("wombat-quasar"), "the archive's copy has the oldest rows")
+        XCTAssertEqual(ChatArchive.search("wombat-quasar", in: archive.chats).map(\.id), ["q"])
+        XCTAssertNotNil(archive.restore("q", into: log))
+        XCTAssertEqual(log.loadItems("q").count, 601, "a restored chat keeps its runs")
+        log.flush(wait: true)
     }
 
     func testArchivingAndRestoringCarryTheOutput() async throws {

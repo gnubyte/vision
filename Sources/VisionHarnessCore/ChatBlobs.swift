@@ -74,11 +74,45 @@ public enum ChatBlobs {
 
     /// Write `text` as the blob `ref` unless it is already there. Throws when the disk refuses.
     public static func write(_ text: String, ref: String, in directory: URL) throws -> Int {
+        try write(data: Data(text.utf8), ref: ref, in: directory)
+    }
+
+    /// The blob name for raw bytes: the SHA-256 of all of them, in hex.
+    public static func ref(for data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Write `data` as the blob `ref` unless it is already there. Throws when the disk refuses.
+    public static func write(data: Data, ref: String, in directory: URL) throws -> Int {
         let target = url(ref, in: directory)
         if FileManager.default.fileExists(atPath: target.path) { return 0 }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let data = Data(text.utf8)
         try data.write(to: target, options: .atomic)
         return data.count
+    }
+
+    // MARK: Sealed rows
+    //
+    // Rows only ever change near the end of a chat (a tool row getting its output, an answer its footer), so the
+    // older ones are sealed in runs of a fixed size: each run is written once as a blob holding a JSON array of rows,
+    // and the chat's file lists the runs (`sealed`) before its own `items`. A save then rewrites only the newest rows,
+    // however long the chat has grown; before this, every save of a multi-hour chat rewrote all of it.
+
+    /// The rows of the sealed runs `refs`, oldest first, decoded as `Row`. Nil when one can't be read or decoded:
+    /// the chat is then incomplete, and is treated like a file that can't be read rather than shown with a gap. One
+    /// failed read is tried again after a moment (out of file descriptors for an instant shouldn't lose a chat).
+    public static func readSealed<Row: Decodable>(_ refs: [String], as: Row.Type, in directory: URL) -> [Row]? {
+        var rows: [Row] = []
+        for ref in refs {
+            guard isValidRef(ref) else { return nil }
+            var data = try? Data(contentsOf: url(ref, in: directory))
+            if data == nil {
+                usleep(50_000)
+                data = try? Data(contentsOf: url(ref, in: directory))
+            }
+            guard let data, let run = try? JSONDecoder().decode([Row].self, from: data) else { return nil }
+            rows += run
+        }
+        return rows
     }
 }

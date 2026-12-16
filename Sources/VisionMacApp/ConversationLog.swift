@@ -195,6 +195,16 @@ private final class WriteSlots: @unchecked Sendable {
         var ref: String
     }
 
+    /// Per chat, the sealed runs of its last full write (`ChatBlobs` "Sealed rows"): the rows each run held and the
+    /// blob it went to. A later write whose run holds the same rows (the same values, mostly the very same strings)
+    /// names that blob again without encoding or hashing the run.
+    private var sealed: [String: [SealedRun]] = [:]
+
+    struct SealedRun {
+        var rows: [LogItemRow]
+        var ref: String
+    }
+
     /// Put a snapshot in the chat's slot. Returns whether a write needs queueing (the slot was empty).
     func put(_ id: String, _ slot: Slot) -> Bool {
         lock.withLock {
@@ -245,12 +255,21 @@ private final class WriteSlots: @unchecked Sendable {
         lock.withLock {
             _ = known.removeValue(forKey: id)
             _ = refs.removeValue(forKey: id)
+            _ = sealed.removeValue(forKey: id)
         }
     }
 
     func cachedRefs(_ id: String) -> [Int: CachedRef] { lock.withLock { refs[id] ?? [:] } }
     func setCachedRefs(_ id: String, _ cache: [Int: CachedRef]) { lock.withLock { refs[id] = cache.isEmpty ? nil : cache } }
-    func forgetRefs(_ id: String) { lock.withLock { _ = refs.removeValue(forKey: id) } }
+    func forgetRefs(_ id: String) {
+        lock.withLock {
+            _ = refs.removeValue(forKey: id)
+            _ = sealed.removeValue(forKey: id)
+        }
+    }
+
+    func sealedRuns(_ id: String) -> [SealedRun] { lock.withLock { sealed[id] ?? [] } }
+    func setSealedRuns(_ id: String, _ runs: [SealedRun]) { lock.withLock { sealed[id] = runs.isEmpty ? nil : runs } }
 }
 
 /// A chat on its way into the archive: its file (and the output kept beside it) is moved on the conversation log's
@@ -438,7 +457,8 @@ public final class ConversationLog {
         guard let data = try? Data(contentsOf: url),
               let file = try? JSONDecoder().decode(SessionFile.self, from: data) else { return nil }
         let blobs = ChatBlobs.directory(forChatFile: url)
-        return file.items.map { $0.row(sessionID: id, blobs: blobs) }
+        guard let earlier = ChatBlobs.readSealed(file.sealed ?? [], as: StoredItem.self, in: blobs) else { return nil }
+        return (earlier + file.items).map { $0.row(sessionID: id, blobs: blobs) }
     }
 
     /// Take a timeline read off the main thread as the chat's loaded one — unless the chat got one of its own in the
@@ -691,13 +711,27 @@ public final class ConversationLog {
                 }
                 try fm.moveItem(at: url, to: aside)
             }
-            var stored = try slot.items.map { $0.map(StoredItem.init) } ?? storedItems(at: url)
-            // Long output goes to blobs, written once each: the file itself stays small however long the chat gets.
             let blobs = ChatBlobs.directory(forChatFile: url)
             var known = slots.knownBlobs(id)
+            guard let items = slot.items else {
+                // Details only: the rows stay exactly as the file has them (runs and all); just the session changes.
+                let file = try storedFile(at: url)
+                let data = try JSONEncoder().encode(SessionFile(session: slot.session, sealed: file.sealed,
+                                                                items: file.items))
+                try data.write(to: url, options: .atomic)
+                if slot.sweep, let earlier = ChatBlobs.readSealed(file.sealed ?? [], as: StoredItem.self, in: blobs) {
+                    known = sweep(blobs, keeping: Set((earlier + file.items).compactMap(\.outputBlob))
+                                    .union(file.sealed ?? []))
+                    slots.setKnownBlobs(id, known)
+                }
+                let metaBytes = writeMeta(slot.session, for: url)
+                slots.count(bytes: data.count + metaBytes)
+                return WriteResult(itemsGeneration: nil, bytes: data.count)
+            }
+            var stored = items.map(StoredItem.init)
+            // Long output goes to blobs, written once each: the file itself stays small however long the chat gets.
             var blobBytes = 0
-            // (A details-only write has no output in hand: its rows already name their blobs.)
-            let cache = slot.items != nil ? slots.cachedRefs(id) : [:]
+            let cache = slots.cachedRefs(id)
             var nextCache: [Int: WriteSlots.CachedRef] = [:]
             for index in stored.indices {
                 guard let output = stored[index].output else { continue }
@@ -725,13 +759,36 @@ public final class ConversationLog {
                 stored[index].output = nil
                 stored[index].outputBlob = ref
             }
-            let data = try JSONEncoder().encode(SessionFile(session: slot.session, items: stored))
+            // The older rows go in sealed runs, written once each (see `ChatBlobs` "Sealed rows").
+            let runs = sealableRuns(stored.count)
+            let previousRuns = slots.sealedRuns(id)
+            var sealedRuns: [WriteSlots.SealedRun] = []
+            for run in 0..<runs {
+                let range = (run * sealRunRows)..<((run + 1) * sealRunRows)
+                let rows = Array(items[range])
+                if run < previousRuns.count, previousRuns[run].rows == rows {
+                    sealedRuns.append(previousRuns[run])
+                    continue
+                }
+                let runData = try JSONEncoder().encode(Array(stored[range]))
+                let ref = ChatBlobs.ref(for: runData)
+                if !known.contains(ref) {
+                    blobBytes += try ChatBlobs.write(data: runData, ref: ref, in: blobs)
+                    known.insert(ref)
+                }
+                sealedRuns.append(WriteSlots.SealedRun(rows: rows, ref: ref))
+            }
+            let sealedRefs = sealedRuns.map(\.ref)
+            let data = try JSONEncoder().encode(SessionFile(session: slot.session,
+                                                            sealed: sealedRefs.isEmpty ? nil : sealedRefs,
+                                                            items: Array(stored[(runs * sealRunRows)...])))
             try data.write(to: url, options: .atomic)
             if slot.sweep {
-                known = sweep(blobs, keeping: Set(stored.compactMap(\.outputBlob)))
+                known = sweep(blobs, keeping: Set(stored.compactMap(\.outputBlob)).union(sealedRefs))
             }
             slots.setKnownBlobs(id, known)
-            if slot.items != nil { slots.setCachedRefs(id, nextCache) }
+            slots.setCachedRefs(id, nextCache)
+            slots.setSealedRuns(id, sealedRuns)
             let metaBytes = writeMeta(slot.session, for: url)
             slots.count(bytes: data.count + blobBytes + metaBytes)
             return WriteResult(itemsGeneration: slot.itemsGeneration, bytes: data.count)
@@ -762,11 +819,22 @@ public final class ConversationLog {
         if let reason = result.error { noteWriteFailure(reason) }
     }
 
-    /// The rows in a chat's file as stored; none when there is no file yet. A file that is there but can't be read
-    /// is an error: writing over it would lose the chat.
-    private nonisolated static func storedItems(at url: URL) throws -> [StoredItem] {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        return try JSONDecoder().decode(SessionFile.self, from: Data(contentsOf: url)).items
+    /// A chat's file as stored (its sealed runs named, not read); empty when there is no file yet. A file that is
+    /// there but can't be read is an error: writing over it would lose the chat.
+    private nonisolated static func storedFile(at url: URL) throws -> (sealed: [String]?, items: [StoredItem]) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return (nil, []) }
+        let file = try JSONDecoder().decode(SessionFile.self, from: Data(contentsOf: url))
+        return (file.sealed, file.items)
+    }
+
+    /// Rows per sealed run, and how many of the newest rows always stay in the file itself: those are the ones that
+    /// still change (a tool row getting its output, an answer its footer), and a run, once written, never does.
+    nonisolated static let sealRunRows = 256
+    nonisolated static let sealKeepRows = 64
+
+    /// How many whole runs of a chat with `count` rows are sealed.
+    nonisolated static func sealableRuns(_ count: Int) -> Int {
+        max(0, count - sealKeepRows) / sealRunRows
     }
 
     /// Hand a chat over to the archive: its last changes are written and its file (with the output kept beside it)
@@ -842,6 +910,9 @@ public final class ConversationLog {
 
     private struct SessionFile: Codable {
         var session: LogSession
+        /// The sealed runs holding the chat's older rows, oldest first; they come before `items`. Absent in a chat
+        /// too short to have any, and in files from before runs were sealed.
+        var sealed: [String]?
         var items: [StoredItem]
     }
 

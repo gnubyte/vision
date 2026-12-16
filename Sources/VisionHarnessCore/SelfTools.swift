@@ -207,6 +207,8 @@ public struct AutomationRunTool: ToolExecutor {
 /// local to the search tool so `ConversationLog`'s shapes stay its own.
 private struct TranscriptFile: Codable {
     var session: SessionMeta?
+    /// The chat's older rows, sealed in runs beside the file (`ChatBlobs` "Sealed rows").
+    var sealed: [String]?
     var items: [Item]?
     struct SessionMeta: Codable { var id: String?; var title: String?; var kind: String? }
     struct Item: Codable {
@@ -263,7 +265,8 @@ public struct SearchChatsTool: ToolExecutor {
             let chatID = transcript.session?.id ?? file.deletingPathExtension().lastPathComponent
             let title = transcript.session?.title ?? chatID
             let blobs = ChatBlobs.directory(forChatFile: file)
-            for item in transcript.items ?? [] {
+            let earlier = ChatBlobs.readSealed(transcript.sealed ?? [], as: TranscriptFile.Item.self, in: blobs) ?? []
+            for item in earlier + (transcript.items ?? []) {
                 var haystacks = [item.text, item.output].compactMap { $0 }
                 if item.output == nil, let ref = item.outputBlob, let kept = ChatBlobs.read(ref, in: blobs) {
                     haystacks.append(kept)

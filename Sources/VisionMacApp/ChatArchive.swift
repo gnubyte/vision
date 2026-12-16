@@ -42,7 +42,24 @@ public final class ChatArchive {
             var at: Date?
         }
         var session: LogSession
+        /// The chat's older rows, sealed in runs beside the file (`ChatBlobs` "Sealed rows"); read into `items` by
+        /// `read(_:)`.
+        var sealed: [String]?
         var items: [Item]
+    }
+
+    /// A chat file with its sealed runs read back in front of its own rows. Nil when the file or a run can't be read.
+    nonisolated private static func read(_ url: URL) -> File? {
+        guard let data = try? Data(contentsOf: url), var file = try? JSONDecoder().decode(File.self, from: data) else {
+            return nil
+        }
+        if let sealed = file.sealed, !sealed.isEmpty {
+            guard let earlier = ChatBlobs.readSealed(sealed, as: File.Item.self,
+                                                     in: ChatBlobs.directory(forChatFile: url)) else { return nil }
+            file.items = earlier + file.items
+            file.sealed = nil
+        }
+        return file
     }
 
     /// Just what the index needs from a chat file: the session row and when its rows happened — not the message
@@ -131,8 +148,7 @@ public final class ChatArchive {
                 return
             }
             let row = await Task.detached(priority: .utility) { () -> ArchivedChat? in
-                guard let data = try? Data(contentsOf: target),
-                      let file = try? JSONDecoder().decode(File.self, from: data) else { return nil }
+                guard let file = Self.read(target) else { return nil }
                 let copy = target.deletingPathExtension().appendingPathExtension("md")
                 try? Self.markdown(file).write(to: copy, atomically: true, encoding: .utf8)
                 // Restored or deleted while the copy was being written: it goes too.
@@ -188,6 +204,7 @@ public final class ChatArchive {
     /// Keeps every stored field when a restore edits the session.
     private struct RawFile: Codable {
         var session: LogSession
+        var sealed: [String]?
         var items: [JSONValue]
     }
 
@@ -207,7 +224,7 @@ public final class ChatArchive {
 
     /// The readable transcript of an archived chat.
     nonisolated static func transcript(of chat: ArchivedChat) -> String {
-        guard let data = try? Data(contentsOf: chat.file), let file = try? JSONDecoder().decode(File.self, from: data) else {
+        guard let file = read(chat.file) else {
             return "This chat's file couldn't be read: \(chat.file.path)"
         }
         return markdown(file)
@@ -225,7 +242,7 @@ public final class ChatArchive {
                 continue
             }
             guard !words.isEmpty, let text = textCache.text(for: chat.file, read: { url in
-                guard let data = try? Data(contentsOf: url), let file = try? JSONDecoder().decode(File.self, from: data) else { return nil }
+                guard let file = read(url) else { return nil }
                 return file.items.compactMap(\.text).joined(separator: " ").lowercased()
             }) else { continue }
             if words.allSatisfy({ text.contains($0) }) { found.append(chat) }
