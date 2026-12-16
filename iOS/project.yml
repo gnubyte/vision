@@ -48,6 +48,8 @@ targets:
         group: VisionHarnessCore
       - path: ../Sources/VisionHarnessCore/Models.swift
         group: VisionHarnessCore
+      - path: ../Sources/VisionHarnessCore/ModelRequests.swift
+        group: VisionHarnessCore
       - path: ../Sources/VisionHarnessCore/OpenAIClient.swift
         group: VisionHarnessCore
       - path: ../Sources/VisionHarnessCore/PlanCatalog.swift

@@ -346,7 +346,7 @@ public final class AgentFleet: @unchecked Sendable {
         // Bedrock sign-in that expired), and so may a certificate this Mac doesn't trust.
         if let llm = error as? LLMError {
             switch llm {
-            case .http(let status, _), .rejected(let status, _, _, _):
+            case .http(let status, _), .rejected(let status, _, _, _), .throttled(let status, _, _):
                 if status == 401 || status == 403 || status == OpenAIClient.untrustedCertificateStatus { return true }
             default:
                 break
