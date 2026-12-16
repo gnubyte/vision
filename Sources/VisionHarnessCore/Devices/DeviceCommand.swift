@@ -57,11 +57,16 @@ public enum DeviceProcess {
     /// The most standard output kept (a tablet's screenshot is a few MB; a long log can be more).
     static let maxOutput = 64 * 1024 * 1024
 
+    /// Nothing waits on a thread while the program runs (a screenshot or a build can take a while, and many
+    /// chats may be running them): its exit and its pipes finish the call. Cancelling the task stops the program.
     public static let run: DeviceCommandRunner = { program, arguments, timeout, input in
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: runBlocking(program, arguments, timeout: timeout, input: input))
+        let job = Job(program: program, arguments: arguments, timeout: timeout, input: input)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                job.start { continuation.resume(returning: $0) }
             }
+        } onCancel: {
+            job.cancel()
         }
     }
 
@@ -129,8 +134,6 @@ public enum DeviceProcess {
         private let lock = NSLock()
         private var out = Data()
         private var err = Data()
-        private var outOpen = true
-        private var errOpen = true
 
         func add(_ chunk: Data, error: Bool) {
             lock.lock(); defer { lock.unlock() }
@@ -139,16 +142,6 @@ public enum DeviceProcess {
             } else if out.count < DeviceProcess.maxOutput {
                 out.append(chunk)
             }
-        }
-
-        func close(error: Bool) {
-            lock.lock(); defer { lock.unlock() }
-            if error { errOpen = false } else { outOpen = false }
-        }
-
-        var bothClosed: Bool {
-            lock.lock(); defer { lock.unlock() }
-            return !outOpen && !errOpen
         }
 
         var result: (Data, Data) {
@@ -191,86 +184,195 @@ public enum DeviceProcess {
 
     /// Signals a program, and the process group it leads when it leads one (so what it started goes too). No other
     /// group can have that id while the program lives, and killpg fails harmlessly when there is no such group.
-    private static func send(_ sig: Int32, to pid: Int32) {
+    fileprivate static func send(_ sig: Int32, to pid: Int32) {
         guard pid > 0 else { return }
         _ = killpg(pid, sig)
         _ = kill(pid, sig)
     }
 
+    /// The same run, waiting for it on the calling thread (finding the toolbox, once).
     static func runBlocking(_ program: String, _ arguments: [String], timeout: TimeInterval,
                             input: Data?) -> DeviceCommandResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: program)
-        process.arguments = arguments
-        process.environment = environment()
-        // An app opened from the Finder runs in /, where nothing may be written.
-        process.currentDirectoryURL = FileManager.default.temporaryDirectory
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-        let inPipe: Pipe? = input == nil ? nil : Pipe()
-        if let inPipe {
-            process.standardInput = inPipe
-        } else {
-            process.standardInput = FileHandle.nullDevice
+        let job = Job(program: program, arguments: arguments, timeout: timeout, input: input)
+        let done = DispatchSemaphore(value: 0)
+        let box = ResultBox()
+        job.start { result in
+            box.set(result)
+            done.signal()
         }
-        let collector = Collector()
-        outPipe.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                collector.close(error: false)
+        done.wait()
+        return box.get() ?? DeviceCommandResult(status: -1, error: "it didn't finish")
+    }
+
+    private final class ResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: DeviceCommandResult?
+        func set(_ result: DeviceCommandResult) { lock.lock(); value = result; lock.unlock() }
+        func get() -> DeviceCommandResult? { lock.lock(); defer { lock.unlock() }; return value }
+    }
+
+    /// One run of a program. Its state is touched only on its own serial queue; the pipes' handlers and the
+    /// termination handler hop onto it. The time limit is a deadline on that queue, not a thread waiting.
+    private final class Job: @unchecked Sendable {
+        private let program: String
+        private let arguments: [String]
+        private let timeout: TimeInterval
+        private let input: Data?
+        private let queue = DispatchQueue(label: "vision.device.run", qos: .userInitiated)
+        private let collector = Collector()
+
+        private var process: Process?
+        private var outPipe: Pipe?
+        private var errPipe: Pipe?
+        private var completion: (@Sendable (DeviceCommandResult) -> Void)?
+        private var launched = false
+        private var terminated = false
+        private var timedOut = false
+        private var stopping = false
+        private var cancelled = false
+        private var outClosed = false
+        private var errClosed = false
+
+        init(program: String, arguments: [String], timeout: TimeInterval, input: Data?) {
+            self.program = program
+            self.arguments = arguments
+            self.timeout = timeout
+            self.input = input
+        }
+
+        func start(completion: @escaping @Sendable (DeviceCommandResult) -> Void) {
+            queue.async { [self] in
+                self.completion = completion
+                if cancelled {
+                    complete(DeviceCommandResult(status: -1, error: "it was stopped before it started"))
+                    return
+                }
+                launch()
+            }
+        }
+
+        func cancel() {
+            queue.async { [self] in
+                cancelled = true
+                if launched && !terminated { stop() }
+            }
+        }
+
+        private func launch() {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: program)
+            process.arguments = arguments
+            process.environment = DeviceProcess.environment()
+            // An app opened from the Finder runs in /, where nothing may be written.
+            process.currentDirectoryURL = FileManager.default.temporaryDirectory
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            process.standardOutput = outPipe
+            process.standardError = errPipe
+            let inPipe: Pipe? = input == nil ? nil : Pipe()
+            if let inPipe {
+                process.standardInput = inPipe
             } else {
-                collector.add(chunk, error: false)
+                process.standardInput = FileHandle.nullDevice
+            }
+            let collector = collector
+            outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let chunk = handle.availableData
+                if chunk.isEmpty {
+                    handle.readabilityHandler = nil
+                    guard let self else { return }
+                    self.queue.async { self.pipeClosed(error: false) }
+                } else {
+                    collector.add(chunk, error: false)
+                }
+            }
+            errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let chunk = handle.availableData
+                if chunk.isEmpty {
+                    handle.readabilityHandler = nil
+                    guard let self else { return }
+                    self.queue.async { self.pipeClosed(error: true) }
+                } else {
+                    collector.add(chunk, error: true)
+                }
+            }
+            process.terminationHandler = { [weak self] _ in
+                guard let self else { return }
+                self.queue.async { self.processEnded() }
+            }
+            self.process = process
+            self.outPipe = outPipe
+            self.errPipe = errPipe
+            do {
+                try process.run()
+            } catch {
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                process.terminationHandler = nil
+                complete(DeviceCommandResult(status: -1, error: "\(URL(fileURLWithPath: program).lastPathComponent) didn't start: \(error.localizedDescription)"))
+                return
+            }
+            launched = true
+            if let inPipe, let input {
+                let feed = InputFeed(handle: inPipe.fileHandleForWriting, data: input)
+                Thread.detachNewThread { feed.write() }
+            }
+            queue.asyncAfter(deadline: .now() + max(1, timeout)) { [self] in
+                guard completion != nil, !terminated else { return }
+                timedOut = true
+                stop()
+            }
+            if cancelled { stop() }
+        }
+
+        /// TERM, then KILL two seconds later; a program that still hasn't ended two seconds after that is given
+        /// up on (it has no status to read).
+        private func stop() {
+            guard !stopping, let pid = process?.processIdentifier else { return }
+            stopping = true
+            DeviceProcess.send(SIGTERM, to: pid)
+            queue.asyncAfter(deadline: .now() + 2) { [self] in
+                guard !terminated else { return }
+                DeviceProcess.send(SIGKILL, to: pid)
+                queue.asyncAfter(deadline: .now() + 2) { [self] in
+                    if !terminated { finish() }
+                }
             }
         }
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                collector.close(error: true)
-            } else {
-                collector.add(chunk, error: true)
+
+        private func processEnded() {
+            terminated = true
+            if outClosed && errClosed { finish(); return }
+            // The rest of the output: both pipes reach their end once everything holding them has let go. A
+            // daemon the program started could hold them for good, so this waits a few seconds at most.
+            queue.asyncAfter(deadline: .now() + (timedOut ? 1 : 5)) { [self] in finish() }
+        }
+
+        private func pipeClosed(error: Bool) {
+            if error { errClosed = true } else { outClosed = true }
+            if terminated && outClosed && errClosed { finish() }
+        }
+
+        private func finish() {
+            guard completion != nil else { return }
+            outPipe?.fileHandleForReading.readabilityHandler = nil
+            errPipe?.fileHandleForReading.readabilityHandler = nil
+            let (out, err) = collector.result
+            // A program killed by a signal reports 128 + the signal, as a shell does. (A program still running
+            // after the timeout has no status to read.)
+            var status: Int32 = -1
+            if !timedOut, terminated, let process {
+                status = process.terminationReason == .uncaughtSignal ? 128 + process.terminationStatus : process.terminationStatus
             }
+            process?.terminationHandler = nil
+            complete(DeviceCommandResult(status: status, output: out, error: String(decoding: err, as: UTF8.self), timedOut: timedOut))
         }
-        let finished = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in finished.signal() }
-        do {
-            try process.run()
-        } catch {
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            errPipe.fileHandleForReading.readabilityHandler = nil
-            return DeviceCommandResult(status: -1, error: "\(URL(fileURLWithPath: program).lastPathComponent) didn't start: \(error.localizedDescription)")
+
+        private func complete(_ result: DeviceCommandResult) {
+            guard let completion else { return }
+            self.completion = nil
+            completion(result)
         }
-        if let inPipe, let input {
-            let feed = InputFeed(handle: inPipe.fileHandleForWriting, data: input)
-            Thread.detachNewThread { feed.write() }
-        }
-        var timedOut = false
-        if finished.wait(timeout: .now() + max(1, timeout)) == .timedOut {
-            timedOut = true
-            let pid = process.processIdentifier
-            send(SIGTERM, to: pid)
-            if finished.wait(timeout: .now() + 2) == .timedOut {
-                send(SIGKILL, to: pid)
-                _ = finished.wait(timeout: .now() + 2)
-            }
-        }
-        // The rest of the output: both pipes reach their end once everything holding them has let go. A daemon the
-        // program started could hold them for good, so this waits a few seconds at most.
-        let deadline = Date().addingTimeInterval(timedOut ? 1 : 5)
-        while !collector.bothClosed && Date() < deadline { usleep(10_000) }
-        outPipe.fileHandleForReading.readabilityHandler = nil
-        errPipe.fileHandleForReading.readabilityHandler = nil
-        let (out, err) = collector.result
-        // A program killed by a signal reports 128 + the signal, as a shell does. (A program still running after the
-        // timeout has no status to read.)
-        var status: Int32 = -1
-        if !timedOut {
-            status = process.terminationReason == .uncaughtSignal ? 128 + process.terminationStatus : process.terminationStatus
-        }
-        return DeviceCommandResult(status: status, output: out, error: String(decoding: err, as: UTF8.self), timedOut: timedOut)
     }
 }
 

@@ -555,6 +555,7 @@ public final class AppTransport {
         fileLedgers[id] = nil
         vaultGrants[id] = nil
         backgroundPools.removeValue(forKey: id)?.stopAll()
+        ProcessManager.shared.stopAll(owner: id)
         agentQueuedCount[id] = nil
         config.sessionSkills[id] = nil
         transcripts[id] = nil
@@ -1047,8 +1048,9 @@ public final class AppTransport {
         vm.endStreaming()
         runTasks[vm.id] = nil
         queueSessions[vm.id] = nil
-        // The task is over: nothing it started in the background keeps going.
+        // The task is over: nothing it started in the background keeps going, servers included.
         backgroundPools[vm.id]?.stopAll()
+        ProcessManager.shared.stopAll(owner: vm.id)
         if let taskID, queueActiveTaskID == taskID { queueActiveTaskID = nil }
         log.touch(vm.id)
         vm.updatedAt = .now
@@ -1552,6 +1554,8 @@ public final class AppTransport {
                                         retry: retryPolicy)
         // Subagents of a queue task or a /goal keep off servers that are for interactive use only.
         engineConfig.unattended = unattended
+        // Background processes started in this chat (and by its subagents) belong to it.
+        engineConfig.processOwner = sessionID
         // Pictures: how many travel per request, where the rolled-off ones are kept, and what to remember
         // when the server names its own limit.
         let routeProfile = (client as? any ProviderClient)?.profile
@@ -3084,6 +3088,7 @@ public final class AppTransport {
         transcripts[id] = nil
         systemPrompts[id] = nil
         backgroundPools.removeValue(forKey: id)?.stopAll()
+        ProcessManager.shared.stopAll(owner: id)
         chatBoxes.removeValue(forKey: id)
         browserChats[id] = nil
         queue.detachSession(id)
@@ -4137,6 +4142,8 @@ public final class AppTransport {
         for id in Array(namingTasks.keys) { cancelNaming(id) }
         for id in runTasks.keys { stopSession(id) }
         for pool in backgroundPools.values { pool.stopAll() }
+        // Stop All means everything, so unlike one chat's Stop it ends the servers the chats started too.
+        for vm in sessions { ProcessManager.shared.stopAll(owner: vm.id) }
     }
 
     /// Anything working — a turn, a queue task, or a background agent.

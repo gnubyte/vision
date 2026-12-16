@@ -20,6 +20,9 @@ import Darwin
 public final class BackgroundProcess: @unchecked Sendable {
     public let id: String
     public let command: String
+    /// The chat that started it (the root chat: a subagent's processes belong to its parent's chat). Only that
+    /// chat's tools see it, and deleting or archiving the chat stops it. Nil outside a chat.
+    public let owner: String?
     public let startedAt = Date()
     private(set) var pid: pid_t = -1
 
@@ -30,28 +33,36 @@ public final class BackgroundProcess: @unchecked Sendable {
     private var ringLimit = 512_000
     private var dropped = 0            // bytes trimmed from the front of buffer
     private var exited: Int32?         // nil while running
+    private var exitedAt: Date?
     /// Per-reader cursors: how far into `buffer` each reader position has seen.
     /// Cursors are absolute (buffer offset + dropped).
     private var cursors: [String: Int] = [:]
     /// Total bytes ever appended (absolute end offset).
     private var written = 0
 
-    init(id: String, command: String) {
+    init(id: String, command: String, owner: String? = nil) {
         self.id = id
         self.command = command
+        self.owner = owner
         self.pty = PTY()
     }
 
-    /// Launch on a fresh pty. `cols`/`rows` size the TTY (TUIs redraw to fit).
+    /// Launch on a fresh pty. `cols`/`rows` size the TTY (TUIs redraw to fit). The handlers go in with the
+    /// start, so a command that fails at once still has its output and exit status recorded.
     func start(cwd: URL, environment: [String: String], cols: UInt16, rows: UInt16) -> Bool {
         let ok = pty.start(shell: "/bin/bash", arguments: ["-c", command], cwd: cwd,
-                           cols: cols, rows: rows, environment: environment)
-        if ok {
-            pid = pty.pid
-            pty.onOutput = { [weak self] chunk in self?.append(chunk) }
-            pty.onExit = { [weak self] status in self?.lock.withLock { self?.exited = status } }
-        }
+                           cols: cols, rows: rows, environment: environment,
+                           onOutput: { [weak self] chunk in self?.append(chunk) },
+                           onExit: { [weak self] status in self?.recordExit(status) })
+        if ok { pid = pty.pid }
         return ok
+    }
+
+    private func recordExit(_ status: Int32) {
+        lock.withLock {
+            exited = status
+            exitedAt = Date()
+        }
     }
 
     private func append(_ chunk: Data) {
@@ -66,9 +77,14 @@ public final class BackgroundProcess: @unchecked Sendable {
         }
     }
 
-    var isRunning: Bool { lock.withLock { exited == nil && pty.isRunning } }
+    // Whether it runs is what its exit says, not the pty: the pty is closed by a stop well before the program
+    // is gone, and asking the pty under this lock would wait on its queue while that queue waits on this lock.
+    var isRunning: Bool { lock.withLock { exited == nil } }
 
     var exitStatus: Int32? { lock.withLock { exited } }
+
+    /// When it exited, if it has.
+    var exitDate: Date? { lock.withLock { exitedAt } }
 
     func write(_ text: String) {
         pty.write(text)
@@ -76,15 +92,17 @@ public final class BackgroundProcess: @unchecked Sendable {
 
     func resize(cols: UInt16, rows: UInt16) { pty.resize(cols: cols, rows: rows) }
 
-    /// TERM, then KILL. The pty's whole process group goes down together.
+    /// TERM (then KILL 1.5 s later if it is still there), or KILL at once. The pty's whole process group goes
+    /// down together. A process that already exited is not signalled: its pid may belong to another program now.
     func stop(kill: Bool) {
-        if pid > 0 {
+        if pid > 0, isRunning {
             kill_tree(kill ? SIGKILL : SIGTERM)
             if !kill {
-                // Give handlers a beat, then make it final.
-                DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                    guard let self, self.isRunning else { return }
-                    self.kill_tree(SIGKILL)
+                // Give handlers a beat, then make it final. Held strongly: a process dropped from the registry
+                // in the meantime must still get its SIGKILL.
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [self] in
+                    guard isRunning else { return }
+                    kill_tree(SIGKILL)
                 }
             }
         }
@@ -92,7 +110,7 @@ public final class BackgroundProcess: @unchecked Sendable {
     }
 
     private func kill_tree(_ signal: Int32) {
-        guard pid > 0 else { return }
+        guard pid > 0, isRunning else { return }
         Darwin.kill(-pid, signal)
         Darwin.kill(pid, signal)
     }
@@ -113,7 +131,7 @@ public final class BackgroundProcess: @unchecked Sendable {
             cursors[reader] = end
             let skip = start - dropped
             let slice = buffer.dropFirst(skip)
-            return (String(decoding: Data(slice), as: UTF8.self), exited, exited == nil && pty.isRunning)
+            return (String(decoding: Data(slice), as: UTF8.self), exited, exited == nil)
         }
     }
 
@@ -123,7 +141,7 @@ public final class BackgroundProcess: @unchecked Sendable {
             let end = dropped + buffer.count
             let start = min(max(offset, dropped), end)
             let slice = buffer.dropFirst(start - dropped)
-            return (String(decoding: Data(slice), as: UTF8.self), end, exited == nil && pty.isRunning)
+            return (String(decoding: Data(slice), as: UTF8.self), end, exited == nil)
         }
     }
 
@@ -152,7 +170,8 @@ public final class BackgroundProcess: @unchecked Sendable {
     func summaryLine() -> String {
         let age = Int(Date().timeIntervalSince(startedAt))
         if let status = exitStatus {
-            return "\(id)  exited(\(status))  \(age)s ago  \(command.prefix(90))"
+            let ago = Int(Date().timeIntervalSince(exitDate ?? startedAt))
+            return "\(id)  exited(\(status))  \(ago)s ago  \(command.prefix(90))"
         }
         return "\(id)  running(pid \(pid))  \(age)s  \(command.prefix(90))"
     }
@@ -166,46 +185,116 @@ extension NSLock {
 
 // MARK: - The registry of live processes
 
-/// Shared across engines and subagents: a process started by the main agent is
-// readable by a subagent, and survives engine rebuilds between turns.
+/// Shared across engines and subagents: a process started by the main agent is readable by a subagent, and
+/// survives engine rebuilds between turns. Each process belongs to the chat that started it (`owner`): the tools
+/// see only their own chat's, and the app stops a chat's processes when the chat is deleted, archived, or a queue
+/// task's run in it ends. Stop in the chat leaves them running on purpose — a dev server the user asked for keeps
+/// serving.
 public final class ProcessManager: @unchecked Sendable {
     public static let shared = ProcessManager()
+
+    /// Why `startProcess` didn't start anything.
+    public enum StartError: Error, Equatable {
+        /// The chat already has this many processes running.
+        case chatLimit(Int)
+        /// The app as a whole has this many running.
+        case appLimit(Int)
+        /// forkpty failed (out of ptys or descriptors).
+        case launchFailed
+    }
 
     private let lock = NSLock()
     private var processes: [String: BackgroundProcess] = [:]
     private var nextID = 1
-    /// Exited processes stay listed (readable) for this long, then are dropped.
-    private let retention: TimeInterval = 30 * 60
+    /// Starts under way, counted against the limits before their process is registered.
+    private var pending: [String: Int] = [:]
+    private var pendingTotal = 0
+    /// Exited processes stay listed (readable) for this long after they exit, then are dropped.
+    private let retention: TimeInterval
+    /// The most processes one chat may have running at once, and the whole app. Each one holds a pty, a few
+    /// descriptors, a 512 KB output ring and whatever the program itself uses; past these, a model that keeps
+    /// starting servers without stopping the old ones gets told so instead of piling them up.
+    public let perOwnerLimit: Int
+    public let globalLimit: Int
 
-    public init() {}
-
-    public func start(command: String, cwd: URL, environment: [String: String] = [:],
-                      cols: UInt16 = 160, rows: UInt16 = 50) -> BackgroundProcess? {
-        let id: String = lock.withLock {
-            let newID = "p\(nextID)"
-            nextID += 1
-            return newID
-        }
-        let process = BackgroundProcess(id: id, command: command)
-        guard process.start(cwd: cwd, environment: environment, cols: cols, rows: rows) else {
-            return nil
-        }
-        lock.withLock {
-            pruneLocked()
-            processes[id] = process
-        }
-        return process
+    public init(perOwnerLimit: Int = 8, globalLimit: Int = 40, retention: TimeInterval = 30 * 60) {
+        self.perOwnerLimit = perOwnerLimit
+        self.globalLimit = globalLimit
+        self.retention = retention
     }
 
+    private static func key(_ owner: String?) -> String { owner ?? "" }
+
+    /// Start `command` for `owner`, within the limits.
+    public func startProcess(command: String, cwd: URL, environment: [String: String] = [:],
+                             cols: UInt16 = 160, rows: UInt16 = 50,
+                             owner: String? = nil) -> Result<BackgroundProcess, StartError> {
+        let slot = Self.key(owner)
+        let reserved: Result<String, StartError> = lock.withLock {
+            pruneLocked()
+            let live = processes.values.filter { $0.isRunning }
+            if live.count + pendingTotal >= globalLimit { return .failure(.appLimit(globalLimit)) }
+            let mine = live.filter { Self.key($0.owner) == slot }.count + pending[slot, default: 0]
+            if mine >= perOwnerLimit { return .failure(.chatLimit(perOwnerLimit)) }
+            pending[slot, default: 0] += 1
+            pendingTotal += 1
+            let newID = "p\(nextID)"
+            nextID += 1
+            return .success(newID)
+        }
+        guard case .success(let id) = reserved else {
+            if case .failure(let error) = reserved { return .failure(error) }
+            return .failure(.launchFailed)
+        }
+        let process = BackgroundProcess(id: id, command: command, owner: owner)
+        let ok = process.start(cwd: cwd, environment: environment, cols: cols, rows: rows)
+        lock.withLock {
+            pending[slot, default: 1] -= 1
+            if pending[slot] == 0 { pending[slot] = nil }
+            pendingTotal -= 1
+            if ok { processes[id] = process }
+        }
+        return ok ? .success(process) : .failure(.launchFailed)
+    }
+
+    /// Start `command` with no owner; nil when it could not start (a limit, or forkpty failed).
+    public func start(command: String, cwd: URL, environment: [String: String] = [:],
+                      cols: UInt16 = 160, rows: UInt16 = 50, owner: String? = nil) -> BackgroundProcess? {
+        try? startProcess(command: command, cwd: cwd, environment: environment,
+                          cols: cols, rows: rows, owner: owner).get()
+    }
+
+    /// Any process by id, whoever owns it.
     public func get(_ id: String) -> BackgroundProcess? {
         lock.withLock { processes[id] }
     }
 
+    /// The process with this id when `owner` owns it. Another chat's id reads as unknown.
+    public func get(_ id: String, owner: String?) -> BackgroundProcess? {
+        lock.withLock {
+            guard let process = processes[id], Self.key(process.owner) == Self.key(owner) else { return nil }
+            return process
+        }
+    }
+
+    /// Every process, oldest first.
     public func all() -> [BackgroundProcess] {
         lock.withLock {
             pruneLocked()
             return processes.values.sorted { $0.startedAt < $1.startedAt }
         }
+    }
+
+    /// `owner`'s processes, oldest first.
+    public func all(owner: String?) -> [BackgroundProcess] {
+        all().filter { Self.key($0.owner) == Self.key(owner) }
+    }
+
+    /// Stop one of `owner`'s processes; false when it has none by that id.
+    public func stop(_ id: String, kill: Bool, owner: String?) -> Bool {
+        guard let process = get(id, owner: owner) else { return false }
+        process.stop(kill: kill)
+        return true
     }
 
     public func stop(_ id: String, kill: Bool) -> Bool {
@@ -214,15 +303,35 @@ public final class ProcessManager: @unchecked Sendable {
         return true
     }
 
+    /// Everything, at once (the app is quitting).
     public func stopAll() {
         for process in all() { process.stop(kill: true) }
     }
 
+    /// Everything `owner` started: TERM, then KILL after a beat for what ignores it. They leave the registry
+    /// too — the chat they belonged to is gone or done, and nothing will read them again. Returns how many
+    /// were still running.
+    @discardableResult
+    public func stopAll(owner: String) -> Int {
+        let mine: [BackgroundProcess] = lock.withLock {
+            let owned = processes.values.filter { $0.owner == owner }
+            for process in owned { processes.removeValue(forKey: process.id) }
+            return owned
+        }
+        var running = 0
+        for process in mine {
+            if process.isRunning { running += 1 }
+            process.stop(kill: false)
+        }
+        return running
+    }
+
+    /// Drops processes that exited more than `retention` ago (measured from the exit, so a long-running server
+    /// that just crashed stays readable for the whole window). Their pty is closed when the last reference goes.
     private func pruneLocked() {
         let now = Date()
         for (id, process) in processes {
-            if let _ = process.exitStatus,
-               now.timeIntervalSince(process.startedAt) > retention + 600 {
+            if let exitedAt = process.exitDate, now.timeIntervalSince(exitedAt) > retention {
                 processes.removeValue(forKey: id)
             }
         }
@@ -349,15 +458,24 @@ public struct ProcessStartTool: ToolExecutor {
         let cols = UInt16(clamping: min(400, max(20, Self.int(args, "cols", default: 160))))
         let rows = UInt16(clamping: min(200, max(8, Self.int(args, "rows", default: 50))))
 
-        guard let process = manager.start(command: command, cwd: cwd, environment: environment,
-                                          cols: cols, rows: rows) else {
+        let owner = context.processOwner
+        let process: BackgroundProcess
+        switch manager.startProcess(command: command, cwd: cwd, environment: environment,
+                                    cols: cols, rows: rows, owner: owner) {
+        case .success(let started):
+            process = started
+        case .failure(.chatLimit(let limit)):
+            return .init(output: "Error: this chat already has \(limit) background processes running, the most it may have. Stop one it no longer needs with process_stop (process_list shows them), then start this again.")
+        case .failure(.appLimit(let limit)):
+            return .init(output: "Error: \(limit) background processes are running across all chats, the most the app allows. Stop one this chat no longer needs with process_stop (process_list shows them), or try again later.")
+        case .failure(.launchFailed):
             return .init(output: "Error: could not start the process (forkpty failed).")
         }
-        // One shared "tool" cursor for the agent loop: whatever a read (or this
+        // One shared "tool" cursor per chat for the agent loop: whatever a read (or this
         // first-output peek) reported is consumed, so no bytes are ever sent
         // to the model twice — the token budget for a chatty process stays
         // proportional to what it newly prints.
-        let reader = context.policy.preset == .plan ? "plan" : "tool"
+        let reader = ProcessReadTool.reader(for: context)
         try? await Task.sleep(nanoseconds: 700_000_000)
         let (text, status, running) = process.drain(reader: reader)
         let cleaned = PTYText.clean(text)
@@ -396,34 +514,58 @@ public struct ProcessReadTool: ToolExecutor {
     public init(manager: ProcessManager = .shared) { self.manager = manager }
 
     public func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
+        let owner = context.processOwner
         guard let id = Self.string(args, "id"),
-              let process = manager.get(id) else {
-            let listed = manager.all().map { "- \($0.summaryLine())" }.joined(separator: "\n")
+              let process = manager.get(id, owner: owner) else {
+            let listed = manager.all(owner: owner).map { "- \($0.summaryLine())" }.joined(separator: "\n")
             return .init(output: "Error: no such process\(listed.isEmpty ? "" : ". Live processes:\n\(listed)")")
         }
-        let reader = context.policy.preset == .plan ? "plan" : "tool"
+        let reader = Self.reader(for: context)
 
         if let until = Self.string(args, "until"), !until.isEmpty {
             let timeout = Double(min(120, max(1, Self.int(args, "timeout", default: 20))))
-            let deadline = Date().addingTimeInterval(timeout)
+            let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeout * 1_000_000_000)
             var baseline = process.cursor(reader) ?? process.tailSince(process.endOffset).end
             var collected = ""
-            while Date() < deadline {
+            var droppedEarlier = false
+            // The end of what has been searched, so a match split across two reads is still found: each pass
+            // cleans and searches only the new output plus this much of the old.
+            var searchedTail = ""
+            var stopped = false
+            while DispatchTime.now().uptimeNanoseconds < deadline {
                 let (chunk, end, running) = process.tailSince(baseline)
                 baseline = end
-                collected += chunk
-                if PTYText.clean(collected).contains(until) {
-                    process.consume(reader: reader, to: baseline)
-                    return finish(process: process, id: id, raw: collected, matched: until)
+                if !chunk.isEmpty {
+                    collected += chunk
+                    // Only the end is ever shown (capped at 16K), so a chatty process can't grow this without bound.
+                    if collected.utf8.count > Self.outputCap * 4 {
+                        collected = String(collected.suffix(Self.outputCap * 2))
+                        droppedEarlier = true
+                    }
+                    let searched = searchedTail + PTYText.clean(chunk)
+                    if searched.contains(until) {
+                        process.consume(reader: reader, to: baseline)
+                        return finish(process: process, id: id, raw: Self.marked(collected, droppedEarlier), matched: until)
+                    }
+                    searchedTail = String(searched.suffix(until.count))
                 }
                 if !running {
                     process.consume(reader: reader, to: baseline)
-                    return finish(process: process, id: id, raw: collected, matched: nil)
+                    return finish(process: process, id: id, raw: Self.marked(collected, droppedEarlier), matched: nil)
                 }
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                // A cancelled task's sleep returns at once: without this the loop would spin flat out until the
+                // deadline after Stop, and the chat would stay "stopping" with it.
+                do { try await Task.sleep(nanoseconds: 250_000_000) } catch { stopped = true; break }
             }
-            let cleaned = PTYText.clean(collected)
+            let cleaned = PTYText.clean(Self.marked(collected, droppedEarlier))
             process.consume(reader: reader, to: baseline)
+            if stopped {
+                return .init(output: """
+                    Stopped waiting for "\(until)" from \(id).
+                    Output seen while waiting:
+                    \(Self.cap(cleaned))
+                    """)
+            }
             return .init(output: """
                 No line matching "\(until)" within \(Int(timeout))s of \(id).
                 Output seen while waiting:
@@ -453,8 +595,21 @@ public struct ProcessReadTool: ToolExecutor {
         return .init(output: (head.isEmpty ? "" : head.joined(separator: " ") + "\n") + body)
     }
 
-    static func cap(_ s: String, limit: Int = 16_000) -> String {
+    static let outputCap = 16_000
+
+    static func cap(_ s: String, limit: Int = outputCap) -> String {
         s.count > limit ? "… [truncated \(s.count - limit) chars] …\n" + String(s.suffix(limit)) : s
+    }
+
+    private static func marked(_ raw: String, _ droppedEarlier: Bool) -> String {
+        droppedEarlier ? "… [earlier output dropped] …\n" + raw : raw
+    }
+
+    /// The read cursor for this chat's agent loop (its subagents share it): keyed by the owning chat as well, so
+    /// two chats never consume each other's output.
+    static func reader(for context: ToolContext) -> String {
+        let role = context.policy.preset == .plan ? "plan" : "tool"
+        return "\(context.processOwner ?? "-"):\(role)"
     }
 }
 
@@ -488,7 +643,7 @@ public struct ProcessWriteTool: ToolExecutor {
 
     public func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
         guard let id = Self.string(args, "id"),
-              let process = manager.get(id) else {
+              let process = manager.get(id, owner: context.processOwner) else {
             return .init(output: "Error: no such process '\(Self.string(args, "id") ?? "?")' — check process_list.")
         }
         guard process.isRunning else {
@@ -544,7 +699,7 @@ public struct ProcessStopTool: ToolExecutor {
         guard let id = Self.string(args, "id") else {
             return .init(output: "Error: id is required.")
         }
-        guard manager.stop(id, kill: Self.bool(args, "force", default: false)) else {
+        guard manager.stop(id, kill: Self.bool(args, "force", default: false), owner: context.processOwner) else {
             return .init(output: "Error: no such process '\(id)'.")
         }
         return .init(output: "Stopped \(id).")
@@ -555,7 +710,7 @@ public struct ProcessListTool: ToolExecutor {
     public static let name = "process_list"
     public static let spec = ToolSpec(
         name: name,
-        description: "List background processes: id, state, pid, age, command. Use it to recover ids after a break or in a subagent.",
+        description: "List this chat's background processes: id, state, pid, age, command. Use it to recover ids after a break or in a subagent.",
         parameters: """
         {"type":"object","properties":{}}
         """
@@ -565,7 +720,7 @@ public struct ProcessListTool: ToolExecutor {
     public init(manager: ProcessManager = .shared) { self.manager = manager }
 
     public func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
-        let all = manager.all()
+        let all = manager.all(owner: context.processOwner)
         if all.isEmpty { return .init(output: "No background processes.") }
         let lines = all.map { "- \($0.summaryLine())" }.joined(separator: "\n")
         return .init(output: "Background processes:\n\(lines)")

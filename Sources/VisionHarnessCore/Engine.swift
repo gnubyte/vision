@@ -168,6 +168,9 @@ public struct EngineConfig: Sendable {
     public var depth: Int = 0
     /// Unattended work (a queue task, `/goal`): handed to the tools as `ToolContext.unattended`.
     public var unattended = false
+    /// The chat that owns the background processes this run starts (handed to the tools as
+    /// `ToolContext.processOwner`; a subagent keeps its parent's).
+    public var processOwner: String?
     /// How many pictures one request may carry, and how much of the window they may take. Older pictures roll
     /// off (see `ImageRollOff`); a server that names a lower limit corrects this for the rest of the run.
     public var imageBudget: ImageBudget = .standard
@@ -379,7 +382,8 @@ public struct Engine: Sendable {
                         fleet: fleet, roster: roster, agentTypes: agentTypes,
                         retry: config.retry, visionEnabled: config.visionEnabled,
                         temperature: config.temperature, maxOutputTokens: config.maxOutputTokens,
-                        unattended: config.unattended, fileLedger: fileLedger)
+                        unattended: config.unattended, fileLedger: fileLedger,
+                        processOwner: config.processOwner)
         }
 
         // What the user sent while the run works joins the conversation here, between steps — never between a tool
