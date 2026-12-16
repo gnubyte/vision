@@ -477,11 +477,8 @@ public struct Engine: Sendable {
                 meter.callStarted()
                 do {
                     // A server that is out of request slots makes the call wait in the app; the chat hears where it
-                    // stands. (A task-local, so it reaches the client's own request task and any backup's.)
-                    let events = ModelRequestGate.$waitObserver.withValue({ ahead in sink(.waitingForModelSlot(ahead: ahead)) }) {
-                        client.stream(request)
-                    }
-                    for try await event in events {
+                    // stands.
+                    for try await event in Self.stream(request, on: client, sink: sink) {
                         if Task.isCancelled { throw CancellationError() }
                         switch event {
                         case .text(let d):
@@ -826,10 +823,7 @@ public struct Engine: Sendable {
                                  thinking: config.thinking)
         var text = ""
         do {
-            let events = ModelRequestGate.$waitObserver.withValue({ ahead in sink(.waitingForModelSlot(ahead: ahead)) }) {
-                client.stream(request)
-            }
-            for try await event in events {
+            for try await event in Self.stream(request, on: client, sink: sink) {
                 if Task.isCancelled { throw CancellationError() }
                 if case .text(let delta) = event {
                     text += delta
@@ -1047,6 +1041,17 @@ public struct Engine: Sendable {
     static func estimateScale(estimated: Int, counted: Int?, current: Double) -> Double {
         guard let counted, counted > 0, estimated > 0 else { return current }
         return min(1.6, max(1.0, Double(counted) / Double(estimated)))
+    }
+
+    /// `client.stream(request)`, with the chat told when the call waits for a model slot (see `ModelRequestGate`).
+    /// The observer is a task-local, so it reaches the client's own request task (and any backup's) when that task
+    /// is created, inside `stream`. Deliberately not async: only the synchronous `withValue` applies, whatever the
+    /// compiler's overload ranking in an async context.
+    static func stream(_ request: LLMRequest, on client: any LLMClient,
+                       sink: @escaping @Sendable (EngineEvent) -> Void) -> AsyncThrowingStream<LLMStreamEvent, Error> {
+        ModelRequestGate.$waitObserver.withValue({ ahead in sink(.waitingForModelSlot(ahead: ahead)) }) {
+            client.stream(request)
+        }
     }
 
     /// The characters one tool result may keep (the start and the end, the middle cut): 40K, or about 12% of a

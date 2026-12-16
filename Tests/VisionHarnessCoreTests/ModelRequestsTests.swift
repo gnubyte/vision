@@ -95,6 +95,7 @@ final class ModelRequestsTests: XCTestCase {
         OpenAIClient.streamIdleLimit = savedIdleLimit
         StallingServer.script = nil
         RouteCooldown.shared.reset()
+        OpenAIClient.idleLimits.reset()
         super.tearDown()
     }
 
@@ -183,6 +184,31 @@ final class ModelRequestsTests: XCTestCase {
         XCTAssertEqual(text, "Hello")
     }
 
+    func testAServerThatHoldsBackALongToolCallStillGetsThroughOnALaterTry() async throws {
+        // Ollama and LM Studio hold a tool call back until it is complete: after "I'll write the file" nothing
+        // arrives while a big write is generated. The first try may be cut by the watchdog; the next one on the same
+        // server must be given longer, or the same reply is cut forever.
+        OpenAIClient.streamIdleLimit = 1
+        StallingServer.reset { _ in .init(first: StallingServer.delta("I'll write it"),
+                                         rest: StallingServer.delta(" now") + StallingServer.end, delay: 1.5) }
+        let client = OpenAIClient(profile: route("buffered.test"))
+        do {
+            _ = try await collect(client)
+            XCTFail("the first try is cut after 1 s")
+        } catch {
+            guard case LLMError.sse(let why) = error else { return XCTFail("\(error)") }
+            XCTAssertTrue(why.hasPrefix(OpenAIClient.silentStreamPrefix), why)
+        }
+        let text = try await collect(client)
+        XCTAssertEqual(text, "I'll write it now", "the retry waits longer on a server that pauses this long")
+        // Never longer than the prefill timer, which bounded every silence before the watchdog.
+        for _ in 0..<20 { OpenAIClient.idleLimits.lengthen(OpenAIClient.idleKey(for: route("buffered.test")), after: 1_000) }
+        XCTAssertEqual(OpenAIClient.idleLimits.limit(for: OpenAIClient.idleKey(for: route("buffered.test")), base: 0.3),
+                       OpenAIClient.idleTimeout)
+        // Another server keeps the short limit.
+        XCTAssertEqual(OpenAIClient.idleLimits.limit(for: OpenAIClient.idleKey(for: route("other-buffered.test")), base: 0.3), 0.3)
+    }
+
     // MARK: Cancelling everything after a sleep
 
     func testCancelAllInFlightTurnsStreamsIntoARetryableError() async throws {
@@ -254,6 +280,13 @@ final class ModelRequestsTests: XCTestCase {
         XCTAssertFalse(RequestRetry.isQuotaExhausted("Quota exceeded for tokens per minute; resets in 20 s"),
                        "a per-minute quota heals in seconds")
         XCTAssertFalse(RequestRetry.isQuotaExhausted("Bedrock is throttling requests (Too many tokens, please wait)"))
+        // Gemini words a per-minute limit as "You exceeded your current quota" and says when to retry: not used up.
+        let gemini = #"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 10\nPlease retry in 41.37s.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"41s"}]}}"#
+        XCTAssertFalse(RequestRetry.isQuotaExhausted(gemini), "a limit that says to retry in seconds heals in seconds")
+        XCTAssertLessThan(RequestRetry.hint(for: OpenAIClient.throttle(status: 429, headers: [:], body: gemini)
+                                                ?? LLMError.http(429, gemini)) ?? 0,
+                          RequestRetry.quotaWait, "no fifteen-minute wait for every chat on the key")
+        XCTAssertTrue(RequestRetry.isQuotaExhausted(#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota"}}"#))
     }
 
     func testTheRetryWaitHonoursTheServerAndStaysWithinTheJitter() {
@@ -265,6 +298,10 @@ final class ModelRequestsTests: XCTestCase {
         // The server's wait wins when it is longer.
         XCTAssertEqual(RequestRetry.wait(backoff: 2, after: LLMError.throttled(status: 429, retryAfter: 30, body: ""), jitter: 1), 30)
         XCTAssertEqual(RequestRetry.wait(backoff: 16, after: LLMError.throttled(status: 429, retryAfter: 3, body: ""), jitter: 1), 16)
+        // A spread never goes below what the server asked for: retrying early only earns another refusal.
+        XCTAssertEqual(RequestRetry.wait(backoff: 2, after: LLMError.throttled(status: 429, retryAfter: 30, body: ""), jitter: 0.8), 30)
+        XCTAssertEqual(RequestRetry.wait(backoff: 2, after: LLMError.throttled(status: 429, retryAfter: 30, body: ""), jitter: 1.2), 36,
+                       accuracy: 1e-9)
         // A quota error that named no time: the long wait.
         XCTAssertEqual(RequestRetry.wait(backoff: 2, after: LLMError.http(429, "insufficient_quota"), jitter: 1), RequestRetry.quotaWait)
         // An absurd Retry-After is capped.
@@ -370,6 +407,20 @@ final class ModelRequestsTests: XCTestCase {
         let held = try await gate.acquire(key: "drop.test:80", limit: 1)
         XCTAssertEqual(gate.load(key: "drop.test:80").running, 1)
         held.release()
+    }
+
+    func testAPositionAnnouncedLateNeverOverwritesTheSlotBeingFree() {
+        // Positions are announced from whichever chat released a slot, outside the gate's lock: one can land after
+        // the waiter already has its slot, and must not leave "waiting for a slot" on screen for the whole reply.
+        let heard = Recorder<Int?>()
+        let reporter = ModelRequestGate.WaitReporter { heard.add($0) }
+        reporter.report(2, stamp: 1)
+        reporter.report(0, stamp: 3)
+        reporter.report(1, stamp: 2)    // older news, arriving late
+        reporter.finish()
+        reporter.report(0, stamp: 4)    // after the slot was given: dropped
+        reporter.finish()               // once
+        XCTAssertEqual(heard.all, [2, 0, nil])
     }
 
     func testTheGateKeyIsTheServer() {

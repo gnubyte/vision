@@ -83,11 +83,13 @@ public enum RequestRetry {
 
     /// The wait before the next attempt: the policy's backoff, or what the server (or another chat on the same
     /// route) asked for if that is longer, spread by ±20% so twenty chats that failed together don't retry in
-    /// lockstep. `jitter` is a test hook.
+    /// lockstep — but never shorter than the server's own wait, since trying before it only earns another refusal
+    /// (and the shared cool-down would refuse it anyway). `jitter` is a test hook.
     public static func wait(backoff: TimeInterval, after error: Error,
                             jitter: Double = Double.random(in: 0.8...1.2)) -> TimeInterval {
-        let floor = max(0, backoff, hint(for: error) ?? 0)
-        return floor * min(max(jitter, 0.8), 1.2)
+        let asked = max(0, hint(for: error) ?? 0)
+        let floor = max(0, backoff, asked)
+        return max(asked, floor * min(max(jitter, 0.8), 1.2))
     }
 
     /// The wait an error itself asks for, if any: a throttled reply's Retry-After, or the long wait of a used-up
@@ -111,9 +113,13 @@ public enum RequestRetry {
     /// heals in seconds and is not one.
     public static func isQuotaExhausted(_ body: String) -> Bool {
         let text = body.lowercased()
-        if text.contains("insufficient_quota") || text.contains("exceeded your current quota") { return true }
-        let shortWindow = ["per minute", "per second", "per-minute", "per-second", "/min", "tokens per", "requests per"]
+        if text.contains("insufficient_quota") { return true }
+        // Gemini words its per-minute limits as "You exceeded your current quota" too, and says to retry in
+        // seconds ("Please retry in 41.37s", a RetryInfo `retryDelay`): those heal in seconds.
+        let shortWindow = ["per minute", "per second", "per-minute", "per-second", "/min", "tokens per", "requests per",
+                           "retry in", "retrydelay", "perminute", "persecond"]
         if shortWindow.contains(where: text.contains) { return false }
+        if text.contains("exceeded your current quota") { return true }
         return (text.contains("usage limit") || text.contains("quota")) && text.contains("reset")
     }
 

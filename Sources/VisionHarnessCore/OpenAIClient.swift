@@ -62,6 +62,13 @@ public struct OpenAIClient: LLMClient {
     /// What the silent-stream error's reason starts with (`FailoverClient` reads it as a timeout).
     static let silentStreamPrefix = "no data from the server for"
 
+    /// The mid-reply limit in force per server: `streamIdleLimit`, lengthened on a server whose replies the
+    /// watchdog had to cut (see `StreamIdleLimits`).
+    static let idleLimits = StreamIdleLimits(cap: idleTimeout)
+
+    /// Which server a reply's silence is judged by: its host and port, whatever the model or key.
+    static func idleKey(for profile: ProviderProfile) -> String { ModelRequestGate.key(for: profile) }
+
     /// Connections a model session may open to one server (see `init`).
     public static let maxConnectionsPerHost = 64
 
@@ -436,11 +443,15 @@ public struct OpenAIClient: LLMClient {
 
         var stream = StreamState()
 
-        // Once the reply has started, a stream that goes quiet for `streamIdleLimit` is cancelled here and
+        // Once the reply has started, a stream that goes quiet for `streamIdleLimit` (longer on a server that
+        // needed it: see `idleLimits`) is cancelled here and
         // retried, rather than waiting out URLSession's ten-minute timer (which also stops counting while the Mac
         // sleeps). Before the first output the long timer alone applies: that silence is the prefill.
-        let idle = StreamIdleWatch(limit: Self.streamIdleLimit)
-        let watchdog = idle.watch { [task = bytes.task] in task.cancel() }
+        let idleKey = Self.idleKey(for: profile)
+        let idleLimit = Self.idleLimits.limit(for: idleKey, base: Self.streamIdleLimit)
+        let idle = StreamIdleWatch(limit: idleLimit)
+        let inFlight = SessionTaskHandle(bytes.task)
+        let watchdog = idle.watch { inFlight.cancel() }
         defer { watchdog.cancel() }
 
         // Assemble complete lines from raw bytes so UTF-8 sequences that
@@ -463,7 +474,9 @@ public struct OpenAIClient: LLMClient {
             }
         } catch {
             if idle.didFire, !Task.isCancelled {
-                throw LLMError.sse("\(Self.silentStreamPrefix) \(Int(Self.streamIdleLimit)) s after the reply started")
+                // The retry gets longer: this server may be one that holds a long tool call back until it's whole.
+                Self.idleLimits.lengthen(idleKey, after: idleLimit)
+                throw LLMError.sse("\(Self.silentStreamPrefix) \(Int(idleLimit.rounded())) s after the reply started")
             }
             throw error
         }

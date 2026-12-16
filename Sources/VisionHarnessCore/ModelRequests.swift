@@ -70,8 +70,40 @@ public final class ModelRequestGate: @unchecked Sendable {
 
     private struct Waiter {
         let id: UInt64
-        let continuation: CheckedContinuation<Bool, Error>
-        let observer: (@Sendable (Int?) -> Void)?
+        let continuation: CheckedContinuation<Void, Error>
+        let reporter: WaitReporter?
+    }
+
+    /// One waiter's place in line, told to its observer in order. Positions are announced by whichever chat gave
+    /// a slot back, after the gate's lock is dropped, so an older position can arrive after a newer one — or after
+    /// the waiter already has its slot, which would leave "waiting for a slot" on screen for the whole reply. Each
+    /// position carries a stamp taken under the gate's lock; older ones, and any after `finish`, are dropped.
+    final class WaitReporter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let observer: @Sendable (Int?) -> Void
+        private var lastStamp: UInt64 = 0
+        private var reported = false
+        private var finished = false
+
+        init(_ observer: @escaping @Sendable (Int?) -> Void) { self.observer = observer }
+
+        func report(_ ahead: Int, stamp: UInt64) {
+            lock.withLock {
+                guard !finished, stamp > lastStamp else { return }
+                lastStamp = stamp
+                reported = true
+                observer(ahead)
+            }
+        }
+
+        /// The wait is over (a slot, or Stop): nil, once, if a position was ever told.
+        func finish() {
+            lock.withLock {
+                guard !finished else { return }
+                finished = true
+                if reported { observer(nil) }
+            }
+        }
     }
 
     private struct Lane {
@@ -83,6 +115,8 @@ public final class ModelRequestGate: @unchecked Sendable {
     private let lock = NSLock()
     private var lanes: [String: Lane] = [:]
     private var nextID: UInt64 = 0
+    /// Orders position announcements (see `WaitReporter`).
+    private var nextStamp: UInt64 = 0
 
     public init() {}
 
@@ -124,14 +158,16 @@ public final class ModelRequestGate: @unchecked Sendable {
     public func acquire(key: String, limit: Int?) async throws -> Slot {
         guard let limit, limit > 0 else { return Slot(nil) }
         try Task.checkCancellation()
-        let observer = Self.waitObserver
+        let reporter = Self.waitObserver.map(WaitReporter.init)
+        // However the wait ends, the chat hears it is over (when it heard it was waiting).
+        defer { reporter?.finish() }
         let id: UInt64 = lock.withLock {
             nextID &+= 1
             return nextID
         }
-        let waited = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, Error>) in
-                enum Outcome { case run, cancelled, queued(Int) }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                enum Outcome { case run, cancelled, queued(ahead: Int, stamp: UInt64) }
                 // Cancellation is checked under the lock: a cancel that lands before the waiter is queued is seen
                 // here, and one that lands after finds it in the queue (`onCancel` below takes the same lock).
                 let outcome: Outcome = lock.withLock {
@@ -143,14 +179,15 @@ public final class ModelRequestGate: @unchecked Sendable {
                         lanes[key] = lane
                         return .run
                     }
-                    lane.queue.append(Waiter(id: id, continuation: continuation, observer: observer))
+                    lane.queue.append(Waiter(id: id, continuation: continuation, reporter: reporter))
                     lanes[key] = lane
-                    return .queued(lane.queue.count - 1)
+                    nextStamp &+= 1
+                    return .queued(ahead: lane.queue.count - 1, stamp: nextStamp)
                 }
                 switch outcome {
-                case .run: continuation.resume(returning: false)
+                case .run: continuation.resume()
                 case .cancelled: continuation.resume(throwing: CancellationError())
-                case .queued(let ahead): observer?(ahead)
+                case .queued(let ahead, let stamp): reporter?.report(ahead, stamp: stamp)
                 }
             }
         } onCancel: {
@@ -164,7 +201,6 @@ public final class ModelRequestGate: @unchecked Sendable {
             // The ones behind it moved up.
             if removed != nil { announcePositions(key) }
         }
-        if waited { observer?(nil) }
         return Slot { [self] in release(key: key) }
     }
 
@@ -184,14 +220,17 @@ public final class ModelRequestGate: @unchecked Sendable {
             }
             lanes[key] = lane.running == 0 && lane.queue.isEmpty ? nil : lane
         }
-        for waiter in admitted { waiter.continuation.resume(returning: true) }
+        for waiter in admitted { waiter.continuation.resume() }
         if !admitted.isEmpty { announcePositions(key) }
     }
 
     /// Tell everyone still waiting on `key` where they stand now.
     private func announcePositions(_ key: String) {
-        let waiting: [(@Sendable (Int?) -> Void)?] = lock.withLock { lanes[key]?.queue.map(\.observer) ?? [] }
-        for (ahead, observer) in waiting.enumerated() { observer?(ahead) }
+        let (waiting, stamp) = lock.withLock { () -> ([WaitReporter?], UInt64) in
+            nextStamp &+= 1
+            return (lanes[key]?.queue.map(\.reporter) ?? [], nextStamp)
+        }
+        for (ahead, reporter) in waiting.enumerated() { reporter?.report(ahead, stamp: stamp) }
     }
 }
 
@@ -298,9 +337,45 @@ final class StreamIdleWatch: @unchecked Sendable {
                     onIdle()
                     return
                 }
-                let wait = min(max(left ?? 1, 0.05), left == nil ? 1 : 5)
+                // Disarmed, it looks often enough that arming is noticed within a fraction of the limit.
+                let wait = left.map { min(max($0, 0.05), 5) } ?? min(1, max(limit / 4, 0.05))
                 try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
             }
         }
     }
+}
+
+/// How long a started reply may go quiet on each server: `OpenAIClient.streamIdleLimit`, doubled each time the
+/// watchdog cuts a reply there. Some servers (Ollama, LM Studio) send nothing while the model writes a tool call and
+/// send the call only once it is complete, so a big file write is minutes of silence in the middle of a reply. Cut
+/// at the same limit every time, its retry would be cut too, forever; lengthened, a later try gets through. Never
+/// longer than `cap` (the prefill timer, which bounded every silence before the watchdog existed), so the worst case
+/// is how it always was. Kept for the app's run: a server that pauses like this keeps doing it.
+final class StreamIdleLimits: @unchecked Sendable {
+    private let lock = NSLock()
+    private let cap: TimeInterval
+    private var limits: [String: TimeInterval] = [:]
+
+    init(cap: TimeInterval) { self.cap = cap }
+
+    /// The limit for a reply on `key`'s server now.
+    func limit(for key: String, base: TimeInterval) -> TimeInterval {
+        lock.withLock { min(cap, max(base, limits[key] ?? base)) }
+    }
+
+    /// The watchdog cut a reply on `key`'s server after `limit` seconds of silence: allow twice that next time.
+    func lengthen(_ key: String, after limit: TimeInterval) {
+        lock.withLock { limits[key] = min(cap, max(limits[key] ?? 0, limit * 2)) }
+    }
+
+    /// Forget what was learned (tests).
+    func reset() { lock.withLock { limits.removeAll() } }
+}
+
+/// A URLSession task carried into the watchdog's task. URLSessionTask is thread-safe, but not marked Sendable in
+/// every SDK this is built with.
+final class SessionTaskHandle: @unchecked Sendable {
+    private let task: URLSessionTask
+    init(_ task: URLSessionTask) { self.task = task }
+    func cancel() { task.cancel() }
 }
