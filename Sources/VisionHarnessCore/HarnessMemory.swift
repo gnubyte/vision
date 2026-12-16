@@ -262,7 +262,12 @@ public struct HarnessMemory: Sendable {
                     let day = file.url.deletingPathExtension().lastPathComponent
                     let target = memoryDirectory.appendingPathComponent("\(day).md")
                     try? FileManager.default.createDirectory(at: memoryDirectory, withIntermediateDirectories: true)
-                    var log = (try? String(contentsOf: target, encoding: .utf8)) ?? "# \(day)\n\n"
+                    // An unreadable day's log is set aside first; one that can't be moved isn't written over.
+                    guard let existing = Self.readOrSetAside(target) else {
+                        report.linesSkipped += 1
+                        continue
+                    }
+                    var log = existing.isEmpty ? "# \(day)\n\n" : existing
                     if !log.hasSuffix("\n") { log += "\n" }
                     log += entry + "\n"
                     try? log.write(to: target, atomically: true, encoding: .utf8)
@@ -274,7 +279,10 @@ public struct HarnessMemory: Sendable {
                     report.target = memoryFile
                 } else {
                     let target = dailyFile()
-                    var log = (try? String(contentsOf: target, encoding: .utf8)) ?? ""
+                    guard var log = Self.readOrSetAside(target) else {
+                        report.linesSkipped += 1
+                        continue
+                    }
                     if !log.hasSuffix("\n") { log += "\n" }
                     log += entry + "\n"
                     try? log.write(to: target, atomically: true, encoding: .utf8)

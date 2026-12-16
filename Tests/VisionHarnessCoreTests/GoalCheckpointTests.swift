@@ -100,4 +100,17 @@ final class GoalCheckpointTests: XCTestCase {
         XCTAssertTrue(clipped.hasSuffix("THE END"))
         XCTAssertEqual(clipped.count, 101)
     }
+
+    func testACheckpointThatCantBeWrittenSaysSo() throws {
+        // A file where the folder should be: the write fails.
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let blocker = dir.appendingPathComponent("blocked")
+        try Data().write(to: blocker)
+        let store = GoalCheckpointStore(directory: blocker)
+        let reported = expectation(description: "reported")
+        store.onWriteError = { _ in reported.fulfill() }
+        store.save(GoalCheckpoint(chatID: "c", goal: "g", roundsDone: 0, steps: [], lastSummary: "", status: .stopped))
+        wait(for: [reported], timeout: 2)
+        GoalCheckpointStore.waitForWrites()
+    }
 }

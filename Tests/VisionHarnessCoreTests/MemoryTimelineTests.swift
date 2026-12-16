@@ -117,4 +117,14 @@ final class MemoryTimelineTests: XCTestCase {
         XCTAssertEqual(memory.timeline().first?.text, "Prefers tabs.")
         XCTAssertTrue(memory.timeline().first?.exactTime ?? false, "and the new line has its record")
     }
+
+    func testAMemoryFileThatIsNotTextIsSetAsideBeforeALineIsAdded() throws {
+        try memory.setUp()
+        try Data([0xFF, 0xFE, 0x00, 0xD8]).write(to: memory.memoryFile)
+        memory.append("Kept apart.", durable: true)
+        let names = try FileManager.default.contentsOfDirectory(at: memory.memoryFile.deletingLastPathComponent(),
+                                                                includingPropertiesForKeys: nil).map(\.lastPathComponent)
+        XCTAssertTrue(names.contains { $0.hasPrefix("MEMORY.unreadable-") && $0.hasSuffix(".md") }, "\(names)")
+        XCTAssertTrue(try String(contentsOf: memory.memoryFile, encoding: .utf8).contains("Kept apart."))
+    }
 }
