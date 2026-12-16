@@ -244,39 +244,35 @@ public struct GitSync: Sendable {
 // MARK: - The real runner (a Process per call)
 
 extension GitSync {
-    /// Runs `git` with a Process on a pool thread. No output capture limits —
-    /// the commands above are quiet by design.
+    /// The most output a git call keeps (a huge diff or status is cut here; git
+    /// still runs to the end, the rest is read and dropped).
+    static let maxOutput = 8 << 20
+
+    /// Runs `git` as a child process. Output is read while git runs (a diff or
+    /// status bigger than the pipe buffer would otherwise stall git until the
+    /// timeout), the timeout stops git and the process group it leads (hooks,
+    /// ssh), and cancelling the calling task does the same at once.
     public static func processRunner() -> Runner {
         let runner: Runner = { cwd, args, timeout in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            var git = "/usr/bin/git"
             // Fall back to the common Homebrew location when /usr/bin/git is
             // absent (older systems).
-            if !FileManager.default.isExecutableFile(atPath: process.executableURL!.path) {
-                process.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/git")
+            if !FileManager.default.isExecutableFile(atPath: git) {
+                git = "/opt/homebrew/bin/git"
             }
-            process.arguments = args
-            process.currentDirectoryURL = URL(fileURLWithPath: cwd)
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            process.standardInput = FileHandle.nullDevice
-            do {
-                try process.run()
-            } catch {
-                return (127, "git could not be launched: \(error.localizedDescription)")
+            let result = await ChildProcess.run(git, args, timeout: timeout,
+                                                currentDirectory: URL(fileURLWithPath: cwd),
+                                                mergeError: true, outputCap: maxOutput)
+            if let launchError = result.launchError {
+                return (127, launchError)
             }
-            let deadline = Date().addingTimeInterval(timeout)
-            while process.isRunning && Date() < deadline {
-                try? await Task.sleep(nanoseconds: 50_000_000)
+            if result.cancelled {
+                return (130, "git \(args.first ?? "") was cancelled")
             }
-            if process.isRunning {
-                process.terminate()
+            if result.timedOut {
                 return (124, "git \(args.first ?? "") timed out after \(Int(timeout))s")
             }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let text = String(decoding: data, as: UTF8.self)
-            return (process.terminationStatus, text)
+            return (result.status, String(decoding: result.output, as: UTF8.self))
         }
         return runner
     }

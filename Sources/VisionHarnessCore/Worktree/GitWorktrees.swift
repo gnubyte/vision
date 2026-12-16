@@ -258,7 +258,8 @@ public struct GitWorktrees: Sendable {
     public func commitAll(_ ref: WorktreeRef, message: String) async throws {
         let add = await git(ref.worktreePath, ["add", "-A"])
         guard add.code == 0 else { throw WorktreeError.git("git add failed: \(Self.trimmed(add.output))") }
-        let commit = await git(ref.worktreePath, ["commit", "-m", message])
+        // Quiet: the summary lists every created file, which nobody reads (failures still say why).
+        let commit = await git(ref.worktreePath, ["commit", "-q", "-m", message])
         guard commit.code == 0 else { throw WorktreeError.git("git commit failed: \(Self.trimmed(commit.output))") }
     }
 
@@ -293,7 +294,7 @@ public struct GitWorktrees: Sendable {
         }
 
         let oneLine = title.split(separator: "\n").first.map(String.init) ?? title
-        let merged = await git(ref.repoPath, ["merge", fastForward ? "--ff" : "--no-ff", "--no-edit",
+        let merged = await git(ref.repoPath, ["merge", "-q", fastForward ? "--ff" : "--no-ff", "--no-edit",
                                               "-m", "Merge \(ref.branch): \(oneLine)", ref.branch])
         if merged.code == 0 { return .merged(commits: current.ahead) }
 

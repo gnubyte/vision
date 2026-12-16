@@ -1,0 +1,224 @@
+import XCTest
+import Darwin
+@testable import VisionHarnessCore
+
+// MARK: - Helper programs can't wedge the caller
+
+final class ChildProcessTests: XCTestCase {
+    /// Whether a process whose command line contains `marker` is still running.
+    private func running(_ marker: String) -> Bool {
+        let pgrep = Process()
+        pgrep.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        pgrep.arguments = ["-f", marker]
+        pgrep.standardOutput = FileHandle.nullDevice
+        pgrep.standardError = FileHandle.nullDevice
+        do { try pgrep.run() } catch { return false }
+        pgrep.waitUntilExit()
+        return pgrep.terminationStatus == 0
+    }
+
+    private func gone(_ marker: String, within seconds: TimeInterval = 6) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if !running(marker) { return true }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return !running(marker)
+    }
+
+    /// Kills anything a failed test left behind.
+    private func reap(_ marker: String) {
+        let pkill = Process()
+        pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        pkill.arguments = ["-9", "-f", marker]
+        pkill.standardOutput = FileHandle.nullDevice
+        pkill.standardError = FileHandle.nullDevice
+        if (try? pkill.run()) != nil { pkill.waitUntilExit() }
+    }
+
+    func testOutputFarBeyondThePipeBufferOnBothPipesDoesNotDeadlock() async {
+        // 400 KB on stdout and 300 KB on stderr, interleaved: a reader that blocks on one pipe stalls the program on
+        // the other.
+        let script = "head -c 300000 /dev/zero | tr '\\0' e >&2 & head -c 400000 /dev/zero | tr '\\0' o; wait"
+        let started = Date()
+        let result = await ChildProcess.run("/bin/sh", ["-c", script], timeout: 20)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10)
+        XCTAssertTrue(result.ok, "\(result.status) \(result.launchError ?? "")")
+        XCTAssertEqual(result.output.count, 400_000)
+        XCTAssertEqual(result.error.count, 300_000)
+    }
+
+    func testRunBinaryWithLargeOutputHonoursItsDeadline() async {
+        // Prints far more than a pipe holds, then never exits.
+        let marker = "vision-wedge-\(UUID().uuidString.prefix(8))"
+        defer { reap(marker) }
+        let script = "head -c 300000 /dev/zero | tr '\\0' x; sleep 30; : \(marker)"
+        let started = Date()
+        let result = await runBinary("/bin/sh", ["-c", script], timeout: 0.5)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 8, "stopped at the deadline, not after the sleep")
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertEqual(result.out.count, 300_000, "what it printed before the deadline is kept")
+        XCTAssertTrue(String(decoding: result.err, as: UTF8.self).contains("didn't finish within"))
+        let stopped = await gone(marker)
+        XCTAssertTrue(stopped, "the helper is killed")
+    }
+
+    func testOutputBeyondTheCapIsReadAndDropped() async {
+        let result = await ChildProcess.run("/bin/sh", ["-c", "head -c 500000 /dev/zero"], timeout: 20,
+                                            outputCap: 1_000)
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(result.output.count, 1_000)
+    }
+
+    func testCancellationStopsTheProgramAndItsGroupAtOnce() async {
+        let marker = "vision-cancel-\(UUID().uuidString.prefix(8))"
+        defer { reap(marker) }
+        // The inner shell is a grandchild: stopping only the direct child would leave it holding the pipe.
+        let call = Task {
+            await ChildProcess.run("/bin/sh", ["-c", "sh -c 'sleep 30; : \(marker)' & wait"], timeout: 60)
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while !running(marker) && Date() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertTrue(running(marker), "the grandchild started")
+        let started = Date()
+        call.cancel()
+        let result = await call.value
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5, "cancelling answers at once")
+        XCTAssertTrue(result.cancelled)
+        XCTAssertFalse(result.ok)
+        let stopped = await gone(marker)
+        XCTAssertTrue(stopped, "the whole process group is stopped")
+    }
+
+    func testAProgramThatCannotStartIsAnErrorNotACrash() async {
+        let result = await ChildProcess.run("/nonexistent/vision-no-such-binary", [], timeout: 5)
+        XCTAssertNotNil(result.launchError)
+        XCTAssertFalse(result.ok)
+        XCTAssertEqual(result.status, -1)
+
+        let binary = await runBinary("/nonexistent/vision-no-such-binary", [], timeout: 5)
+        XCTAssertEqual(binary.status, -1)
+        XCTAssertTrue(String(decoding: binary.err, as: UTF8.self).contains("couldn't be started"))
+    }
+
+    func testExitStatusAndSignalsAreReported() async {
+        let failed = await ChildProcess.run("/bin/sh", ["-c", "echo out; echo err >&2; exit 3"], timeout: 10)
+        XCTAssertEqual(failed.status, 3)
+        XCTAssertEqual(String(decoding: failed.output, as: UTF8.self), "out\n")
+        XCTAssertEqual(String(decoding: failed.error, as: UTF8.self), "err\n")
+        let merged = await ChildProcess.run("/bin/sh", ["-c", "echo out; echo err >&2"], timeout: 10, mergeError: true)
+        XCTAssertTrue(String(decoding: merged.output, as: UTF8.self).contains("err"))
+        let killed = await ChildProcess.run("/bin/sh", ["-c", "kill -9 $$"], timeout: 10)
+        XCTAssertEqual(killed.status, 128 + 9)
+    }
+
+    func testTheGitRunnerSurvivesHugeOutput() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("vision-git-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("big.txt")
+        let line = String(repeating: "x", count: 99) + "\n"
+        try String(repeating: line, count: 3_000).write(to: file, atomically: true, encoding: .utf8)   // ~300 KB
+        let run = GitSync.processRunner()
+        let started = Date()
+        let diff = await run(dir.path, ["diff", "--no-color", "--no-index", "--", "/dev/null", file.path], 15)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10, "a diff bigger than the pipe buffer doesn't stall git")
+        XCTAssertEqual(diff.code, 1, "--no-index exits 1 when the files differ")
+        XCTAssertGreaterThan(diff.output.utf8.count, 300_000)
+    }
+
+    func testTheGitRunnerStopsWhenCancelled() async {
+        // `git -c alias` running a shell command that never ends stands in for a hung fetch or hook.
+        let marker = "vision-git-cancel-\(UUID().uuidString.prefix(8))"
+        defer { reap(marker) }
+        let run = GitSync.processRunner()
+        let call = Task { await run(NSTemporaryDirectory(), ["-c", "alias.hang=!sleep 30; : \(marker)", "hang"], 60) }
+        let deadline = Date().addingTimeInterval(5)
+        while !running(marker) && Date() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
+        let started = Date()
+        call.cancel()
+        let result = await call.value
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
+        XCTAssertEqual(result.code, 130)
+        let stopped = await gone(marker)
+        XCTAssertTrue(stopped, "git and what it started are stopped")
+    }
+}
+
+// MARK: - Images without a helper program
+
+final class ImagePipelineInProcessTests: XCTestCase {
+    private func temp(_ name: String) -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("vision-img-\(UUID().uuidString.prefix(6))-\(name)")
+    }
+
+    func testViewingAFileLeavesItAloneAndDownscales() throws {
+        let url = temp("big.png")
+        let original = makeTestImage(width: 3200, height: 1000)
+        try original.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let out = try XCTUnwrap(ImagePipeline.prepare(imageAt: url, longEdge: 1600))
+        let dims = try XCTUnwrap(ImageSize.dimensions(of: out))
+        XCTAssertEqual(dims.width, 1600)
+        XCTAssertEqual(try Data(contentsOf: url), original, "the user's file is only read")
+    }
+
+    func testASmallJPEGComesBackAsItIs() throws {
+        let url = temp("small.jpg")
+        let original = makeTestImage(width: 400, height: 300, jpeg: true)
+        try original.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertEqual(ImagePipeline.prepare(imageAt: url, longEdge: 1600), original)
+    }
+
+    func testABigJPEGStaysJPEG() throws {
+        let out = try XCTUnwrap(ImagePipeline.downscale(makeTestImage(width: 4000, height: 3000, jpeg: true), longEdge: 1600))
+        XCTAssertEqual(Array(out.prefix(2)), [0xFF, 0xD8])
+        XCTAssertEqual(ImageSize.dimensions(of: out)?.width, 1600)
+    }
+
+    func testCapturesAreAlwaysReencodedSoIdenticalFramesCompareEqual() throws {
+        let first = temp("a.png"), second = temp("b.png")
+        try makeTestImage(width: 200, height: 100).write(to: first)
+        try makeTestImage(width: 200, height: 100).write(to: second)
+        let a = try XCTUnwrap(ImagePipeline.prepare(pngAt: first, longEdge: 1280))
+        let b = try XCTUnwrap(ImagePipeline.prepare(pngAt: second, longEdge: 1280))
+        XCTAssertEqual(a, b)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path), "the capture is deleted")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
+    }
+
+    func testNotAnImageFallsBackToTheBytesAndAMissingFileIsNil() throws {
+        let url = temp("noise.png")
+        let bytes = Data((0..<200).map { UInt8($0) })
+        try bytes.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertEqual(ImagePipeline.prepare(imageAt: url, longEdge: 1600), bytes)
+        XCTAssertNil(ImagePipeline.prepare(imageAt: temp("missing.png"), longEdge: 1600))
+    }
+
+    func testTheAttachmentNameMatchesTheBytes() {
+        let png = makeTestImage(width: 10, height: 10)
+        let jpeg = makeTestImage(width: 10, height: 10, jpeg: true)
+        XCTAssertEqual(ImagePipeline.attachmentName("photo.heic", for: png), "photo.png")
+        XCTAssertEqual(ImagePipeline.attachmentName("shot.png", for: png), "shot.png")
+        XCTAssertEqual(ImagePipeline.attachmentName("photo.JPEG", for: jpeg), "photo.JPEG")
+        XCTAssertEqual(ImagePipeline.attachmentName("scan.tiff", for: jpeg), "scan.jpg")
+        XCTAssertEqual(ImagePipeline.attachmentName("odd.webp", for: Data([1, 2, 3, 4])), "odd.webp")
+    }
+
+    func testViewImageNeedsNoHelperProgram() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("vision-view-\(UUID().uuidString.prefix(6))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try makeTestImage(width: 2400, height: 1200).write(to: dir.appendingPathComponent("wide.tiff"))
+        let context = ToolContext(workspace: dir, policy: PermissionPolicy(preset: .fullAccess, workspaceRoot: dir),
+                                  client: ScriptedClient(turns: []), registry: ToolRegistry(tools: []))
+        let result = await ViewImageTool().execute(args: JSONString(#"{"file_path":"wide.tiff"}"#), in: context)
+        XCTAssertTrue(result.output.hasPrefix("Loaded wide.tiff"), result.output)
+        let picture = try XCTUnwrap(result.images.first)
+        XCTAssertEqual(picture.name, "wide.png", "re-encoded as PNG, and named so")
+        XCTAssertEqual(picture.mime, "image/png")
+        XCTAssertEqual(ImageSize.dimensions(of: picture.data)?.width, 1600)
+    }
+}

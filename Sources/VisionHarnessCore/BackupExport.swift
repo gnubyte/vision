@@ -227,9 +227,20 @@ public enum BackupExport {
                            out.lastPathComponent, zipURL.lastPathComponent]
             p.currentDirectoryURL = destination
             p.standardError = FileHandle.nullDevice
-            try? p.run()
-            p.waitUntilExit()
-            if p.terminationStatus == 0, fm.fileExists(atPath: zipURL.path) {
+            // A ditto that can't start (out of processes or files) just means no zip: the folder backup stands.
+            // Reading the status of a process that never ran would crash the app.
+            var zipped = false
+            do {
+                try p.run()
+                p.waitUntilExit()
+                zipped = p.terminationStatus == 0
+            } catch {
+                manifest.errors.append("Couldn't zip the backup: \(error.localizedDescription)")
+                if let updated = try? JSONEncoder().encode(manifest) {
+                    try? updated.write(to: out.appendingPathComponent("manifest.json"))
+                }
+            }
+            if zipped, fm.fileExists(atPath: zipURL.path) {
                 manifest.zippedPath = zipURL.lastPathComponent
                 if let updated = try? JSONEncoder().encode(manifest) {
                     try? updated.write(to: out.appendingPathComponent("manifest.json"))
