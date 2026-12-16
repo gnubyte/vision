@@ -208,6 +208,19 @@ final class AppModel {
         spark.startMonitoring()
         // The menu-bar icon and the menus follow whether anything works, not every change behind it.
         transport.watchAnyWorkRunning()
+        // While agents work the Mac doesn't idle-sleep and App Nap leaves the app alone (one activity, held while
+        // anything works — see `AppTransport.reconcileKeepAwake`).
+        transport.watchKeepAwake()
+        // Chats that need the user show on the Dock icon and in the menu bar, window or not.
+        transport.onAttentionChanged = { old, new in AttentionSignal.show(old: old, new: new) }
+        transport.watchAttention()
+        // Coming back to the app with a chat open is looking at it: its error no longer needs a badge.
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil,
+                                               queue: .main) { [weak transport] _ in
+            MainActor.assumeIsolated {
+                if let open = transport?.selected, open.unseenError { open.unseenError = false }
+            }
+        }
 
         // The agent's scheduling tools work on the same store as the calendar.
         transport.scheduleFromAgent = { [weak self] automation in self?.saveAutomation(automation) }

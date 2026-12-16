@@ -204,6 +204,14 @@ public final class SessionVM: Identifiable {
         didSet { if !running, oldValue { clearToolsInFlight() } }
     }
     public var stopping: Bool = false
+    /// When Stop was last pressed: Force Stop is offered once a run is still stopping some seconds after it.
+    @ObservationIgnored public var stopRequestedAt: Date?
+    /// The token of the run working in this chat now, bumped when a run starts and when Force Stop lets one go (see
+    /// `AppTransport.beginRun`). A run that finds the token changed under it is no longer the chat's, and leaves it alone.
+    @ObservationIgnored public var runGeneration = 0
+    /// A turn here ended in an error while the user wasn't looking at the chat: it counts towards the Dock badge until
+    /// the chat is opened. Not kept across launches.
+    public var unseenError = false
     /// The running turn takes messages while it works (an ordinary turn or a `/goal`; not a queue task or a
     /// compaction): Return in the composer sends into it.
     public var acceptsSteering = false

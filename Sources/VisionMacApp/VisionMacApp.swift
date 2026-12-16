@@ -111,12 +111,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Quitting with unsaved edits in the editor asks first: Save All, Discard, or Cancel the quit.
+    /// Quitting with unsaved edits in the editor asks first: Save All, Discard, or Cancel the quit. Quitting while
+    /// agents work asks too: Keep Working (the window hides and they carry on), Quit, or Cancel — except when the
+    /// system is logging out, restarting or shutting down, which nothing holds up. (A chat cut off by a quit says so at
+    /// the next launch either way.)
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
-            guard let code = CodeWorkspace.current else { return .terminateNow }
-            let proceed = code.resolveUnsaved(allowCancel: true, reason: "\(AppIdentity.name) is quitting.")
-            return proceed ? .terminateNow : .terminateCancel
+            if let code = CodeWorkspace.current,
+               !code.resolveUnsaved(allowCancel: true, reason: "\(AppIdentity.name) is quitting.") {
+                return .terminateCancel
+            }
+            guard !QuitGuard.isSystemQuit(reason: QuitGuard.currentReason()),
+                  let work = AgentLauncher.model?.transport.workAtRisk,
+                  let question = QuitGuard.message(chats: work.chats, backgroundAgents: work.backgroundAgents)
+            else { return .terminateNow }
+            // Asked once this call has returned, and answered with `reply(toApplicationShouldTerminate:)`.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    switch QuitGuard.ask(title: question.title, detail: question.detail) {
+                    case .quit:
+                        NSApp.reply(toApplicationShouldTerminate: true)
+                    case .keepWorking:
+                        NSApp.reply(toApplicationShouldTerminate: false)
+                        NSApp.hide(nil)
+                    case .cancel:
+                        NSApp.reply(toApplicationShouldTerminate: false)
+                    }
+                }
+            }
+            return .terminateLater
         }
     }
 
@@ -139,12 +162,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-/// The menu-bar brain: filled while anything works.
+/// The menu-bar brain: filled while anything works, with a count beside it while chats need the user.
 private struct MenuBarIcon: View {
     let model: AppModel
 
     var body: some View {
-        TrayIcon(running: model.transport.anyWorkRunning)
+        TrayIcon(running: model.transport.anyWorkRunning, attention: model.transport.attentionCount)
     }
 }
 

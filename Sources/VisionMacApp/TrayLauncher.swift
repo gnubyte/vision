@@ -23,18 +23,26 @@ enum TrayDictation {
 
 // MARK: - The menu-bar icon
 
-/// The brain in the menu bar: filled while anything works. It also hands `MainWindow` SwiftUI's "open a window",
-/// which a link or Siri needs once every window is closed.
+/// The brain in the menu bar: filled while anything works, and with the number of chats that need the user (a
+/// permission prompt, an error nobody has seen) beside it — seen from any app, with the window closed. It also hands
+/// `MainWindow` SwiftUI's "open a window", which a link or Siri needs once every window is closed.
 struct TrayIcon: View {
     let running: Bool
+    var attention = 0
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Image(systemName: running ? "brain.fill" : "brain")
-            .onAppear {
-                let openWindow = openWindow
-                MainWindow.openNew = { openWindow(id: MainWindow.id) }
+        HStack(spacing: 2) {
+            Image(systemName: running ? "brain.fill" : "brain")
+            if attention > 0 {
+                Text("\(attention)")
             }
+        }
+        .accessibilityLabel(attention > 0 ? "\(AppIdentity.name): \(attention) need\(attention == 1 ? "s" : "") you" : AppIdentity.name)
+        .onAppear {
+            let openWindow = openWindow
+            MainWindow.openNew = { openWindow(id: MainWindow.id) }
+        }
     }
 }
 
