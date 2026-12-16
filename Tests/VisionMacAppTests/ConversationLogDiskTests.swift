@@ -181,6 +181,28 @@ final class ConversationLogDiskTests: XCTestCase {
         XCTAssertEqual(ConversationLog(dir: log.directory).loadItems("u").map(\.text), ["second"])
     }
 
+    /// Set aside twice within the same second: the second copy gets a name of its own rather than failing the move
+    /// (which would have let the write after it go over the file).
+    func testASecondUnreadableFileInTheSameSecondIsSetAsideToo() async throws {
+        let log = makeLog()
+        log.upsert(id: "v", cwd: nil, title: "V", preset: nil)
+        let url = log.storedFile("v").url
+        for round in 0..<2 {
+            log.recordItem("v", kind: "user", text: "round \(round)", toolName: nil, argSummary: nil, output: nil, isError: false)
+            log.flush(wait: true)
+            log.release("v")
+            log.waitForQueuedWrites()
+            try await Task.sleep(nanoseconds: 50_000_000)   // (the finished write reaches the log: the file is what's read)
+            try Data("broken \(round)".utf8).write(to: url)
+            _ = log.loadItems("v")
+        }
+        log.recordItem("v", kind: "user", text: "last", toolName: nil, argSummary: nil, output: nil, isError: false)
+        log.flush(wait: true)
+        let aside = try FileManager.default.contentsOfDirectory(atPath: log.directory.path).filter { $0.hasPrefix("v.json.unreadable-") }
+        let kept = try aside.map { try String(contentsOf: log.directory.appendingPathComponent($0), encoding: .utf8) }
+        XCTAssertEqual(Set(kept), ["broken 0", "broken 1"])
+    }
+
     // MARK: Coalescing
 
     func testWritesWaitingForTheDiskKeepOnlyTheNewestSnapshot() throws {
@@ -388,6 +410,24 @@ final class ConversationLogDiskTests: XCTestCase {
         log.flush(wait: true)
         let left = try FileManager.default.contentsOfDirectory(atPath: archive.directory.path)
         XCTAssertEqual(left, [], "the move waited for, then removed")
+    }
+
+    func testAMoveThatFailsLeavesTheChatWithTheLiveOnes() async throws {
+        let log = makeLog()
+        let folder = root.appendingPathComponent("archive")
+        let archive = ChatArchive(directory: folder)
+        // The archive folder replaced by a file: the move can't land.
+        try FileManager.default.removeItem(at: folder)
+        try Data().write(to: folder)
+        log.upsert(id: "k", cwd: nil, title: "K", preset: nil)
+        recordTurn(log, "k", 6)
+        archive.archive("k", from: log, reason: "done")
+        XCTAssertNil(log.session("k"), "forgotten at once")
+        await archive.pendingWrite?.value
+        XCTAssertEqual(log.session("k")?.title, "K", "taken back")
+        XCTAssertFalse(archive.chats.contains { $0.id == "k" })
+        XCTAssertEqual(log.loadItems("k")[1].output, Self.output(6))
+        log.flush(wait: true)
     }
 
     // MARK: Launch

@@ -496,7 +496,8 @@ public final class ConversationLog {
         let url = fileURL(id)
         if let read = Self.readRows(at: url, sessionID: id) { return read }
         // There but not readable: it is moved aside before this chat is next written, never written over.
-        if FileManager.default.fileExists(atPath: url.path) { setAsideNext.insert(id) }
+        // (Only for a chat still here: nothing is written for one that is gone.)
+        if rows[id] != nil, FileManager.default.fileExists(atPath: url.path) { setAsideNext.insert(id) }
         return nil
     }
 
@@ -677,8 +678,15 @@ public final class ConversationLog {
         do {
             let fm = FileManager.default
             if slot.setAside, fm.fileExists(atPath: url.path) {
+                // A name not taken yet: a failed move would spend the flag, and the next write would go over the file.
                 let stamp = Int(Date().timeIntervalSince1970)
-                try fm.moveItem(at: url, to: url.appendingPathExtension("unreadable-\(stamp)"))
+                var aside = url.appendingPathExtension("unreadable-\(stamp)")
+                var attempt = 1
+                while fm.fileExists(atPath: aside.path) {
+                    attempt += 1
+                    aside = url.appendingPathExtension("unreadable-\(stamp)-\(attempt)")
+                }
+                try fm.moveItem(at: url, to: aside)
             }
             var stored = try slot.items.map { $0.map(StoredItem.init) } ?? storedItems(at: url)
             // Long output goes to blobs, written once each: the file itself stays small however long the chat gets.
