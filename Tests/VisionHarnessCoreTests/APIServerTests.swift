@@ -141,4 +141,47 @@ final class APIServerSocketTests: XCTestCase {
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
         XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("ok"))
     }
+
+    func testManyIdleConnectionsDoNotStarveTheAppsGCDThreads() async throws {
+        let profile = APIServerTests.profile
+        let server = LocalAPIServer(port: 0) { profile }
+        try server.start()
+        defer { server.stop() }
+        let port = try XCTUnwrap(server.boundPort)
+        // More silent clients than GCD has shared worker threads (64). Each waits in recv for the socket timeout.
+        var idle: [Int32] = []
+        defer { idle.forEach { close($0) } }
+        for _ in 0..<80 {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let connected = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard connected == 0 else { close(fd); continue }
+            idle.append(fd)
+        }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        // The rest of the app (helper deadlines, image reads) still gets a global-queue thread at once.
+        let ran = expectation(description: "global queue work runs")
+        DispatchQueue.global().async { ran.fulfill() }
+        await fulfillment(of: [ran], timeout: 3)
+        // And the server still answers.
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/health")!)
+        request.timeoutInterval = 5
+        let (_, response) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        // Clients that hang up give their place back.
+        idle.forEach { close($0) }
+        idle = []
+        let deadline = Date().addingTimeInterval(5)
+        while LocalAPIServer.connections.current > 0 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(LocalAPIServer.connections.current, 0)
+    }
 }
