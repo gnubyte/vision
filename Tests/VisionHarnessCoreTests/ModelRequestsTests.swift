@@ -639,7 +639,8 @@ final class CompactionBudgetTests: XCTestCase {
     private final class Busy: LLMClient, @unchecked Sendable {
         private let lock = NSLock()
         private var left: Int
-        init(steps: Int) { left = steps }
+        private let size: Int
+        init(steps: Int, size: Int = 6_000) { left = steps; self.size = size }
         func stream(_ request: LLMRequest) -> AsyncThrowingStream<LLMStreamEvent, Error> {
             let more: Bool = lock.withLock {
                 left -= 1
@@ -647,7 +648,7 @@ final class CompactionBudgetTests: XCTestCase {
             }
             return AsyncThrowingStream { continuation in
                 if more {
-                    let args = #"{"text":""# + String(repeating: "x", count: 6_000) + #""}"#
+                    let args = #"{"text":""# + String(repeating: "x", count: self.size) + #""}"#
                     continuation.yield(.done(calls: [ToolCall(id: UUID().uuidString, name: EchoTool.name, arguments: args)],
                                              finish: "tool_calls", usage: nil))
                 } else {
@@ -667,12 +668,13 @@ final class CompactionBudgetTests: XCTestCase {
         var value: Int { lock.withLock { n } }
     }
 
-    private func run(steps: Int, hook: @escaping @Sendable ([LLMMessage]) -> [LLMMessage]) async throws -> (RunResult, Int) {
+    private func run(steps: Int, size: Int = 6_000, systemPrompt: String = "system",
+                     hook: @escaping @Sendable ([LLMMessage]) -> [LLMMessage]) async throws -> (RunResult, Int) {
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("vision-budget-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let count = Counter()
-        let engine = Engine(client: Busy(steps: steps), registry: ToolRegistry(tools: [EchoTool()]), systemPrompt: "system",
+        let engine = Engine(client: Busy(steps: steps, size: size), registry: ToolRegistry(tools: [EchoTool()]), systemPrompt: systemPrompt,
                             config: .init(maxIterations: steps + 2, toolTimeout: 5, model: "m", contextWindow: 8_000),
                             workspace: root, policy: PermissionPolicy(preset: .workspaceWrite, workspaceRoot: root),
                             permissionGate: { _, _, _ in true },
@@ -701,5 +703,17 @@ final class CompactionBudgetTests: XCTestCase {
         }
         XCTAssertEqual(result.finalText, "all done")
         XCTAssertEqual(compactions, 2, "two fruitless compactions, then no more summariser calls")
+    }
+
+    func testCompactionThatFreesALotKeepsGoingEvenAboveTheTrigger() async throws {
+        // A system prompt that alone sits near the trigger (a big tool list on a small window): no compaction gets
+        // back under it, but each one frees a good share of the window and buys more steps.
+        let (result, compactions) = try await run(steps: 30, size: 2_000,
+                                                  systemPrompt: String(repeating: "p", count: 22_000)) { messages in
+            [.system("SUMMARY")] + Array(messages.suffix(2))
+        }
+        XCTAssertEqual(result.finalText, "all done")
+        XCTAssertGreaterThanOrEqual(compactions, CompactionBudget.ceiling(steps: 32),
+                                    "compactions that free room are not fruitless: only the ceiling stops them")
     }
 }

@@ -372,12 +372,18 @@ public struct Engine: Sendable {
         var imageBudget = config.imageBudget
         var imageLimitCorrections = 0
 
-        // Whether the transcript is back under the compaction trigger, by the same (corrected) estimate that set it
-        // off — what tells a compaction that made room from one that didn't.
-        func fitsAfterCompaction() -> Bool {
+        // The transcript's size by the same (corrected) estimate that sets compaction off.
+        func estimatedUse() -> Int {
+            Int(Double(TokenEstimate.request(systemPrompt: systemPrompt, messages: messages)) * estimateScale)
+        }
+        // Whether a compaction made room: the transcript is back under the trigger, or it fits the window and
+        // the compaction freed a tenth of it. The second matters on a small window whose system prompt and tool
+        // list alone sit near the trigger: there no compaction gets under it, yet each one still buys steps.
+        func compactionMadeRoom(before: Int) -> Bool {
             guard let window = config.contextWindow, window > 0 else { return true }
-            let used = Int(Double(TokenEstimate.request(systemPrompt: systemPrompt, messages: messages)) * estimateScale)
-            return used < Int(Double(window) * Compaction.triggerFraction)
+            let after = estimatedUse()
+            if after < Int(Double(window) * Compaction.triggerFraction) { return true }
+            return after < window && before - after >= window / 10
         }
 
         // What a tool may touch while it runs — with the route as it stands now (a retry may have moved it).
@@ -440,7 +446,7 @@ public struct Engine: Sendable {
                             let out = try await compaction!(used, messages)
                             if out.count < messages.count {
                                 messages = out
-                                compactions.record(fits: fitsAfterCompaction())
+                                compactions.record(fits: compactionMadeRoom(before: used))
                                 progress?.update(messages)
                             }
                         } catch {
@@ -517,11 +523,12 @@ public struct Engine: Sendable {
                         // hook compacts even when the estimate looks fine.
                         let used = max(TokenEstimate.request(systemPrompt: systemPrompt, messages: messages),
                                        config.contextWindow ?? 0)
+                        let before = estimatedUse()
                         if let out = try? await compaction!(used, messages), out.count < messages.count {
                             messages = out
                             // An overflow straight after a compaction means that compaction didn't make room,
                             // whatever the estimate says.
-                            compactions.record(fits: !compactions.unanswered && fitsAfterCompaction())
+                            compactions.record(fits: !compactions.unanswered && compactionMadeRoom(before: before))
                             progress?.update(messages)
                             continue modelCall
                         }
@@ -1140,9 +1147,9 @@ public struct Engine: Sendable {
 }
 
 /// How many more times a run may compact. Not a fixed count: a long run on a small window needs many compactions,
-/// and each one that brings the transcript back under the trigger is doing its job. What stops compaction is two
-/// in a row that didn't make room (the summary is as big as what it replaced, or the server still overflows),
-/// or a ceiling far above what a working run needs.
+/// and each one that makes room (back under the trigger, or a tenth of the window freed) is doing its job. What
+/// stops compaction is two in a row that didn't (the summary is as big as what it replaced, or the server still
+/// overflows), or a ceiling far above what a working run needs.
 struct CompactionBudget: Sendable {
     let ceiling: Int
     private(set) var done = 0
@@ -1161,7 +1168,7 @@ struct CompactionBudget: Sendable {
 
     var allowed: Bool { done < ceiling && fruitlessInARow < Self.fruitlessLimit }
 
-    /// A compaction happened; `fits` says whether it brought the transcript under the trigger.
+    /// A compaction happened; `fits` says whether it made room.
     mutating func record(fits: Bool) {
         done += 1
         fruitlessInARow = fits ? 0 : fruitlessInARow + 1
