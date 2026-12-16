@@ -39,6 +39,10 @@ struct TranscriptFollow: Equatable {
         case userExpanded(Position)
         /// We scrolled the transcript ourselves.
         case programmaticScroll
+        /// An earlier page of the chat came in above what the person is looking at (they scrolled near the top, or
+        /// asked for it). Ours, not theirs: it never breaks away or resumes following, and while following the end
+        /// stays pinned in view as for any other growth.
+        case earlierRowsAdded
         /// The person sent a message (or steered the running turn).
         case userSent
         /// The person clicked "Jump to Latest".
@@ -83,7 +87,7 @@ struct TranscriptFollow: Equatable {
             gesture = nil
             // A nudge that stayed near the end settles back onto it.
             return following
-        case .contentChanged:
+        case .contentChanged, .earlierRowsAdded:
             return following && gesture == nil
         case .userExpanded(let position):
             following = position.distanceFromBottom <= Self.threshold

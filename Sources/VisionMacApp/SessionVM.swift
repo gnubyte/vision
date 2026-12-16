@@ -175,6 +175,9 @@ public final class SessionVM: Identifiable {
     /// Tool calls whose card the user opened in the transcript: they stay out of the runs that fold into one line
     /// (`TranscriptLayout.items`). Not observed: the next fold comes with a change to `entries` anyway.
     @ObservationIgnored public var openToolCards: Set<String> = []
+    /// Which of `entries` the transcript shows (`TranscriptWindow`): the newest page, and any earlier pages the person
+    /// scrolled up into. Kept here so it lasts through the transcript's redraws; only the transcript reads it.
+    var transcriptWindow = TranscriptWindow()
     /// False while the stored timeline hasn't been read into `entries` (a chat
     /// from a previous launch, or an archived queue chat whose timeline was
     /// released). `AppTransport.hydrate` loads it; nothing may resync a chat
