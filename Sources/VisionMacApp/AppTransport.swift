@@ -586,6 +586,12 @@ public final class AppTransport {
             // automation it ran can run again, and a queue task waiting on it goes back in line (see `work`).
             vm.runGeneration &+= 1
             endAutomationRun(vm, outcome: .stopped, status: "stopped", detail: "The chat was deleted.")
+            // The run it let go no longer resets the chat on its way out (it isn't the chat's run any more), so the
+            // chat stops showing as working here: anything still holding it sees it idle, not running forever.
+            vm.running = false
+            vm.stopping = false
+            vm.activity = nil
+            vm.streamingID = nil
         }
         runEnds.removeValue(forKey: id)?.finish()
         forgetWaitingSteers(id)

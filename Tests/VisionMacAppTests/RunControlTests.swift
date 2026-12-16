@@ -80,7 +80,9 @@ final class RunControlTests: XCTestCase {
     }
 
     private func texts(_ vm: SessionVM, _ roles: Set<MessageBody.Role>) -> [String] {
-        vm.entries.compactMap { e in
+        // A finished automation chat lets go of its timeline (see `runAutomation`): read it back from disk first.
+        if !vm.loaded { transport.hydrate(vm) }
+        return vm.entries.compactMap { e in
             if case .message(let b) = e.kind, roles.contains(b.role) { return b.text }
             return nil
         }
