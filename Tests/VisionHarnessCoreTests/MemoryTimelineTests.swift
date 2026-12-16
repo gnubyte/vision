@@ -102,4 +102,19 @@ final class MemoryTimelineTests: XCTestCase {
         XCTAssertTrue(entry.matches("2026-12"))
         XCTAssertFalse(entry.matches("kubernetes"))
     }
+
+    func testAnUnreadableTimelineIsSetAsideNotWrittenOver() throws {
+        try memory.setUp()
+        try FileManager.default.createDirectory(at: memory.memoryDirectory, withIntermediateDirectories: true)
+        let damaged = Data("{ not the timeline".utf8)
+        try damaged.write(to: memory.timelineFile)
+        memory.append("Prefers tabs.", durable: true, at: date("2026-12-14T09:00:00Z"))
+
+        let names = try FileManager.default.contentsOfDirectory(atPath: memory.memoryDirectory.path)
+        let aside = try XCTUnwrap(names.first { $0.hasPrefix("timeline.unreadable-") && $0.hasSuffix(".json") },
+                                  "the old file is kept beside the new one")
+        XCTAssertEqual(try Data(contentsOf: memory.memoryDirectory.appendingPathComponent(aside)), damaged)
+        XCTAssertEqual(memory.timeline().first?.text, "Prefers tabs.")
+        XCTAssertTrue(memory.timeline().first?.exactTime ?? false, "and the new line has its record")
+    }
 }

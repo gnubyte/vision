@@ -221,6 +221,8 @@ final class AppModel {
                 if let open = transport?.selected, open.unseenError { open.unseenError = false }
             }
         }
+        // Sleep and wake, memory pressure, a stuck main thread, hang reports (see `AppHealth`).
+        if !Snapshot.isActive { transport.startHealthMonitoring() }
 
         // The agent's scheduling tools work on the same store as the calendar.
         transport.scheduleFromAgent = { [weak self] automation in self?.saveAutomation(automation) }

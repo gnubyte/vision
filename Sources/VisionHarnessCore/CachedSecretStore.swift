@@ -7,18 +7,25 @@ import Foundation
 /// on the calling thread, usually the main one. Here a read is remembered for `ttl` seconds, and a write through this
 /// store forgets the remembered value at once, so the app always reads back what it just saved. A change made to the
 /// Keychain some other way (another app, a backup being restored) shows once the remembered value runs out. A read
-/// that failed (`.unavailable`: a locked Keychain, a refused prompt) is never remembered — the next read asks again.
+/// that failed (`.unavailable`: a locked Keychain, a refused prompt) is remembered for a little longer than that
+/// (`unavailableTTL`): the composer reads the main model's key several times per redraw, and asking a Keychain that
+/// just said no again on every keystroke kept the main thread waiting on `securityd` (or on a prompt) over and over.
+/// A write, `forgetFailures()` (the app calls it when the Mac wakes) or the time running out lets the next read ask.
 public final class CachedSecretStore: SecretStore, @unchecked Sendable {
     private let base: any SecretStore
     private let cache: BoundedCache<String, SecretLookup>
+    /// Reads that came back `.unavailable`, remembered for `unavailableTTL`.
+    private let failures: BoundedCache<String, SecretLookup>
     /// Writes so far, by key (guarded by `writesLock`): a read that a write overlapped doesn't remember what it read,
     /// which may be the value from before the write.
     private let writesLock = NSLock()
     private var writes: [String: Int] = [:]
 
-    public init(base: any SecretStore, ttl: TimeInterval = 10, now: @escaping @Sendable () -> Date = { Date() }) {
+    public init(base: any SecretStore, ttl: TimeInterval = 10, unavailableTTL: TimeInterval = 30,
+                now: @escaping @Sendable () -> Date = { Date() }) {
         self.base = base
         self.cache = BoundedCache(capacity: 256, ttl: ttl, now: now)
+        self.failures = BoundedCache(capacity: 256, ttl: unavailableTTL, now: now)
     }
 
     /// The store it reads through.
@@ -33,13 +40,12 @@ public final class CachedSecretStore: SecretStore, @unchecked Sendable {
 
     public func lookup(service: String, account: String) -> SecretLookup {
         let key = Self.key(service, account)
-        if let known = cache.value(for: key) { return known }
+        if let known = cache.value(for: key) ?? failures.value(for: key) { return known }
         let before = writesLock.withLock { writes[key] ?? 0 }
         let found = base.lookup(service: service, account: account)
-        if found != .unavailable {
-            writesLock.withLock {
-                if (writes[key] ?? 0) == before { cache.insert(found, for: key) }
-            }
+        writesLock.withLock {
+            guard (writes[key] ?? 0) == before else { return }
+            if found == .unavailable { failures.insert(found, for: key) } else { cache.insert(found, for: key) }
         }
         return found
     }
@@ -52,11 +58,18 @@ public final class CachedSecretStore: SecretStore, @unchecked Sendable {
         writesLock.withLock {
             writes[key, default: 0] += 1
             cache.remove(key)
+            failures.remove(key)
         }
     }
 
     /// Forget everything remembered (the Keychain was changed behind the store's back).
     public func forgetAll() {
         cache.removeAll()
+        failures.removeAll()
+    }
+
+    /// Forget only the reads that failed, so the next read asks the Keychain again (it may have been unlocked).
+    public func forgetFailures() {
+        failures.removeAll()
     }
 }

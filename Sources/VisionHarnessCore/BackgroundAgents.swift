@@ -29,6 +29,12 @@ public final class BackgroundAgents: @unchecked Sendable {
 
     /// How many may run at once — a local model server has finite throughput.
     public let maxConcurrent: Int
+    /// How many finished jobs a pool remembers. An orchestrating chat that runs for hours can start hundreds; past
+    /// this, the oldest ones the main agent has already been given go (their reports are in its transcript).
+    public static let maxFinishedKept = 50
+    /// The longest report a job keeps, in characters. The notice the main agent gets clips at 6K anyway; the rest
+    /// is kept for `agent_status` with an id, within reason.
+    public static let maxReportLength = 20_000
     /// Called (on any thread, never with the pool's lock held) whenever a job starts, finishes or is
     /// stopped. A job's "started" always arrives before its "finished", however quickly it ends.
     public var onChange: (@Sendable (Job) -> Void)? {
@@ -158,13 +164,46 @@ public final class BackgroundAgents: @unchecked Sendable {
             guard var job = jobs[id], job.status == .running else { return nil }
             job.status = status
             job.finishedAt = .now
-            job.report = report
+            job.report = Self.capped(report)
             jobs[id] = job
             handles[id] = nil
             if status != .stopped { unreported.append(id) }
+            pruneFinishedLocked()
             return job
         }
         if let job { onChange?(job) }
+    }
+
+    /// A report cut to `maxReportLength`, saying so at the end.
+    static func capped(_ report: String) -> String {
+        // (The UTF-8 length is cheap and never less than the character count: only a long one is counted.)
+        guard report.utf8.count > maxReportLength, report.count > maxReportLength else { return report }
+        return String(report.prefix(maxReportLength)) + "\n[… report truncated]"
+    }
+
+    /// Forget the oldest finished jobs beyond `maxFinishedKept`, but never one still waiting to be given to the main
+    /// agent. The caller holds `lock`.
+    private func pruneFinishedLocked() {
+        let finished = order.filter { jobs[$0].map { $0.status != .running } ?? false }
+        var excess = finished.count - Self.maxFinishedKept
+        guard excess > 0 else { return }
+        var dropped: Set<String> = []
+        for id in finished where excess > 0 && !unreported.contains(id) {
+            dropped.insert(id)
+            excess -= 1
+        }
+        guard !dropped.isEmpty else { return }
+        order.removeAll { dropped.contains($0) }
+        for id in dropped { jobs[id] = nil }
+    }
+
+    /// The jobs a chat shows (`SessionVM.backgroundJobs`), bounded like the pool: every running job, and the newest
+    /// `maxFinishedKept` finished ones, in their order.
+    public static func trimmedForDisplay(_ jobs: [Job]) -> [Job] {
+        let finished = jobs.filter { $0.status != .running }
+        guard finished.count > maxFinishedKept else { return jobs }
+        let dropped = Set(finished.prefix(finished.count - maxFinishedKept).map(\.id))
+        return jobs.filter { !dropped.contains($0.id) }
     }
 
     /// The automatic message the main agent gets when jobs finish.

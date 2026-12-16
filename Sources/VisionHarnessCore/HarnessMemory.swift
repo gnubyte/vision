@@ -124,7 +124,11 @@ public struct HarnessMemory: Sendable {
         // The same lock as the timeline's edits and deletes, so an edit can't write over a line saved meanwhile.
         Self.timelineLock.lock()
         defer { Self.timelineLock.unlock() }
-        var body = (try? String(contentsOf: target, encoding: .utf8)) ?? ""
+        guard var body = Self.readOrSetAside(target) else {
+            // Unreadable and couldn't be moved aside: writing would replace what it holds with this one line.
+            Log.persistence.error("memory not saved to \(target.lastPathComponent, privacy: .public): the file can't be read or set aside")
+            return target
+        }
         let entry = "- [\(Self.dayStamp(date))] \(clean.replacingOccurrences(of: "\n", with: " "))"
         if body.isEmpty {
             body = durable ? "# Harness memory\n\n\(entry)\n" : "# \(Self.dayStamp(date))\n\n\(entry)\n"
@@ -133,9 +137,42 @@ public struct HarnessMemory: Sendable {
             if !body.hasSuffix("\n") { body += "\n" }
             body += entry + "\n"
         }
-        try? body.write(to: target, atomically: true, encoding: .utf8)
+        do {
+            try body.write(to: target, atomically: true, encoding: .utf8)
+        } catch {
+            Log.persistence.error("memory not saved to \(target.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .private)")
+        }
         appendTimelineRecord(file: target, line: entry, at: date, source: source)
         return target
+    }
+
+    /// A memory file's text before something is added to it: "" when there is none yet. One that is there but can't
+    /// be read as text (a damaged file, another encoding) is moved aside first, under a name that says so, rather than
+    /// being written over with the one new line — the user can still recover what it held. Nil when it could be
+    /// neither read nor moved: then nothing may be written to it.
+    static func readOrSetAside(_ url: URL) -> String? {
+        if let text = try? String(contentsOf: url, encoding: .utf8) { return text }
+        guard FileManager.default.fileExists(atPath: url.path) else { return "" }
+        return setAside(url) == nil ? nil : ""
+    }
+
+    /// Move an unreadable file out of the way: `<name>.unreadable-<seconds>.<ext>` beside it (with a suffix when one
+    /// from the same second is already there). Returns where it went; nil when it couldn't be moved.
+    @discardableResult
+    static func setAside(_ url: URL) -> URL? {
+        let stamp = Int(Date().timeIntervalSince1970)
+        var aside = url.deletingPathExtension().appendingPathExtension("unreadable-\(stamp).\(url.pathExtension)")
+        if FileManager.default.fileExists(atPath: aside.path) {
+            let unique = UUID().uuidString.prefix(8)
+            aside = url.deletingPathExtension().appendingPathExtension("unreadable-\(stamp)-\(unique).\(url.pathExtension)")
+        }
+        do {
+            try FileManager.default.moveItem(at: url, to: aside)
+            Log.persistence.error("unreadable \(url.lastPathComponent, privacy: .public) set aside as \(aside.lastPathComponent, privacy: .public)")
+            return aside
+        } catch {
+            return nil
+        }
     }
 
     /// Fold a compaction summary's extracted key facts in. Written to the

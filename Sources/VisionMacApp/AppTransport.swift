@@ -92,8 +92,17 @@ public final class AppTransport {
     @ObservationIgnored private var namingAsking: [String: UUID] = [:]
     /// How often a title that only drifts is looked at again (tests shorten it).
     @ObservationIgnored var namingRule = ChatNaming.Rule.standard
-    /// How long a waiting naming request sleeps between looks at whether its chat is idle (tests shorten it).
-    @ObservationIgnored var namingIdlePoll: TimeInterval = 0.3
+    /// How long a chat must stay idle before its naming request goes to the model (tests shorten it). A chat that
+    /// carries on at once (the user's next message, a goal round, an automatic continuation) would otherwise cancel
+    /// the request mid-stream: in a busy chat that was every other request.
+    @ObservationIgnored var namingIdleDelay: TimeInterval = 3
+    /// After a naming request was cut off by the chat's own next turn, how long before another is scheduled (tests
+    /// shorten it). Its activity is kept, so the first turn after this asks.
+    @ObservationIgnored var namingCancelBackoff: TimeInterval = 300
+    /// Per chat: no new naming request before this time (see `namingCancelBackoff`).
+    @ObservationIgnored private var namingBackoffUntil: [String: Date] = [:]
+    /// Naming requests waiting for their chat to go idle, woken where a chat's run ends (see `runTasks`).
+    @ObservationIgnored private let idleWaiters = IdleWaiters()
     /// Per-chat unsent prompt drafts, persisted as the user types.
     @ObservationIgnored private let draftsDirectory: URL
     /// Automations currently running (by id), so two ticks never double-run. Observed: the Automations screen
@@ -142,7 +151,10 @@ public final class AppTransport {
     @ObservationIgnored private var awakeActivity: NSObjectProtocol?
     @ObservationIgnored private var watchingAwake = false
     @ObservationIgnored private var keepAwakeCheck: Task<Void, Never>?
-    @ObservationIgnored private var runTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var runTasks: [String: Task<Void, Never>] = [:] {
+        // Every run ends by clearing its entry: whatever was waiting for that chat to be idle looks again.
+        didSet { if !idleWaiters.isEmpty { wakeIdleWaiters() } }
+    }
     /// Automation runs working now, by their chat: what is needed to record how each ended, once (see
     /// `endAutomationRun`), and which chats' permission prompts nobody is there to answer.
     @ObservationIgnored private var automationRuns: [String: ActiveAutomationRun] = [:]
@@ -375,6 +387,10 @@ public final class AppTransport {
         }
         // Chats that can't be written, or couldn't be read back, are said out loud.
         log.onWriteError = { [weak self] reason in self?.reportSaveFailure("this conversation", reason) }
+        // So is a goal's progress that couldn't be saved (the Resume Goal banner after a crash depends on it).
+        goalCheckpoints.onWriteError = { [weak self] reason in
+            Task { @MainActor [weak self] in self?.reportSaveFailure("a goal's progress", reason) }
+        }
         if banner == nil, !log.unreadableFiles.isEmpty {
             let count = log.unreadableFiles.count
             banner = "\(count) chat\(count == 1 ? "" : "s") couldn't be read and \(count == 1 ? "isn't" : "aren't") in the sidebar. "
@@ -573,22 +589,8 @@ public final class AppTransport {
         }
         runEnds.removeValue(forKey: id)?.finish()
         forgetWaitingSteers(id)
-        steeringInboxes[id] = nil
-        steerSaves[id] = nil
-        cancelNaming(id)
-        engines[id] = nil
-        engineKeys[id] = nil
-        computerGrants[id] = nil
-        deviceGrants[id] = nil
-        browserChats[id] = nil
-        fileLedgers[id] = nil
-        vaultGrants[id] = nil
-        backgroundPools.removeValue(forKey: id)?.stopAll()
-        ProcessManager.shared.stopAll(owner: id)
-        agentQueuedCount[id] = nil
+        forgetSessionState(id)
         config.sessionSkills[id] = nil
-        transcripts[id] = nil
-        systemPrompts[id] = nil
         log.delete(id)
         sessions.removeAll { $0.id == id }
         // Its unfinished goal goes with it (a goal stopped by the cancel above sees the chat gone and doesn't re-save).
@@ -604,7 +606,45 @@ public final class AppTransport {
                 noteOpened(next)
             }
         }
-        chatBoxes.removeValue(forKey: id)
+    }
+
+    /// Let go of everything this class holds for a chat that has left the sidebar (deleted or archived): first stop
+    /// whatever still runs for it, then drop its entry from every per-chat dictionary and set. A chat's state is
+    /// spread over many of them — its engine and transcript, grants, its subagent roster, naming, retries, notices
+    /// already given — and deleting chats all day used to leave a little of each behind. A new per-chat dictionary
+    /// belongs here too. (What is on disk — the log, a goal checkpoint, a draft — is the caller's to decide.)
+    func forgetSessionState(_ id: String) {
+        resolveAllGates(for: id, with: false)
+        runTasks.removeValue(forKey: id)?.cancel()
+        cancelNaming(id)
+        namingBackoffUntil[id] = nil
+        backgroundPools.removeValue(forKey: id)?.stopAll()
+        let stopped = ProcessManager.shared.stopAll(owner: id)
+        if stopped > 0 { Log.process.info("chat \(id, privacy: .public) went: stopped \(stopped) of its background process(es)") }
+        engines[id] = nil
+        engineKeys[id] = nil
+        transcripts[id] = nil
+        systemPrompts[id] = nil
+        chatBoxes[id] = nil
+        computerGrants[id] = nil
+        deviceGrants[id] = nil
+        browserChats[id] = nil
+        fileLedgers[id] = nil
+        vaultGrants[id] = nil
+        steeringInboxes[id] = nil
+        steerSaves[id] = nil
+        rosters[id] = nil
+        agentQueuedCount[id] = nil
+        autoContinuations[id] = nil
+        autoTurns.remove(id)
+        gitSyncDeclined.remove(id)
+        retryRoute[id] = nil
+        failoverNoticed.remove(id)
+        chatOnlyNoticed.remove(id)
+        agentSkillNudge.remove(id)
+        guardianChatRoute[id] = nil
+        heldMasks[id] = nil
+        recentlyOpened.removeAll { $0 == id }
     }
 
     // MARK: - Task queue
@@ -702,6 +742,7 @@ public final class AppTransport {
     /// missing work at the next launch. (Repeats of the same failure don't re-raise a banner the user closed
     /// within the last two minutes.)
     func reportSaveFailure(_ what: String, _ reason: String) {
+        Log.persistence.error("couldn't save \(what, privacy: .public): \(reason, privacy: .private)")
         let key = what
         if let last = saveFailureReported[key], Date().timeIntervalSince(last) < 120 { return }
         saveFailureReported[key] = Date()
@@ -776,29 +817,62 @@ public final class AppTransport {
     public func queueEvict(_ sessionID: String, taskID: String?) {
         guard let taskID,
               let task = queue.task(taskID),
-              task.status == .complete || task.status == .failed,
-              let vm = sessions.first(where: { $0.id == sessionID }),
-              !vm.running else { return }
+              task.status == .complete || task.status == .failed else { return }
+        evictIdle(sessionID)
+    }
+
+    /// Let an idle chat's memory go: persist the (possibly auto-compacted) timeline, drop the model transcript, the
+    /// engine and its system prompt — `turn()` and `engine(for:)` rebuild them from the timeline on the next message
+    /// — and, unless the user is looking at it, the displayed timeline too (it is read back from disk when opened).
+    /// Finished queue tasks, automation runs and memory pressure all come here. Does nothing to a chat that is
+    /// working or waiting on someone. Returns whether it let anything go.
+    ///
+    /// `persistTimeline: false` skips rewriting the chat's file from its timeline. Memory pressure passes it: an
+    /// interactive chat's file already has every row as it happened (the opened-chats limit lets timelines go the
+    /// same way), and re-encoding twenty whole chats is the last thing to do while memory is tight.
+    @discardableResult
+    func evictIdle(_ sessionID: String, persistTimeline: Bool = true) -> Bool {
+        guard let vm = sessions.first(where: { $0.id == sessionID }), isIdleForEviction(vm) else { return false }
         // Save the current display timeline (compaction dividers included) so
         // a later re-open / resume starts from the compacted summary. Only a
         // fully loaded timeline may replace what's on disk.
-        if vm.loaded {
+        if persistTimeline, vm.loaded {
             log.resync(sessionID, rows: Self.logRows(for: vm.entries, sessionID: sessionID))
         }
-        transcripts[sessionID] = nil
-        engines[sessionID] = nil
-        engineKeys[sessionID] = nil
-        systemPrompts[sessionID] = nil
+        dropModelState(sessionID)
+        Log.session.debug("chat \(sessionID, privacy: .public): idle, transcript and engine let go")
         // Release the display entries too unless the user is looking at it —
         // the next task will select a fresh session, so this rarely fires for
         // the visible one, and it keeps 100 finished chats from holding 100
         // full timelines in memory at once.
-        if selectedID != sessionID {
-            vm.entries = []
-            vm.loaded = false
+        if selectedID != sessionID, vm.loaded, releaseTimeline(vm) {
             vm.contextUsed = nil
-            log.release(sessionID)
         }
+        return true
+    }
+
+    /// Nothing is using the chat: no turn, no run waiting to start, no question for the user, no background agent,
+    /// no queue task, nothing streaming.
+    private func isIdleForEviction(_ vm: SessionVM) -> Bool {
+        !vm.running && runTasks[vm.id] == nil && queueSessions[vm.id] == nil && vm.pendingGates.isEmpty
+            && vm.runningBackgroundJobs.isEmpty && vm.streamingID == nil
+    }
+
+    /// The model-facing state of a chat, which the next turn rebuilds from its timeline.
+    private func dropModelState(_ sessionID: String) {
+        transcripts[sessionID] = nil
+        dropEngine(sessionID)
+    }
+
+    /// The model transcript held for a chat (tests).
+    func transcriptForTesting(_ sessionID: String) -> [LLMMessage]? { transcripts[sessionID] }
+
+    /// The chat's engine and what it was built from; the next turn builds them again exactly as they were.
+    private func dropEngine(_ sessionID: String) {
+        engines[sessionID] = nil
+        engineKeys[sessionID] = nil
+        systemPrompts[sessionID] = nil
+        chatBoxes[sessionID] = nil
     }
 
     // MARK: Runner
@@ -943,6 +1017,11 @@ public final class AppTransport {
     /// command): the queue waits rather than run two things in one chat.
     private func isBusy(_ vm: SessionVM) -> Bool {
         vm.running || runTasks[vm.id] != nil
+    }
+
+    /// The chat is still in the sidebar (not deleted or archived while something of it was finishing).
+    private func isLive(_ vm: SessionVM) -> Bool {
+        sessions.contains { $0 === vm }
     }
 
     /// Take the next task and run its unattended goal loop to a conclusion.
@@ -1405,20 +1484,55 @@ public final class AppTransport {
         recentlyOpened = kept
     }
 
-    /// Let a chat's displayed timeline go, if nothing needs it: not open, not working, not waiting on anyone, and
-    /// holding nothing the file doesn't (pictures a tool captured, the shield's chips are kept in memory only). The
-    /// model's transcript stays, so carrying on in the chat later is exactly as before. Returns whether it went.
+    /// Let a chat's displayed timeline go, if nothing needs it: not open, not working, not waiting on anyone, and no
+    /// message still waiting for the agent to read it. Its engine goes with it (the next turn builds it again as it
+    /// was). The model's transcript stays: rebuilt from the timeline it would keep only a line per tool call and none
+    /// of the pictures, and with a dozen chats open the user clicks past one and back all day — the agent mustn't
+    /// forget what it read each time. (It is bounded by the context window; memory pressure, a finished queue task
+    /// and an automation run's end let it go too, see `evictIdle`.) Pictures a tool captured are let go (they are
+    /// previews; a chat reopened from disk never had them either), and the shield's chips are kept aside by their
+    /// answer's place in the timeline and put back when it loads (see `heldMasks`). Returns whether it went.
     @discardableResult
     func releaseTimeline(_ vm: SessionVM) -> Bool {
-        guard vm.loaded, vm.id != selectedID, !vm.running, vm.pendingGates.isEmpty,
-              vm.runningBackgroundJobs.isEmpty, runTasks[vm.id] == nil, queueSessions[vm.id] == nil,
-              vm.streamingID == nil, vm.masked.isEmpty, vm.pendingMask == nil,
-              !vm.entries.contains(where: { !($0.tool?.images.isEmpty ?? true) || $0.message?.steer == .waiting })
+        guard vm.loaded, vm.id != selectedID, isIdleForEviction(vm),
+              !vm.entries.contains(where: { $0.message?.steer == .waiting })
         else { return false }
+        if !vm.masked.isEmpty {
+            let kept = Self.masksByAnswer(vm.masked, in: vm.entries)
+            heldMasks[vm.id, default: [:]].merge(kept) { _, new in new }
+            vm.masked = [:]
+        }
         log.release(vm.id)
         vm.entries = []
         vm.loaded = false
+        dropEngine(vm.id)
         return true
+    }
+
+    /// Per chat whose timeline was let go: what the shield masked, by the answer's place among the chat's answers
+    /// (entry ids are made afresh when a timeline is read back, places are not). Counts only, never values.
+    @ObservationIgnored private var heldMasks: [String: [Int: ShieldReport]] = [:]
+
+    /// `masked` (by entry id) as places among the timeline's answers.
+    static func masksByAnswer(_ masked: [String: ShieldReport], in entries: [ChatEntry]) -> [Int: ShieldReport] {
+        var out: [Int: ShieldReport] = [:]
+        var answer = 0
+        for entry in entries where entry.message?.role == .assistant {
+            if let report = masked[entry.id] { out[answer] = report }
+            answer += 1
+        }
+        return out
+    }
+
+    /// Places among the timeline's answers back to entry ids (the inverse of `masksByAnswer`).
+    static func masksByEntry(_ held: [Int: ShieldReport], in entries: [ChatEntry]) -> [String: ShieldReport] {
+        var out: [String: ShieldReport] = [:]
+        var answer = 0
+        for entry in entries where entry.message?.role == .assistant {
+            if let report = held[answer] { out[entry.id] = report }
+            answer += 1
+        }
+        return out
     }
 
     /// Put a replayed timeline in place: as one change, then anything added while the chat was unloaded (a notice)
@@ -1433,6 +1547,10 @@ public final class AppTransport {
             vm.rebuildFileEdits()
             showKeptAttachments(in: vm)
             if !added.isEmpty { vm.entries.append(contentsOf: added) }
+        }
+        // The shield's chips, kept aside when the timeline was let go.
+        if let held = heldMasks.removeValue(forKey: vm.id) {
+            vm.masked.merge(Self.masksByEntry(held, in: vm.entries)) { current, _ in current }
         }
         vm.loaded = true
     }
@@ -1911,7 +2029,8 @@ public final class AppTransport {
         if let i = vm.backgroundJobs.firstIndex(where: { $0.id == job.id }) {
             vm.backgroundJobs[i] = job
         } else {
-            vm.backgroundJobs.append(job)
+            // Bounded like the pool itself: an orchestrating chat can start hundreds over a long run.
+            vm.backgroundJobs = BackgroundAgents.trimmedForDisplay(vm.backgroundJobs + [job])
         }
         guard job.status != .running else { return }
         let verb = job.status == .done ? "finished" : job.status.rawValue
@@ -2815,6 +2934,7 @@ public final class AppTransport {
                 return
             }
             let message = PlanCatalog.explainChatError(error, route: config.activeProvider) ?? Self.describe(error)
+            Log.session.error("chat \(sessionID, privacy: .public): turn failed: \(message, privacy: .private)")
             phasesAbandon(vm, reason: message, completed: false)
             vm.endStreaming()
             vm.note(message, role: .error)
@@ -3329,16 +3449,8 @@ public final class AppTransport {
         guard let vm = sessions.first(where: { $0.id == id }), !vm.running else { return }
         hydrate(vm)
         let wasAgent = vm.isAgent
-        cancelNaming(id)
-        resolveAllGates(for: id, with: false)
-        engines[id] = nil
-        engineKeys[id] = nil
-        transcripts[id] = nil
-        systemPrompts[id] = nil
-        backgroundPools.removeValue(forKey: id)?.stopAll()
-        ProcessManager.shared.stopAll(owner: id)
-        chatBoxes.removeValue(forKey: id)
-        browserChats[id] = nil
+        // (Its pinned skills stay with its id: a chat brought back from the archive has them again.)
+        forgetSessionState(id)
         queue.detachSession(id)
         archive.archive(id, from: log, reason: reason)
         sessions.removeAll { $0.id == id }
@@ -3522,9 +3634,10 @@ public final class AppTransport {
             deliver(events, sessionID: sessionID, generation: generation)
             // Keep what the run already did — tool calls that ran and their
             // results — so the model's memory matches the files on disk and
-            // the timeline, instead of rolling back to before the run.
+            // the timeline, instead of rolling back to before the run. (Not for a chat deleted meanwhile: that
+            // would hold its whole transcript in memory for nothing.)
             if let salvaged = progress.salvaged {
-                transcripts[sessionID] = salvaged
+                if isLive(vm) { transcripts[sessionID] = salvaged }
             } else {
                 // The model never saw this message: say so, and keep it out of
                 // the replayed conversation (and compaction's counting).
@@ -3548,7 +3661,7 @@ public final class AppTransport {
             throw error
         }
         vm.retry = nil
-        transcripts[sessionID] = result.messages
+        if isLive(vm) { transcripts[sessionID] = result.messages }
         vm.lastUsage = result.usage
         // A mask report still waiting for an answer to sit on goes on the turn's last answer.
         if let pending = vm.pendingMask, let answer = vm.currentAnswerID {
@@ -3628,6 +3741,9 @@ public final class AppTransport {
 
     private func apply(_ event: EngineEvent, sessionID: String) {
         guard let vm = sessions.first(where: { $0.id == sessionID }) else { return }
+        // Anything the run sends is a sign of life (a delta, a tool starting or ending, a retry, a place in a server's
+        // line): the "model quiet" line and Active Agents' "no activity" go by when the last one came.
+        vm.noteProgress()
         switch event {
         case .textDelta(let chunk):
             if vm.retry != nil { vm.retry = nil }
@@ -3655,6 +3771,7 @@ public final class AppTransport {
             vm.streamingID = nil
             vm.clearReasoning()
             vm.retry = .init(attempt: attempt, reason: reason, nextAttempt: Date().addingTimeInterval(delay))
+            Log.network.info("chat \(sessionID, privacy: .public): model call retrying (attempt \(attempt), in \(Int(delay))s): \(reason, privacy: .private)")
             if attempt == 1 {
                 let text = "⚠️ The model didn't answer (\(reason)). Retrying automatically until it's available — press Stop to give up."
                 vm.note(text)
@@ -3769,7 +3886,7 @@ public final class AppTransport {
         case .waitingForModelSlot(let ahead):
             // The route's server is out of request slots (its `maxParallelRequests`): say so in the status line,
             // so a queued chat doesn't look hung, and clear it when the request goes out.
-            let prefix = "Waiting for a free model slot"
+            let prefix = SessionVM.modelSlotActivityPrefix
             if let ahead {
                 vm.activity = ahead == 0 ? "\(prefix) (next in line)…" : "\(prefix) (\(ahead) ahead)…"
             } else if vm.activity?.hasPrefix(prefix) == true {
@@ -4174,6 +4291,8 @@ public final class AppTransport {
     private func chatTurnFinished(_ vm: SessionVM, editsBefore: Int, goal: String?, goalCompleted: Bool,
                                   planCompleted: Bool) {
         guard queueSessions[vm.id] == nil else { return }
+        // What the turn did still counts below; only the asking waits out a recent cut-off request.
+        let backingOff = namingBackoffUntil[vm.id].map { Date() < $0 } ?? false
         vm.namingActivity.turns += 1
         let edits = vm.fileEdits.count > editsBefore ? vm.fileEdits[editsBefore...].map { $0.edit.path } : []
         vm.namingActivity.add(files: edits.map { URL(fileURLWithPath: $0).lastPathComponent })
@@ -4191,6 +4310,8 @@ public final class AppTransport {
         case .rename:
             break
         }
+        guard !backingOff else { return }
+        namingBackoffUntil[vm.id] = nil
         scheduleNaming(vm, manual: false)
     }
 
@@ -4221,6 +4342,12 @@ public final class AppTransport {
     /// chat did since the last look is kept, so the next turn that finishes asks again.
     private func cancelNaming(_ id: String, onlyIfAsking: Bool = false) {
         guard !onlyIfAsking || namingAsking[id] != nil else { return }
+        if onlyIfAsking {
+            // Cut off by the chat's own next turn: a chat this busy isn't asked again for a while, so it doesn't spend
+            // a request (and a connection) per turn that never gets answered.
+            namingBackoffUntil[id] = Date().addingTimeInterval(namingCancelBackoff)
+            Log.session.debug("chat \(id, privacy: .public): naming request cut off by the next turn")
+        }
         namingTasks.removeValue(forKey: id)?.task.cancel()
         namingAsking[id] = nil
     }
@@ -4229,16 +4356,7 @@ public final class AppTransport {
     /// the same sensitive-data shield — its turns use), and apply the answer if the title is still the harness's.
     /// Best-effort: a failure leaves the title as it is.
     private func runNaming(_ id: String, manual: Bool, token: UUID) async {
-        var vm: SessionVM?
-        while true {
-            guard !Task.isCancelled, let current = sessions.first(where: { $0.id == id }) else { return }
-            if !isBusy(current) {
-                vm = current
-                break
-            }
-            try? await Task.sleep(nanoseconds: UInt64(max(0.01, namingIdlePoll) * 1_000_000_000))
-        }
-        guard let vm else { return }
+        guard let vm = await waitUntilSettled(id) else { return }
         if !manual {
             // The setting may have changed while it waited: Off names nothing, From the first reply names once.
             guard config.chatNaming != .off, titleSource(of: vm) == .auto else { return }
@@ -4286,6 +4404,36 @@ public final class AppTransport {
             if manual, vm.titleSource != .auto { renameSession(id, to: vm.title, source: .auto) }
         case .unusable:
             if manual { banner = "Couldn't name “\(vm.title)”: the model didn't answer with a title." }
+        }
+    }
+
+    /// Wait until the chat has been idle for `namingIdleDelay` (no turn, no run about to start), and return it; nil
+    /// when the wait was cancelled or the chat went. A busy chat's wait sleeps until a run ends (`runTasks` wakes it)
+    /// rather than looking every fraction of a second — twenty busy chats used to wake the main thread dozens of
+    /// times a second for hours. The long timeout is only a safety net for a chat whose `running` flag outlived its
+    /// run.
+    private func waitUntilSettled(_ id: String) async -> SessionVM? {
+        while true {
+            guard !Task.isCancelled, let current = sessions.first(where: { $0.id == id }) else { return nil }
+            if isBusy(current) {
+                await idleWaiters.wait(for: id, timeout: 30)
+                continue
+            }
+            if namingIdleDelay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(namingIdleDelay * 1_000_000_000))
+                // Busy again (or gone) meanwhile: wait for that run to end, then for the chat to settle again.
+                guard !Task.isCancelled, let again = sessions.first(where: { $0.id == id }), !isBusy(again) else { continue }
+                return again
+            }
+            return current
+        }
+    }
+
+    /// A run ended somewhere: wake the waits for chats that are idle now (or gone).
+    private func wakeIdleWaiters() {
+        for id in idleWaiters.waitingIDs {
+            if let vm = sessions.first(where: { $0.id == id }), isBusy(vm) { continue }
+            idleWaiters.resumeAll(id)
         }
     }
 
@@ -4354,6 +4502,10 @@ public final class AppTransport {
                 // Whatever way it ended, recorded once (a no-op when an outcome below, or Force Stop, already did).
                 self.endAutomationRun(vm, outcome: .stopped, status: "stopped", detail: nil)
                 self.finishTaskSession(vm, taskID: nil, generation: generation)
+                // Every run is a new chat: let this one's memory go now it's done (it reads back from disk when
+                // opened), and keep only the newest runs of this automation in the sidebar.
+                self.evictIdle(vm.id)
+                self.archiveOldAutomationRuns(named: automation.name)
             }
             do {
                 let outcome = try await self.goalLoop(vm, generation: generation, goal: automation.prompt, auto: true,
@@ -4399,6 +4551,29 @@ public final class AppTransport {
     /// The chats running an automation now.
     var automationSessionIDs: Set<String> { Set(automationRuns.keys) }
 
+    /// How many of one automation's run chats stay in the sidebar; older ones go to the archive (where they can be
+    /// searched and brought back). An automation every 15 minutes made about a hundred chats a day.
+    static let automationRunsKept = 20
+    /// At most this many go to the archive per run, oldest first. Archiving reads each chat from disk on the main
+    /// thread, and an app that ran an automation for weeks before the cap existed has hundreds waiting: they drain
+    /// a few per run instead of freezing the window on the first one.
+    static let automationRunsArchivedPerRun = 5
+
+    /// Archive the runs of the automation called `name` beyond the newest `automationRunsKept` (a few at a time,
+    /// see `automationRunsArchivedPerRun`). A run is a chat the automation named (`⏰ <name>`, a fixed title the user
+    /// hasn't changed); one that is working, waiting on the user, or open on screen stays.
+    func archiveOldAutomationRuns(named name: String) {
+        let title = "⏰ \(name)"
+        let runs = sessions.filter { $0.title == title && $0.titleSource == .fixed }
+            .sorted { $0.updatedAt > $1.updatedAt }
+        guard runs.count > Self.automationRunsKept else { return }
+        let oldestFirst = runs.dropFirst(Self.automationRunsKept).reversed()
+            .filter { $0.id != selectedID && isIdleForEviction($0) }
+        for vm in oldestFirst.prefix(Self.automationRunsArchivedPerRun) {
+            archiveSession(vm.id, reason: "An older run of the automation “\(name)” (the newest \(Self.automationRunsKept) stay in the sidebar).")
+        }
+    }
+
     private func automationDidRecord(_ id: String, _ status: String,
                                      _ duration: TimeInterval, _ sessionID: String, _ detail: String?) {
         schedulerRecord(id, status, duration, sessionID, detail)
@@ -4430,6 +4605,47 @@ public final class AppTransport {
         runTasks[id]?.cancel()
         // Stop means everything the agent is doing in this chat.
         backgroundPools[id]?.stopAll()
+    }
+
+    // MARK: - Health: memory pressure and wake
+
+    /// What watches the app as a whole (sleep and wake, memory pressure, a stuck main thread, hang reports). Started
+    /// once by the app at launch (`startHealthMonitoring`); tests and the screenshot mode don't.
+    @ObservationIgnored private var health: AppHealth?
+
+    /// Start watching sleep and wake, memory pressure and the main thread (once; the app model does this at launch).
+    public func startHealthMonitoring() {
+        guard health == nil else { return }
+        let health = AppHealth()
+        health.start(onLongWake: { [weak self] slept in self?.didWakeFromLongSleep(slept) },
+                     onMemoryPressure: { [weak self] critical in self?.relieveMemoryPressure(critical: critical) })
+        self.health = health
+    }
+
+    /// The Mac slept for a while: a stream that was open then may be on a socket the server gave up on long ago, and
+    /// nothing would tell it so for up to ten minutes. Cancel the model requests in flight (each after a short random
+    /// delay, so twenty chats don't reconnect at once); every chat's engine retries at once, as after any dropped
+    /// connection. And a Keychain read that failed before the sleep (a locked Keychain) may well work now.
+    func didWakeFromLongSleep(_ slept: TimeInterval) {
+        let running = runningSessions.count
+        Log.lifecycle.notice("woke after \(Int(slept))s asleep; \(running) chat(s) running, cancelling model requests in flight")
+        ModelRequests.cancelAllInFlight()
+        (AppSecrets.keychain as? CachedSecretStore)?.forgetFailures()
+    }
+
+    /// macOS says memory is getting tight: give back what rebuilds on demand. Every idle chat but the one on screen
+    /// lets its timeline, transcript and engine go (`evictIdle`), and the parsed-Markdown and thumbnail caches empty.
+    /// Nothing that is working or waiting on the user is touched.
+    func relieveMemoryPressure(critical: Bool) {
+        var evicted = 0
+        for vm in sessions where vm.id != selectedID {
+            guard vm.loaded || transcripts[vm.id] != nil || engines[vm.id] != nil else { continue }
+            if evictIdle(vm.id, persistTimeline: false) { evicted += 1 }
+        }
+        Markdown.clearCaches()
+        ToolThumbnailCache.removeAll()
+        CardThumbnails.cache.removeAllObjects()
+        Log.lifecycle.notice("memory pressure (\(critical ? "critical" : "warning", privacy: .public)): let go of \(evicted) idle chat(s) and the caches")
     }
 
     public func stopAll() {
@@ -4521,6 +4737,9 @@ public final class AppTransport {
             Task { @MainActor [weak self] in self?.trackAnyWorkRunning() }
         }
         if anyWorkRunning != now { anyWorkRunning = now }
+        // The one clock behind every "for N s" line (the working row's "model quiet", Active Agents' elapsed time and
+        // "no activity"): it ticks only while something works.
+        progressClock.setTicking(now)
     }
 
     // MARK: - Chats that need the user
@@ -4570,10 +4789,13 @@ public final class AppTransport {
         if !userIsLooking(vm.id) { vm.unseenError = true }
     }
 
+    /// The clock the progress lines read (see `ProgressClock`). One for the app; tests may give a transport its own.
+    @ObservationIgnored var progressClock: ProgressClock = .shared
+
     /// The model a chat is running on: a retry's backup, else what its engine was built with, else (no engine
     /// yet) the active route's. For the sidebar's Active Agents list.
     public func modelInUse(for sessionID: String) -> String? {
-        (retryRoute[sessionID] ?? engineKeys[sessionID]?.profile ?? config.activeProvider.map(effective))?.model
+        (retryRoute[sessionID] ?? engineKeys[sessionID]?.profile ?? activeStoredRoute.map(effective))?.model
     }
 
     public func note(_ message: String) { banner = message }
@@ -4598,7 +4820,7 @@ public final class AppTransport {
     @MainActor
     public func contextLimit() -> Int {
         _ = routeRevision
-        guard let provider = config.activeProvider else { return FallbackContextWindow.defaultLimit }
+        guard let provider = activeStoredRoute else { return FallbackContextWindow.defaultLimit }
         if let override = provider.contextWindow, override > 0 { return override }
         let learned: Int
         if let probed = probedContext[provider.routeID] {
@@ -4616,7 +4838,7 @@ public final class AppTransport {
     @MainActor
     public func contextSource() -> String {
         _ = routeRevision
-        guard let provider = config.activeProvider else { return "default" }
+        guard let provider = activeStoredRoute else { return "default" }
         if let override = provider.contextWindow, override > 0 { return "set manually in Settings" }
         if probedContext[provider.routeID] != nil { return "detected from the server" }
         if FallbackContextWindow.limit(for: effective(provider).model) != nil { return "from the built-in model table (server did not report one)" }
@@ -4626,7 +4848,15 @@ public final class AppTransport {
     /// The model id actually in use for the active route (follows a swap).
     @MainActor
     public var activeModelID: String? {
-        config.activeProvider.map(effective)?.model
+        activeStoredRoute.map(effective)?.model
+    }
+
+    /// The active route as stored, without its key. What the composer reads on every redraw (the model, the window,
+    /// where the window came from) needs only the route and its model; `config.activeProvider` also reads the key
+    /// from the Keychain, a round trip to `securityd` on the main thread each time.
+    private var activeStoredRoute: ProviderProfile? {
+        guard let route = config.activeRoute else { return nil }
+        return config.providers.first { $0.routeID == route }
     }
 
     /// The profile with the model the server actually serves.
@@ -4670,6 +4900,10 @@ public final class AppTransport {
     /// differs from the one the session's engine was built with.
     @MainActor
     func rerouteForRetry(sessionID: String) async -> (client: any LLMClient, model: String)? {
+        // A thread with a Guardian person stays with that person whatever the main model is (see `turn`): moving
+        // it would send the person's conversation, with this app's tools, to another model. (Before the probe, so
+        // its retries don't ask the main route's server anything either.)
+        if sessions.first(where: { $0.id == sessionID })?.person != nil { return nil }
         guard let profile = await resolveRoute(force: true) else { return nil }
         // Compare with the route the run is on now (a retry may have moved it).
         guard profile != (retryRoute[sessionID] ?? engineKeys[sessionID]?.profile) else { return nil }

@@ -175,16 +175,36 @@ final class CachedSecretStoreTests: XCTestCase {
         XCTAssertNil(store.read(service: "s", account: "a"))
     }
 
-    func testAFailedReadIsAskedAgain() {
+    func testAFailedReadIsRememberedBrieflyThenAskedAgain() {
+        let clock = TestClock()
         let base = CountingSecretStore()
         base.unavailable = true
-        let store = CachedSecretStore(base: base, ttl: 60)
-        XCTAssertEqual(store.lookup(service: "s", account: "a"), .unavailable)
-        XCTAssertEqual(store.lookup(service: "s", account: "a"), .unavailable)
-        XCTAssertEqual(base.readCount, 2)
+        let store = CachedSecretStore(base: base, ttl: 60, unavailableTTL: 30, now: { clock.now })
+        for _ in 0..<10 { XCTAssertEqual(store.lookup(service: "s", account: "a"), .unavailable) }
+        XCTAssertEqual(base.readCount, 1, "a Keychain that said no isn't asked again on every redraw")
         base.unavailable = false
         base.write("sk", service: "s", account: "a")
-        XCTAssertEqual(store.read(service: "s", account: "a"), "sk")
+        XCTAssertEqual(store.lookup(service: "s", account: "a"), .unavailable, "still within the short wait")
+        clock.advance(31)
+        XCTAssertEqual(store.read(service: "s", account: "a"), "sk", "asked again once the wait runs out")
+        XCTAssertEqual(base.readCount, 2)
+    }
+
+    func testAWriteOrAWakeAsksAFailedReadAgainAtOnce() {
+        let base = CountingSecretStore()
+        base.unavailable = true
+        let store = CachedSecretStore(base: base, ttl: 60, unavailableTTL: 30)
+        XCTAssertEqual(store.lookup(service: "s", account: "a"), .unavailable)
+        base.unavailable = false
+        store.forgetFailures()
+        XCTAssertNil(store.read(service: "s", account: "a"), "forgetting failures lets the next read ask")
+        XCTAssertEqual(base.readCount, 2)
+
+        base.unavailable = true
+        XCTAssertEqual(store.lookup(service: "s", account: "b"), .unavailable)
+        base.unavailable = false
+        store.write("sk-b", service: "s", account: "b")
+        XCTAssertEqual(store.read(service: "s", account: "b"), "sk-b", "a write is read back at once")
     }
 }
 
