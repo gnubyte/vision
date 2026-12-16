@@ -43,6 +43,10 @@ struct TranscriptFollow: Equatable {
         /// asked for it). Ours, not theirs: it never breaks away or resumes following, and while following the end
         /// stays pinned in view as for any other growth.
         case earlierRowsAdded
+        /// To keep what is on screen in place as earlier rows went in above it, the app moved the visible top this far
+        /// further down the content. A scroll of the person's under way goes on from the same rows: the move counts
+        /// neither as theirs nor against it (one that started at the end can still break away, and isn't snapped back).
+        case earlierRowsShifted(CGFloat)
         /// The person sent a message (or steered the running turn).
         case userSent
         /// The person clicked "Jump to Latest".
@@ -95,6 +99,12 @@ struct TranscriptFollow: Equatable {
             if gesture != nil { gesture = Gesture(start: position, wasFollowing: following) }
             return false
         case .programmaticScroll:
+            return false
+        case .earlierRowsShifted(let distance):
+            if var moved = gesture {
+                moved.start.offsetFromTop += distance
+                gesture = moved
+            }
             return false
         case .userSent, .jumpRequested, .chatSwitched, .appeared:
             following = true

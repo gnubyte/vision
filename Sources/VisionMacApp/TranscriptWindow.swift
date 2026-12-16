@@ -22,10 +22,11 @@ struct TranscriptWindow: Equatable {
     /// How much further back a full page may reach to start where a run of tool calls starts, rather than cut one in
     /// two. A run longer than this (hundreds of calls in a row) is cut.
     static let boundarySlack = 150
-    /// How many rows at the top of a window with pages above it carry a marker (`TranscriptRowMarker`): more than a
-    /// screen holds, so whichever row is on top when the page above goes in can be kept where it is.
-    static let markedRows = 60
 
+    /// Whether the window has been put anywhere yet. One that hasn't (a chat drawn before the transcript placed it,
+    /// or one no longer shown) is the newest page wherever the end now is, so the first drawing of a long chat is of
+    /// a page, never of every entry it has.
+    private(set) var placed = false
     /// The first entry shown; nil: the chat from its first entry.
     private(set) var startID: String?
     /// Where that entry was when the window was last placed.
@@ -35,10 +36,21 @@ struct TranscriptWindow: Equatable {
 
     /// Where the shown entries start in `entries`.
     func start(in entries: [ChatEntry]) -> Int {
+        guard placed else { return Self.pageStart(in: entries, before: entries.count) }
         guard let startID, !entries.isEmpty else { return 0 }
         if startHint < entries.count, entries[startHint].id == startID { return startHint }
-        // Rows come and go near the end, so the first entry is looked for from there: a walk the size of the window.
-        if let index = entries.lastIndex(where: { $0.id == startID }) { return index }
+        // Rows going or coming above it (a todo list moved to the end, a compaction's divider) shift it a step or two,
+        // so it is looked for outward from where it was. The nearest one, too, because an id can repeat: some
+        // providers number their tool calls afresh each turn ("call-0"), and the newest of those is nowhere near.
+        let count = entries.count
+        var distance = 1
+        while startHint - distance >= 0 || startHint + distance < count {
+            let below = startHint - distance
+            let above = startHint + distance
+            if below >= 0, below < count, entries[below].id == startID { return below }
+            if above < count, entries[above].id == startID { return above }
+            distance += 1
+        }
         // It has gone: where it was, moved back to where a window can start.
         var index = min(startHint, entries.count - 1)
         let floor = max(0, index - Self.boundarySlack)
@@ -69,6 +81,10 @@ struct TranscriptWindow: Equatable {
     @discardableResult
     mutating func boundWhileFollowing(in entries: [ChatEntry]) -> Bool {
         let current = start(in: entries)
+        // The newest page holds at least `pageEntries` (or is the whole chat): a window of no more than two of those
+        // can't be past two newest pages, and is told so without walking back for the page. This runs on every
+        // streamed chunk while following.
+        guard entries.count - current > 2 * Self.pageEntries else { return false }
         let latest = Self.pageStart(in: entries, before: entries.count)
         guard current < latest, entries.count - current > 2 * (entries.count - latest) else { return false }
         place(at: latest, in: entries)
@@ -78,11 +94,18 @@ struct TranscriptWindow: Equatable {
     /// After entries came or went: the window's first entry found again (or, if it has gone, the entry the window
     /// starts at now), so finding it stays one comparison.
     mutating func repair(in entries: [ChatEntry]) {
-        guard startID != nil else { return }
+        guard placed, startID != nil else { return }
         place(at: start(in: entries), in: entries)
     }
 
     private mutating func place(at index: Int, in entries: [ChatEntry]) {
+        // No rows yet (a chat still being read from disk, or one whose rows were let go): nowhere to put it. Left
+        // unplaced, the rows that arrive are drawn from their newest page, not from their first entry.
+        guard !entries.isEmpty else {
+            self = TranscriptWindow()
+            return
+        }
+        placed = true
         if index <= 0 || index >= entries.count {
             startID = nil
             startHint = 0
@@ -179,8 +202,12 @@ extension SessionVM {
 
     /// Whether there are entries above the transcript's window. (Cheap: a window from the first entry has no id.)
     var hasEarlierTranscriptPage: Bool {
-        transcriptWindow.startID != nil && transcriptWindow.start(in: entries) > 0
+        (!transcriptWindow.placed || transcriptWindow.startID != nil) && transcriptWindow.start(in: entries) > 0
     }
+
+    /// The transcript no longer shows this chat: its window goes back to unplaced, so the next time it's shown its
+    /// first drawing is of its newest page, not of every row added since pages were read here long ago.
+    func letTranscriptWindowGo() { changeTranscriptWindow { window, _ in window = TranscriptWindow() } }
 
     /// Changes the window on a copy and stores it only if it changed: storing tells the transcript to redraw.
     private func changeTranscriptWindow(_ change: (inout TranscriptWindow, [ChatEntry]) -> Void) {

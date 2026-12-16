@@ -166,6 +166,31 @@ final class TranscriptWindowTests: XCTestCase {
         XCTAssertEqual(window.startID, firstID)
     }
 
+    func testARepeatedIDIsFoundWhereTheWindowWasNotAtTheEnd() {
+        // Some providers number their tool calls afresh each turn ("call-0", "xml-0"), so a tool call's id repeats
+        // all down the chat. A todo list going from above the window shifts every row by one: the window's first
+        // entry is the one next to where it was, not the newest call with the same id.
+        var entries: [ChatEntry] = [ChatEntry(id: "todos", kind: .todos([TodoItem(id: "1", content: "x")]))]
+        for turn in 0..<100 {
+            entries.append(message("u\(turn)", .user))
+            entries.append(ChatEntry(id: "call-0", kind: .tool(.init(name: "read_file", preview: "a", isOk: true))))
+            entries.append(message("a\(turn)"))
+        }
+        entries.append(message("end"))
+        var window = Window()
+        window.showLatest(in: entries)
+        let windowStart = window.start(in: entries)
+        XCTAssertEqual(entries[windowStart].id, "call-0", "the page starts at a repeated id")
+        let firstID = entries[windowStart].id
+        let neighbour = entries[windowStart + 1].id
+        entries.remove(at: 0)
+        XCTAssertEqual(window.start(in: entries), windowStart - 1)
+        XCTAssertEqual(entries[window.start(in: entries)].id, firstID)
+        XCTAssertEqual(entries[window.start(in: entries) + 1].id, neighbour)
+        window.repair(in: entries)
+        XCTAssertEqual(window.start(in: entries), windowStart - 1)
+    }
+
     func testTheWindowsFirstEntryGoingLeavesItStartingNearby() {
         var entries = messages(500)
         var window = Window()
@@ -344,14 +369,12 @@ final class TranscriptWindowTests: XCTestCase {
                     if start > 0 {
                         Text("Load earlier (\(start) more)").frame(height: 30)
                     }
-                    let marked: Set<String> = start == 0 ? [] : Set(entries[start...]
-                        .prefix(TranscriptWindow.markedRows).map(\.id))
-                        .union(scroll.driver.anchoredRowID.map { [$0] } ?? [])
+                    let marking = start > 0 || scroll.driver.isHoldingRows
                     ForEach(entries[start...]) { entry in
                         let index = Int(entry.id.dropFirst()) ?? 0
                         Text(entry.id).frame(height: uneven ? CGFloat(14 + (index * 37) % 120) : 20)
                             .background(alignment: .topLeading) {
-                                if marked.contains(entry.id) {
+                                if marking {
                                     TranscriptRowMarker(rowID: entry.id, driver: scroll.driver)
                                         .frame(width: 1, height: 1)
                                 }
@@ -551,5 +574,165 @@ final class TranscriptWindowTests: XCTestCase {
         scroll.show(other)
         scroll.chatSwitched()
         XCTAssertEqual(other.transcriptWindow.start(in: other.entries), 250)
+    }
+
+    // MARK: Review: holding rows in place against the app's own scrolls and the person's gesture
+
+    func testJumpingToTheEndWhileAPageIsHeldInPlaceLandsAtTheEnd() throws {
+        let (session, scroll, scrollView, window) = try hosted(1_000)
+        defer { window.close() }
+        scroll.driver.onNearTop = nil
+        userScroll(scrollView, toOffsetFromTop: 300)
+        spin()
+        XCTAssertFalse(scroll.following)
+        scroll.loadEarlier()
+        // Straight away, while the page that came in is still being held in place: the jump must win.
+        scroll.jumpToEnd()
+        spin(0.8)
+        XCTAssertTrue(scroll.following)
+        XCTAssertEqual(session.entries.count - session.transcriptWindow.start(in: session.entries),
+                       TranscriptWindow.pageEntries)
+        XCTAssertLessThan(abs(try XCTUnwrap(scroll.driver.position()).distanceFromBottom), 1, "at the end")
+    }
+
+    func testSendingWhileAPageIsHeldInPlaceLandsAtTheEnd() throws {
+        let (_, scroll, scrollView, window) = try hosted(1_000)
+        defer { window.close() }
+        scroll.driver.onNearTop = nil
+        userScroll(scrollView, toOffsetFromTop: 300)
+        spin()
+        scroll.loadEarlier()
+        scroll.userSent()
+        spin(0.8)
+        XCTAssertTrue(scroll.following)
+        XCTAssertLessThan(abs(try XCTUnwrap(scroll.driver.position()).distanceFromBottom), 1, "at the end")
+    }
+
+    func testAPageArrivingMidScrollFromTheEndKeepsWhatIsOnScreenAndTheScrollCounts() throws {
+        let (session, scroll, scrollView, window) = try hosted(1_000)
+        defer { window.close() }
+        let driver = scroll.driver
+        driver.onNearTop = nil
+        let doc = try XCTUnwrap(scrollView.documentView)
+        let clip = scrollView.contentView
+        func liveMove(by dy: CGFloat) {
+            clip.scroll(to: NSPoint(x: 0, y: clip.bounds.origin.y + dy))
+            scrollView.reflectScrolledClipView(clip)
+            NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: scrollView)
+        }
+        XCTAssertTrue(scroll.following)
+        XCTAssertTrue(doc.isFlipped)
+        // A trackpad scroll starts at the end and nudges up a little: still following.
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
+        liveMove(by: -10)
+        XCTAssertTrue(driver.state.isUserScrolling)
+        XCTAssertTrue(scroll.following)
+        spin(0.05)
+        let onTop = topRow(frames)
+
+        // The page before comes in mid-gesture (a short window near its top): what's on screen stays put...
+        scroll.loadEarlier()
+        spin()
+        XCTAssertEqual(session.transcriptWindow.start(in: session.entries), 700)
+        assertSameRowOnTop(onTop, frames)
+
+        // ...and the rest of the scroll counts from there: well past the threshold up is reading, not a nudge that
+        // springs back to the end.
+        liveMove(by: -200)
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
+        spin()
+        XCTAssertFalse(scroll.following, "scrolled up 210 points: reading")
+        XCTAssertGreaterThan(try XCTUnwrap(driver.position()).distanceFromBottom, 150, "left where they scrolled")
+    }
+
+    func testAnUnplacedWindowShowsTheNewestPage() {
+        // A chat shown for the first time is drawn once before the transcript places its window: that drawing is of
+        // the newest page too, not of the whole chat.
+        let entries = messages(1_000)
+        let window = Window()
+        XCTAssertEqual(window.start(in: entries), 850)
+        let vm = SessionVM(id: "u", title: "T", cwd: nil)
+        vm.entries = entries
+        XCTAssertTrue(vm.hasEarlierTranscriptPage)
+        // Placing it fixes it where it is: rows coming in at the end no longer move its start.
+        vm.repairTranscriptWindow()
+        vm.showLatestTranscriptPage()
+        vm.entries += messages(20, prefix: "n")
+        XCTAssertEqual(vm.transcriptWindow.start(in: vm.entries), 850)
+    }
+
+    func testAWindowPlacedOnAChatStillLoadingShowsTheNewestPageOfWhatArrives() {
+        // A long chat is shown (and its window reset) before its rows are read from disk.
+        let vm = SessionVM(id: "l", title: "T", cwd: nil)
+        vm.showLatestTranscriptPage()
+        vm.entries = messages(1_000)
+        XCTAssertEqual(vm.transcriptWindow.start(in: vm.entries), 850, "not the whole chat in one drawing")
+        // A chat with rows is placed for good: from its first entry if that's all there is.
+        let short = SessionVM(id: "s", title: "T", cwd: nil)
+        short.entries = messages(3)
+        short.showLatestTranscriptPage()
+        short.entries += messages(500, prefix: "n")
+        XCTAssertEqual(short.transcriptWindow.start(in: short.entries), 0)
+    }
+
+    func testAShiftForRowsAboveCarriesAScrollUnderWayAlong() {
+        typealias Position = TranscriptFollow.Position
+        var follow = TranscriptFollow()
+        follow.handle(.userScrollBegan(Position(offsetFromTop: 1_000, distanceFromBottom: 0)))
+        // A page went in above, and the visible top was moved 3,000 points down the content with the rows.
+        XCTAssertFalse(follow.handle(.earlierRowsShifted(3_000)))
+        XCTAssertTrue(follow.following)
+        XCTAssertEqual(follow.gesture?.start.offsetFromTop, 4_000)
+        // Then 60 points up among the same rows: past the threshold, reading.
+        follow.handle(.userScrolled(Position(offsetFromTop: 3_940, distanceFromBottom: 60)))
+        XCTAssertFalse(follow.following)
+        // With no scroll under way it changes nothing.
+        var idle = TranscriptFollow()
+        XCTAssertFalse(idle.handle(.earlierRowsShifted(500)))
+        XCTAssertEqual(idle, TranscriptFollow())
+    }
+
+    func testAChatNoLongerShownLetsItsWindowGo() {
+        let scroll = TranscriptScroll()
+        let first = SessionVM(id: "a", title: "A", cwd: nil)
+        first.entries = messages(1_000)
+        scroll.show(first)
+        scroll.chatSwitched()
+        first.showEarlierTranscriptPage()
+        first.showEarlierTranscriptPage()
+        XCTAssertEqual(first.transcriptWindow.start(in: first.entries), 550)
+        let second = SessionVM(id: "b", title: "B", cwd: nil)
+        second.entries = messages(10)
+        scroll.show(second)
+        // Rows keep arriving in the chat left behind (an agent at work for hours): when it is shown again, its first
+        // drawing is of its newest page, not of everything since the pages read long ago.
+        first.entries += messages(2_000, prefix: "n")
+        XCTAssertEqual(first.entries.count - first.transcriptWindow.start(in: first.entries),
+                       TranscriptWindow.pageEntries)
+    }
+
+    func testComingBackDownToTheEndLetsEarlierPagesGoWhileAReplyStreams() throws {
+        let (session, scroll, scrollView, window) = try hosted(1_000)
+        defer { window.close() }
+        scroll.driver.onNearTop = nil
+        userScroll(scrollView, toOffsetFromTop: 300)
+        spin()
+        scroll.loadEarlier()
+        spin()
+        scroll.loadEarlier()
+        spin()
+        XCTAssertEqual(session.transcriptWindow.start(in: session.entries), 550)
+        // Back down to the end by hand: following again.
+        let doc = try XCTUnwrap(scrollView.documentView)
+        userScroll(scrollView, toOffsetFromTop: doc.frame.height)
+        spin()
+        XCTAssertTrue(scroll.following)
+        // A reply streams into its bubble (no new entry): the pages read earlier go.
+        scroll.contentChanged()
+        spin()
+        XCTAssertEqual(session.entries.count - session.transcriptWindow.start(in: session.entries),
+                       TranscriptWindow.pageEntries)
+        XCTAssertTrue(scroll.following)
+        XCTAssertLessThan(abs(try XCTUnwrap(scroll.driver.position()).distanceFromBottom), 1)
     }
 }

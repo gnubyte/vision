@@ -73,8 +73,11 @@ final class TranscriptScroll {
         driver.onNearTop = { [weak self] in self?.loadEarlier() }
     }
 
-    /// The transcript shows `session`.
-    func show(_ session: SessionVM) { self.session = session }
+    /// The transcript shows `session`. The chat it showed before lets its window go (see `letTranscriptWindowGo`).
+    func show(_ session: SessionVM) {
+        if let previous = self.session, previous !== session { previous.letTranscriptWindowGo() }
+        self.session = session
+    }
 
     /// The person's own message: the end comes into view (animated) and following resumes.
     func userSent() {
@@ -86,15 +89,31 @@ final class TranscriptScroll {
         session?.showLatestTranscriptPage()
         driver.send(.jumpRequested)
     }
-    /// The transcript's content changed: pinned to the end while following.
-    func contentChanged() { driver.send(.contentChanged) }
+    /// The transcript's content changed: pinned to the end while following. A reply streaming in after the person
+    /// came back down to the end lets pages read earlier go too, without waiting for the next new row.
+    func contentChanged() {
+        driver.send(.contentChanged)
+        boundWhileFollowing()
+    }
     /// Entries came or went: pinned to the end while following, and the window found again. Following at the end
     /// (no scroll of the person's under way), pages read earlier are let go once the window has grown past two.
     func rowsChanged() {
         driver.send(.contentChanged)
         guard let session else { return }
-        session.repairTranscriptWindow()
-        if driver.state.following, !driver.state.isUserScrolling { session.boundTranscriptWindowWhileFollowing() }
+        // Rows can arrive before the transcript has placed the window (a chat loading as it is shown): placed now,
+        // so rows after these don't move its start.
+        if session.transcriptWindow.placed {
+            session.repairTranscriptWindow()
+        } else {
+            session.showLatestTranscriptPage()
+        }
+        boundWhileFollowing()
+    }
+    /// Following at the end, with no scroll of the person's under way: earlier pages go once the window has grown
+    /// past two newest pages.
+    private func boundWhileFollowing() {
+        guard driver.state.following, !driver.state.isUserScrolling else { return }
+        session?.boundTranscriptWindowWhileFollowing()
     }
     /// Another chat is shown, or the shown one finished loading: its end, following.
     func chatSwitched() {
@@ -152,10 +171,11 @@ private struct TranscriptView: View {
         // Only the window's rows are laid out (and diffed on each streamed chunk): a page or two, not the whole chat.
         let start = session.transcriptWindow.start(in: entries)
         let items = TranscriptLayout.items(entries[start...], keepOut: session.openToolCards)
-        // With pages above, the window's first rows carry a marker, so the one on screen stays where it is when the page
-        // above goes in; so does the row being held in place meanwhile, wherever it now is.
-        let marked: Set<String> = start == 0 ? [] : Set(items.prefix(TranscriptWindow.markedRows).map(\.id))
-            .union(scroll.driver.anchoredRowID.map { [$0] } ?? [])
+        // With pages above, rows carry a marker, so the one on screen stays where it is when the page above goes in.
+        // Every row, not only the window's first ones: a short window is scrolled up from its end, far from its
+        // first rows. Only rows the lazy stack lays out make one, so it's a screenful of tiny views, whatever the
+        // window's size, and no set of ids built on every streamed chunk.
+        let marking = start > 0 || scroll.driver.isHoldingRows
         // A turn that ended in an error leaves the way back right under it.
         let retryPrompt: String? = {
             guard !running, entries.last?.message?.role == .error,
@@ -192,7 +212,7 @@ private struct TranscriptView: View {
                             }
                         }
                         .background(alignment: .topLeading) {
-                            if marked.contains(item.id) {
+                            if marking {
                                 TranscriptRowMarker(rowID: item.id, driver: scroll.driver).frame(width: 1, height: 1)
                             }
                         }

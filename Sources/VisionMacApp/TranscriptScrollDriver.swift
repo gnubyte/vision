@@ -104,10 +104,11 @@ final class TranscriptScrollDriver {
     /// measurements), and each is put right.
     static let topAnchorWait: TimeInterval = 0.4
     private var nearTopScheduled = false
-    /// The rows near the window's top that carry a marker (`TranscriptRowMarker`), so the one on screen can be found.
+    /// The laid-out rows' markers (`TranscriptRowMarker`), so the one on screen can be found.
     private let rowMarkers = NSHashTable<TranscriptRowMarker.MarkerView>.weakObjects()
-    /// The row held in place while an earlier page goes in: the transcript keeps its marker whatever its place.
-    private(set) var anchoredRowID: String?
+    /// Rows are being held in place while an earlier page goes in: the transcript keeps its row markers meanwhile,
+    /// even once no page is left above.
+    var isHoldingRows: Bool { topAnchor != nil }
 
     /// How long after the last trackpad event or scrolling key the person counts as done scrolling.
     static let quietInterval: TimeInterval = 0.25
@@ -133,6 +134,12 @@ final class TranscriptScrollDriver {
         // A jump or a send after a click (the Jump button is itself a click over the transcript): what grows next is
         // rows loading on the way to the end, not something the person opened.
         if event == .jumpRequested || event == .userSent { expansionHandled = true }
+        // Back to the end (or a chat shown afresh): rows held in place for a page that just came in above would pull
+        // the transcript back from where it is going.
+        switch event {
+        case .userSent, .jumpRequested, .chatSwitched, .appeared: endTopAnchor()
+        default: break
+        }
         let wasFollowing = state.following
         let pin = state.handle(event)
         if state.following != wasFollowing { onFollowingChanged?(state.following) }
@@ -503,12 +510,16 @@ final class TranscriptScrollDriver {
     /// keeps what was on screen where it was, as if nothing had come in: the first row on screen is noted with how far
     /// it is below the visible top, and the visible top follows it as the rows above are laid out (see
     /// `TranscriptAnchor`). It is the app's change, not the person's: it never breaks away or resumes following, and
-    /// the click on "Load earlier messages" that may have asked for it is not taken for opening something. While
-    /// following, the end simply stays pinned in view.
+    /// the click on "Load earlier messages" that may have asked for it is not taken for opening something. A scroll
+    /// of theirs under way carries on from the same rows (`earlierRowsShifted`).
+    ///
+    /// Held while following too: the end is pinned on the next turn (which lets the hold go), and until then the
+    /// page above must not show where the person's rows were for a frame; nor may it move what they see in the
+    /// middle of a scroll that started at the end, where nothing is pinned until the scroll ends.
     func preservingTopAnchor(_ change: () -> Void) {
         // The click that asked for it (the button is over the transcript) is answered: growth after it is this.
         expansionHandled = true
-        guard !state.following, !animating, let scroll = scrollView, let doc = scroll.documentView,
+        guard !animating, let scroll = scrollView, let doc = scroll.documentView,
               let position = position() else {
             change()
             return
@@ -516,7 +527,6 @@ final class TranscriptScrollDriver {
         topAnchorGeneration += 1
         let generation = topAnchorGeneration
         let row = firstVisibleRow()
-        anchoredRowID = row?.id
         topAnchor = TopAnchor(rowID: row?.id, rowOffset: row?.offset ?? 0, rowContentY: row?.contentY ?? 0,
                               offsetFromTop: position.offsetFromTop, height: doc.frame.height,
                               generation: generation)
@@ -585,15 +595,19 @@ final class TranscriptScrollDriver {
         }
         let origin = clip.constrainBoundsRect(target).origin
         guard abs(origin.y - clip.bounds.origin.y) > 0.5 else { return }
+        let before = position()
         scrollingProgrammatically = true
         clip.scroll(to: origin)
         scroll.reflectScrolledClipView(clip)
         scrollingProgrammatically = false
+        // A scroll of the person's under way is measured from where it started: that place moved with the rows.
+        if state.isUserScrolling, let before, let after = position() {
+            send(.earlierRowsShifted(after.offsetFromTop - before.offsetFromTop))
+        }
     }
 
     private func endTopAnchor() {
         topAnchor = nil
-        anchoredRowID = nil
     }
 
     /// A row marker came on screen, or went.
@@ -634,16 +648,25 @@ final class TranscriptScrollDriver {
     /// its marker still sits where the row was, a place that says nothing about where the row is now.)
     private func anchorRowOffset() -> CGFloat? {
         guard let anchor = topAnchor, let id = anchor.rowID else { return nil }
+        // An id can repeat (providers that number tool calls afresh each turn), so of the rows by that id, the one
+        // nearest to where the page's height would have put it.
+        // (A flipped document's y grows down, so rows below what came in move down by its height.)
+        let grown = documentView.map { $0.isFlipped ? $0.frame.height - anchor.height : 0 } ?? 0
+        let expected = anchor.rowContentY + grown
+        var best: (offset: CGFloat, miss: CGFloat)?
         for marker in rowMarkers.allObjects where marker.rowID == id {
             guard let place = place(of: marker), abs(place.contentY - anchor.rowContentY) > 0.5 else { continue }
-            return place.offset
+            let miss = abs(place.contentY - expected)
+            if miss < (best?.miss ?? .infinity) { best = (place.offset, miss) }
         }
-        return nil
+        return best?.offset
     }
 
     /// The person's scroll left the visible top within a screenful of the content's top: asks for the page before.
     private func checkNearTop(_ position: TranscriptFollow.Position) {
-        guard onNearTop != nil, !nearTopScheduled, topAnchor == nil, let clip = scrollView?.contentView,
+        // A scroll that ended still following goes back to the end: nothing above is about to be read.
+        guard onNearTop != nil, !nearTopScheduled, topAnchor == nil, !(state.following && !state.isUserScrolling),
+              let clip = scrollView?.contentView,
               position.offsetFromTop < clip.bounds.height else { return }
         nearTopScheduled = true
         DispatchQueue.main.async { [weak self] in
@@ -698,6 +721,9 @@ final class TranscriptScrollDriver {
     private func pin(animated: Bool) {
         // Following may have stopped since (the person started scrolling): a pin then would snatch it back.
         guard state.following, !state.isUserScrolling else { return }
+        // Following, the end is what stays in view: rows held in place for a page that came in above would pull the
+        // transcript back up after this.
+        endTopAnchor()
         guard let scroll = scrollView, let doc = scroll.documentView else {
             fallbackScrollToEnd?(animated)
             return
