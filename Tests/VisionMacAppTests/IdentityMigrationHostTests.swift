@@ -17,12 +17,12 @@ final class IdentityMigrationHostTests: XCTestCase {
 
     override func tearDown() async throws {
         try? FileManager.default.removeItem(at: base)
-        for suite in suites { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        for suite in suites { ThrowawayDefaults.remove(suite) }
         suites = []
     }
 
     private func defaults() -> UserDefaults {
-        let suite = "vision.migrationhost.test.\(UUID().uuidString)"
+        let suite = ThrowawayDefaults.suiteName("vision.migrationhost.test")
         suites.append(suite)
         return UserDefaults(suiteName: suite)!
     }
@@ -127,7 +127,8 @@ final class IdentityMigrationHostTests: XCTestCase {
 
     /// An earlier build's settings file and data folder, with a skill switched off by its path.
     private func seedEarlierBuild() throws -> (own: String, legacyDomain: String, skill: String) {
-        let own = "vision.launch.own.\(UUID().uuidString)", legacyDomain = "vision.launch.legacy.\(UUID().uuidString)"
+        let own = ThrowawayDefaults.domainName("vision.launch.own")
+        let legacyDomain = ThrowawayDefaults.domainName("vision.launch.legacy")
         suites += [own, legacyDomain]
         let legacy = DataFolderMigration.legacyFolder(in: base)
         let skill = legacy.appendingPathComponent("skills/alpha/SKILL.md")
@@ -191,9 +192,11 @@ final class IdentityMigrationHostTests: XCTestCase {
     }
 
     func testANewInstallHasNothingToMoveAndNoNotice() {
-        let own = "vision.launch.own.\(UUID().uuidString)"
+        let own = ThrowawayDefaults.domainName("vision.launch.own")
         suites.append(own)
-        XCTAssertTrue(launch(own, legacyDomain: "vision.launch.none.\(UUID().uuidString)") {
+        let none = ThrowawayDefaults.domainName("vision.launch.none")
+        suites.append(none)
+        XCTAssertTrue(launch(own, legacyDomain: none) {
             XCTFail("nothing to move: no need to ask"); return true
         })
         XCTAssertTrue(DataFolderMigration.isSettled(DataFolderMigration.currentFolder(in: base)))

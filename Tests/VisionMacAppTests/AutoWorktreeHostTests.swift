@@ -25,8 +25,8 @@ final class AutoWorktreeHostTests: XCTestCase {
 
         OpenAIClient.protocolClassesForTesting = [FakeModelServer.self]
         FakeModelServer.reset { _, _ in .text("Done.") }
-        defaultsSuite = "vision-awt-tests-\(UUID().uuidString)"
-        prefsSuite = "vision-awt-prefs-\(UUID().uuidString)"
+        defaultsSuite = ThrowawayDefaults.suiteName("vision-awt-tests")
+        prefsSuite = ThrowawayDefaults.suiteName("vision-awt-prefs")
         let config = AppConfig(defaults: UserDefaults(suiteName: defaultsSuite)!, secrets: MemorySecretStore())
         config.activate(.init(kind: .openAICompat, name: "stub", baseURL: "http://stub.test/v1", model: "stub-model"))
         config.preset = PermissionPreset.workspaceWrite.rawValue
@@ -47,7 +47,7 @@ final class AutoWorktreeHostTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 50_000_000)
         OpenAIClient.protocolClassesForTesting = nil
         for suite in [defaultsSuite, prefsSuite].compactMap({ $0 }) {
-            UserDefaults.standard.removePersistentDomain(forName: suite)
+            ThrowawayDefaults.remove(suite)
         }
         try? FileManager.default.removeItem(at: dir)
         transport = nil

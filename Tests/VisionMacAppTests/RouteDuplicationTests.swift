@@ -9,12 +9,12 @@ final class RouteDuplicationTests: XCTestCase {
     private var suites: [String] = []
 
     override func tearDown() async throws {
-        for suite in suites { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        for suite in suites { ThrowawayDefaults.remove(suite) }
         suites = []
     }
 
     private func config(_ routes: [ProviderProfile], secrets: MemorySecretStore = MemorySecretStore()) -> AppConfig {
-        let suite = "vision.duplicate.test.\(UUID().uuidString)"
+        let suite = ThrowawayDefaults.suiteName("vision.duplicate.test")
         suites.append(suite)
         let config = AppConfig(defaults: UserDefaults(suiteName: suite)!, secrets: secrets)
         config.providers = routes
@@ -91,7 +91,7 @@ final class RouteDuplicationTests: XCTestCase {
     }
 
     func testTheCopySurvivesARestart() throws {
-        let suite = "vision.duplicate.test.\(UUID().uuidString)"
+        let suite = ThrowawayDefaults.suiteName("vision.duplicate.test")
         suites.append(suite)
         let secrets = MemorySecretStore()
         let c = AppConfig(defaults: UserDefaults(suiteName: suite)!, secrets: secrets)

@@ -68,12 +68,12 @@ final class SwapperBoxControlTests: XCTestCase {
         transport?.stopAll()
         transport = nil
         SparkSwapperClient.protocolClassesForTesting = nil
-        for suite in suites { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        for suite in suites { ThrowawayDefaults.remove(suite) }
         try? FileManager.default.removeItem(at: dir)
     }
 
     private func defaults() -> UserDefaults {
-        let suite = "vision.box.test.\(UUID().uuidString)"
+        let suite = ThrowawayDefaults.suiteName("vision.box.test")
         suites.append(suite)
         return UserDefaults(suiteName: suite)!
     }

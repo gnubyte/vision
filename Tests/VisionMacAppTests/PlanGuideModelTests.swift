@@ -35,12 +35,12 @@ final class PlanGuideModelTests: XCTestCase {
     private var secrets = MemorySecretStore()
 
     override func tearDown() async throws {
-        for suite in suites { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        for suite in suites { ThrowawayDefaults.remove(suite) }
         suites = []
     }
 
     private func config(_ routes: [ProviderProfile] = []) -> AppConfig {
-        let suite = "vision.planguide.test.\(UUID().uuidString)"
+        let suite = ThrowawayDefaults.suiteName("vision.planguide.test")
         suites.append(suite)
         secrets = MemorySecretStore()
         let config = AppConfig(defaults: UserDefaults(suiteName: suite)!, secrets: secrets)

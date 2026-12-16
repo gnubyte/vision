@@ -7,7 +7,7 @@ final class SwapperConnectionsTests: XCTestCase {
     private var suites: [String] = []
 
     override func tearDown() {
-        for suite in suites { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        for suite in suites { ThrowawayDefaults.remove(suite) }
         suites = []
         SparkSwapperClient.protocolClassesForTesting = nil
         StubServer.handler = nil
@@ -15,7 +15,7 @@ final class SwapperConnectionsTests: XCTestCase {
     }
 
     private func defaults() -> UserDefaults {
-        let suite = "vision.swapper.test.\(UUID().uuidString)"
+        let suite = ThrowawayDefaults.suiteName("vision.swapper.test")
         suites.append(suite)
         return UserDefaults(suiteName: suite)!
     }

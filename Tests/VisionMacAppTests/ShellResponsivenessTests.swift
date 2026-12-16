@@ -24,7 +24,7 @@ final class ShellResponsivenessTests: XCTestCase {
             try #"{"session":{"id":"\#(chat.id)","title":"\#(chat.id)","updatedAt":\#(chat.updatedAt)},"items":\#(chat.items)}"#
                 .write(to: dir.appendingPathComponent("\(chat.id).json"), atomically: true, encoding: .utf8)
         }
-        let config = AppConfig(defaults: UserDefaults(suiteName: "shell-\(UUID().uuidString)")!, secrets: MemorySecretStore())
+        let config = AppConfig(defaults: throwawayDefaults("shell").defaults, secrets: MemorySecretStore())
         let log = ConversationLog(dir: dir)
         log.writeDelay = 0
         return AppTransport(config: config, log: log,

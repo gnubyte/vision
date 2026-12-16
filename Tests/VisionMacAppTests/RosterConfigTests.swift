@@ -8,12 +8,12 @@ final class RosterConfigTests: XCTestCase {
     private var suites: [String] = []
 
     override func tearDown() async throws {
-        for suite in suites { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        for suite in suites { ThrowawayDefaults.remove(suite) }
         suites = []
     }
 
     private func defaults() -> UserDefaults {
-        let suite = "vision.roster.test.\(UUID().uuidString)"
+        let suite = ThrowawayDefaults.suiteName("vision.roster.test")
         suites.append(suite)
         return UserDefaults(suiteName: suite)!
     }

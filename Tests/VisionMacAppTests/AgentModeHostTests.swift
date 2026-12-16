@@ -15,7 +15,7 @@ final class AgentModeHostTests: XCTestCase {
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         dir = URL(fileURLWithPath: realpath(scratch.path, nil).map { String(cString: $0) } ?? scratch.path, isDirectory: true)
         OpenAIClient.protocolClassesForTesting = [FakeModelServer.self]
-        suite = "dsh-agent-tests-\(UUID().uuidString)"
+        suite = ThrowawayDefaults.suiteName("dsh-agent-tests")
         let config = AppConfig(defaults: UserDefaults(suiteName: suite)!)
         let route = ProviderProfile(kind: .openAICompat, name: "Main", baseURL: "http://main.test/v1", model: "stub-model")
         config.providers = [route]
@@ -33,7 +33,7 @@ final class AgentModeHostTests: XCTestCase {
         transport?.stopAll()
         try? await Task.sleep(nanoseconds: 50_000_000)
         OpenAIClient.protocolClassesForTesting = nil
-        UserDefaults.standard.removePersistentDomain(forName: suite)
+        ThrowawayDefaults.remove(suite)
         try? FileManager.default.removeItem(at: dir)
         transport = nil
     }

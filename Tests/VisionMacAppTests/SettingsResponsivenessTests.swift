@@ -40,13 +40,13 @@ final class SettingsResponsivenessTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        for suite in suites { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        for suite in suites { ThrowawayDefaults.remove(suite) }
         suites = []
         try? FileManager.default.removeItem(at: dir)
     }
 
     private func defaults() -> UserDefaults {
-        let suite = "vision.resp.test.\(UUID().uuidString)"
+        let suite = ThrowawayDefaults.suiteName("vision.resp.test")
         suites.append(suite)
         return UserDefaults(suiteName: suite)!
     }

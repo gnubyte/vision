@@ -55,9 +55,7 @@ final class PermissionsCenterTests: XCTestCase {
     }
 
     func testTheRelaunchNoteIsReadOnce() throws {
-        let suite = "vision-permissions-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let defaults = throwawayDefaults("vision-permissions").defaults
         XCTAssertFalse(PermissionsCenter.consumeRequestFlag(defaults: defaults))
         defaults.set(true, forKey: PermissionsCenter.requestOnLaunchKey)
         XCTAssertTrue(PermissionsCenter.consumeRequestFlag(defaults: defaults))

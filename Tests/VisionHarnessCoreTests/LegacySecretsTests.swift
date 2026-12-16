@@ -176,9 +176,7 @@ final class LegacySecretsTests: XCTestCase {
     }
 
     func testTheSettingsFileLedgerRemembersAcrossLaunches() {
-        let name = "vision.test.ledger.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: name)!
-        defer { defaults.removePersistentDomain(forName: name) }
+        let defaults = throwawayDefaults("vision.test.ledger").defaults
         let first = DefaultsLegacySecretLedger(defaults: defaults)
         XCTAssertFalse(first.isSettled("Vision.provider\u{1F}r"))
         first.settle("Vision.provider\u{1F}r")

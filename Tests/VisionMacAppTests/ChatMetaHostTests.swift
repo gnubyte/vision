@@ -70,7 +70,7 @@ final class ChatMetaHostTests: XCTestCase {
             ChatEntry(at: at, kind: .message(.init(role: .assistant, text: "done", stats: stats))),
         ]
         let payload = GuardianSettings.chatJSON(vm)
-        let transport = AppTransport(config: AppConfig(defaults: UserDefaults(suiteName: "meta-\(UUID().uuidString)")!,
+        let transport = AppTransport(config: AppConfig(defaults: throwawayDefaults("meta").defaults,
                                                          secrets: MemorySecretStore()), log: ConversationLog(dir: root.appendingPathComponent("log")),
                                      queueFile: root.appendingPathComponent("q.json"),
                                      skillLocations: SkillLocations(home: root, appSupport: root),

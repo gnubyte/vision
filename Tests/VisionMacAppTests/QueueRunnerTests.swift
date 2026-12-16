@@ -142,13 +142,13 @@ final class QueueRunnerTests: XCTestCase {
         transport?.stopAll()
         try? await Task.sleep(nanoseconds: 50_000_000)
         OpenAIClient.protocolClassesForTesting = nil
-        if let defaultsSuite { UserDefaults.standard.removePersistentDomain(forName: defaultsSuite) }
+        if let defaultsSuite { ThrowawayDefaults.remove(defaultsSuite) }
         try? FileManager.default.removeItem(at: dir)
         transport = nil
     }
 
     private func makeTransport() -> AppTransport {
-        defaultsSuite = "vision-tests-\(UUID().uuidString)"
+        defaultsSuite = throwawaySuite("vision-tests")
         let config = AppConfig(defaults: UserDefaults(suiteName: defaultsSuite)!, secrets: MemorySecretStore())
         config.activate(.init(kind: .openAICompat, name: "stub", baseURL: "http://stub.test/v1", model: "stub-model"))
         config.preset = PermissionPreset.fullAccess.rawValue

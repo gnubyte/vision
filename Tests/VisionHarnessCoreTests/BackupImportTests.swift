@@ -44,9 +44,7 @@ final class BackupImportTests: XCTestCase {
     }
 
     private func defaults() -> UserDefaults {
-        let name = "imp-\(UUID().uuidString)"
-        addTeardownBlock { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
-        return UserDefaults(suiteName: name)!
+        throwawayDefaults("imp").defaults
     }
 
     func testInspectFindsWhatIsThere() throws {

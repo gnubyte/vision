@@ -18,7 +18,7 @@ final class GoalResumeHostTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         OpenAIClient.protocolClassesForTesting = [FakeModelServer.self]
         FakeModelServer.reset { _, _ in .text("Working on it.") }
-        defaultsSuite = "vision-goal-resume-\(UUID().uuidString)"
+        defaultsSuite = ThrowawayDefaults.suiteName("vision-goal-resume")
         config = AppConfig(defaults: UserDefaults(suiteName: defaultsSuite)!, secrets: MemorySecretStore())
         config.activate(.init(kind: .openAICompat, name: "stub", baseURL: "http://stub.test/v1", model: "stub-model"))
         config.preset = PermissionPreset.workspaceWrite.rawValue
@@ -40,7 +40,7 @@ final class GoalResumeHostTests: XCTestCase {
         transport?.stopAll()
         try? await Task.sleep(nanoseconds: 50_000_000)
         OpenAIClient.protocolClassesForTesting = nil
-        if let defaultsSuite { UserDefaults.standard.removePersistentDomain(forName: defaultsSuite) }
+        if let defaultsSuite { ThrowawayDefaults.remove(defaultsSuite) }
         try? FileManager.default.removeItem(at: dir)
         transport = nil
     }

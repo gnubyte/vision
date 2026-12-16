@@ -16,7 +16,7 @@ final class StreamingHostTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         OpenAIClient.protocolClassesForTesting = [FakeModelServer.self]
         FakeModelServer.reset { _, _ in .text("Hello there — a streamed reply.") }
-        defaultsSuite = "vision-stream-tests-\(UUID().uuidString)"
+        defaultsSuite = ThrowawayDefaults.suiteName("vision-stream-tests")
         let config = AppConfig(defaults: UserDefaults(suiteName: defaultsSuite)!, secrets: MemorySecretStore())
         config.activate(.init(kind: .openAICompat, name: "stub", baseURL: "http://stub.test/v1", model: "stub-model"))
         config.preset = PermissionPreset.workspaceWrite.rawValue
@@ -32,7 +32,7 @@ final class StreamingHostTests: XCTestCase {
         transport?.stopAll()
         try? await Task.sleep(nanoseconds: 50_000_000)
         OpenAIClient.protocolClassesForTesting = nil
-        if let defaultsSuite { UserDefaults.standard.removePersistentDomain(forName: defaultsSuite) }
+        if let defaultsSuite { ThrowawayDefaults.remove(defaultsSuite) }
         try? FileManager.default.removeItem(at: dir)
         transport = nil
     }

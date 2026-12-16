@@ -143,7 +143,7 @@ final class BedrockGuideModelTests: XCTestCase {
     private var suites: [String] = []
 
     override func tearDown() async throws {
-        for suite in suites { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        for suite in suites { ThrowawayDefaults.remove(suite) }
         suites = []
     }
 
@@ -154,7 +154,7 @@ final class BedrockGuideModelTests: XCTestCase {
                                        invoke: "mistral.mistral-large-2407-v1:0", images: false)
 
     private func config(_ routes: [ProviderProfile] = [], main: String? = nil) -> AppConfig {
-        let suite = "vision.guide.test.\(UUID().uuidString)"
+        let suite = ThrowawayDefaults.suiteName("vision.guide.test")
         suites.append(suite)
         let config = AppConfig(defaults: UserDefaults(suiteName: suite)!, secrets: MemorySecretStore())
         config.providers = routes

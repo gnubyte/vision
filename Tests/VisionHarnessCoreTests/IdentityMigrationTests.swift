@@ -414,15 +414,15 @@ final class LegacySettingsImportTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        legacyName = "vision.test.legacy.\(UUID().uuidString)"
-        targetName = "vision.test.target.\(UUID().uuidString)"
+        legacyName = ThrowawayDefaults.domainName("vision.test.legacy")
+        targetName = ThrowawayDefaults.domainName("vision.test.target")
         legacy = UserDefaults(suiteName: legacyName)
         target = UserDefaults(suiteName: targetName)
     }
 
     override func tearDown() {
-        legacy.removePersistentDomain(forName: legacyName)
-        target.removePersistentDomain(forName: targetName)
+        ThrowawayDefaults.remove(legacyName)
+        ThrowawayDefaults.remove(targetName)
         super.tearDown()
     }
 

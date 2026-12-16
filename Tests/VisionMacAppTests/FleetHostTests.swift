@@ -21,7 +21,7 @@ final class FleetHostTests: XCTestCase {
         transport?.stopAll()
         try? await Task.sleep(nanoseconds: 50_000_000)
         OpenAIClient.protocolClassesForTesting = nil
-        if let defaultsSuite { UserDefaults.standard.removePersistentDomain(forName: defaultsSuite) }
+        if let defaultsSuite { ThrowawayDefaults.remove(defaultsSuite) }
         try? FileManager.default.removeItem(at: dir)
         transport = nil
     }
@@ -32,7 +32,7 @@ final class FleetHostTests: XCTestCase {
     }
 
     private func makeTransport(_ routes: [ProviderProfile]) -> AppTransport {
-        defaultsSuite = "vision-fleet-tests-\(UUID().uuidString)"
+        defaultsSuite = throwawaySuite("vision-fleet-tests")
         let config = AppConfig(defaults: UserDefaults(suiteName: defaultsSuite)!, secrets: MemorySecretStore())
         config.providers = routes
         config.activeRoute = routes.first?.routeID

@@ -13,7 +13,7 @@ final class ActiveAgentsRegistryTests: XCTestCase {
     override func setUp() async throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("vision-active-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defaultsSuite = "vision-active-tests-\(UUID().uuidString)"
+        defaultsSuite = ThrowawayDefaults.suiteName("vision-active-tests")
         let config = AppConfig(defaults: UserDefaults(suiteName: defaultsSuite)!, secrets: MemorySecretStore())
         config.activate(.init(kind: .openAICompat, name: "stub", baseURL: "http://stub.test/v1", model: "stub-model"))
         transport = AppTransport(config: config, log: ConversationLog(dir: dir.appendingPathComponent("log", isDirectory: true)),
@@ -23,7 +23,7 @@ final class ActiveAgentsRegistryTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        if let defaultsSuite { UserDefaults.standard.removePersistentDomain(forName: defaultsSuite) }
+        if let defaultsSuite { ThrowawayDefaults.remove(defaultsSuite) }
         try? FileManager.default.removeItem(at: dir)
         transport = nil
     }

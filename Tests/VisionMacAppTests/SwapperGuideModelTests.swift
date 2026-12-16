@@ -86,12 +86,12 @@ final class SwapperGuideModelTests: XCTestCase {
     private let fingerprint = (1...32).map { String(format: "%02X", $0) }.joined(separator: ":")
 
     override func tearDown() async throws {
-        for suite in suites { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        for suite in suites { ThrowawayDefaults.remove(suite) }
         suites = []
     }
 
     private func config(_ routes: [ProviderProfile] = [], main: Bool = true) -> AppConfig {
-        let suite = "vision.swapperguide.test.\(UUID().uuidString)"
+        let suite = ThrowawayDefaults.suiteName("vision.swapperguide.test")
         suites.append(suite)
         secrets = MemorySecretStore()
         let config = AppConfig(defaults: UserDefaults(suiteName: suite)!, secrets: secrets)

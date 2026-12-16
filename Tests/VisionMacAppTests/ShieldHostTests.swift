@@ -22,13 +22,13 @@ final class ShieldHostTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 50_000_000)
         OpenAIClient.protocolClassesForTesting = nil
         ProviderClients.shield = nil
-        if let defaultsSuite { UserDefaults.standard.removePersistentDomain(forName: defaultsSuite) }
+        if let defaultsSuite { ThrowawayDefaults.remove(defaultsSuite) }
         try? FileManager.default.removeItem(at: dir)
         transport = nil
     }
 
     private func makeTransport(_ route: ProviderProfile) -> AppTransport {
-        defaultsSuite = "vision-shield-tests-\(UUID().uuidString)"
+        defaultsSuite = throwawaySuite("vision-shield-tests")
         let config = AppConfig(defaults: UserDefaults(suiteName: defaultsSuite)!, secrets: MemorySecretStore())
         config.providers = [route]
         config.activeRoute = route.routeID

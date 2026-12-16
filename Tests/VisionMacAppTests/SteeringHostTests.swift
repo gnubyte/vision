@@ -103,9 +103,7 @@ final class SteeringHostTests: XCTestCase {
     // MARK: The layout
 
     func testCodeModeOpensOnTheConversationAndTheLayoutIsRemembered() throws {
-        let suite = "SteeringHostTests-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = throwawayDefaults("SteeringHostTests").defaults
         let config = AppConfig(defaults: defaults, secrets: MemorySecretStore())
         XCTAssertEqual(config.windowLayout, .focus)
         XCTAssertEqual(config.editorPane, .hidden)
