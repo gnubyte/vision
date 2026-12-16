@@ -43,6 +43,30 @@ final class TranscriptScrollDriver {
     /// leaves the ending to the quiet check).
     private var quietDeadline: CFTimeInterval = 0
     private var liveScrolling = false
+    /// When a live scroll last said anything: one that never posts its end (some scrolls only post the start) is
+    /// ended once it has been quiet this long and the mouse is up, so pinning never stays suspended.
+    private var lastLiveEvent: CFTimeInterval = 0
+    private var liveWatchGeneration = 0
+    static let liveSilenceLimit: TimeInterval = 1.0
+    /// Where the transcript was the last time it moved, and how big the content and the visible area were when last
+    /// seen: a move with no scroll event behind it (a click in the scroller's track, VoiceOver, another app driving it
+    /// through accessibility) is told apart from layout by whether anything changed size in the same turn.
+    private var lastPosition: TranscriptFollow.Position?
+    private var lastDocHeight: CGFloat = 0
+    private var lastClipSize: CGSize = .zero
+    /// The content or the visible area changed size in this turn of the run loop (cleared on the next).
+    private var sizeChangedThisTurn = false
+    /// Counts size changes, so a move can tell whether one came after it in the same turn.
+    private var sizeGeneration = 0
+    /// A move nothing has explained yet, settled at the end of the turn: by then a size change that came with it
+    /// (SwiftUI may move the content before it resizes it) or a live scroll that announces it afterwards (VoiceOver
+    /// posts its live scroll after moving) has shown up.
+    private struct UnexplainedMove {
+        var from: TranscriptFollow.Position
+        var resized: Bool
+        var sizeGeneration: Int
+    }
+    private var unexplainedMove: UnexplainedMove?
     /// The mouse went down inside the transcript (a text selection dragged past its edge, the scroller's track):
     /// the person's scroll lasts while the button is held.
     private var mouseGesture = false
@@ -159,6 +183,10 @@ final class TranscriptScrollDriver {
             MainActor.assumeIsolated { self?.monitored(event) }
             return event
         }
+        lastPosition = position()
+        lastDocHeight = documentView?.frame.height ?? 0
+        lastClipSize = clip.bounds.size
+        unexplainedMove = nil
         if state.following { schedulePin(animated: false) }
     }
 
@@ -173,6 +201,9 @@ final class TranscriptScrollDriver {
         liveScrolling = false
         mouseGesture = false
         expansionHandled = true
+        liveWatchGeneration += 1
+        lastPosition = nil
+        unexplainedMove = nil
         quietDeadline = 0
         quietGeneration += 1
     }
@@ -181,7 +212,28 @@ final class TranscriptScrollDriver {
 
     private func liveScrollBegan() {
         liveScrolling = true
+        lastLiveEvent = CACurrentMediaTime()
         beginUserScroll()
+        watchLiveScroll()
+    }
+
+    /// Ends a live scroll whose end never comes, once it has been silent for `liveSilenceLimit` with the mouse up.
+    private func watchLiveScroll() {
+        liveWatchGeneration += 1
+        let generation = liveWatchGeneration
+        // Checked again once it could have been silent long enough: the limit after the last thing it said.
+        let wait = max(Self.quietInterval, lastLiveEvent + Self.liveSilenceLimit - CACurrentMediaTime())
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.liveWatchGeneration == generation, self.liveScrolling else { return }
+                let silent = CACurrentMediaTime() - self.lastLiveEvent >= Self.liveSilenceLimit
+                if !silent || NSEvent.pressedMouseButtons & 1 != 0 {
+                    self.watchLiveScroll()
+                    return
+                }
+                self.liveScrollEnded()
+            }
+        }
     }
 
     private func liveScrollEnded() {
@@ -206,6 +258,19 @@ final class TranscriptScrollDriver {
     /// A live scroll moving the transcript. If sending or the jump button ended the gesture under way, what is left
     /// of it (momentum, the fingers still moving) counts afresh from here.
     private func liveMoved() {
+        lastLiveEvent = CACurrentMediaTime()
+        if !liveScrolling {
+            // A live scroll that never posted its start: watch it so it can't stay open for good.
+            liveScrolling = true
+            watchLiveScroll()
+            // It moved the transcript before saying so (VoiceOver, the scroller's accessibility value): it started
+            // where the transcript was before that move, not where it is now (measured from here while following,
+            // the move itself would count for nothing).
+            if let move = unexplainedMove {
+                unexplainedMove = nil
+                if !state.isUserScrolling { send(.userScrollBegan(move.from)) }
+            }
+        }
         if !state.isUserScrolling { beginUserScroll() }
         userMoved()
     }
@@ -238,7 +303,12 @@ final class TranscriptScrollDriver {
             // A plain wheel's notches have no phase; a trackpad's events do (and post live-scroll notifications).
             let discrete = event.phase.isEmpty && event.momentumPhase.isEmpty
             quiet = discrete ? Self.wheelQuietInterval : Self.quietInterval
-            if discrete { quietDeadline = CACurrentMediaTime() + quiet }
+            if discrete {
+                quietDeadline = CACurrentMediaTime() + quiet
+            } else {
+                // The fingers are still on the trackpad: the live scroll they make is not silent.
+                lastLiveEvent = CACurrentMediaTime()
+            }
         case .keyDown:
             guard Self.scrollingKeys.contains(event.keyCode),
                   let responder = window.firstResponder as? NSView, responder.isDescendant(of: scroll) else { return }
@@ -285,6 +355,17 @@ final class TranscriptScrollDriver {
     }
 
     private func clipBoundsChanged() {
+        let current = position()
+        let height = documentView?.frame.height ?? 0
+        let clipSize = scrollView?.contentView.bounds.size ?? .zero
+        // Anything resized in this turn, including a change whose own notification hasn't reached us yet (the clip
+        // view clamps its origin to a shrunken document before we hear the document shrank).
+        let resized = sizeChangedThisTurn || abs(height - lastDocHeight) > 0.5
+            || abs(clipSize.height - lastClipSize.height) > 0.5 || abs(clipSize.width - lastClipSize.width) > 0.5
+        let from = lastPosition
+        lastPosition = current
+        lastDocHeight = height
+        lastClipSize = clipSize
         if scrollingProgrammatically {
             send(.programmaticScroll)
             return
@@ -292,10 +373,49 @@ final class TranscriptScrollDriver {
         if state.isUserScrolling {
             // The person's scroll moving the transcript (a wheel's smooth scroll, a key's animated page).
             userMoved()
-        } else if state.following, !animating, let position = position(), position.distanceFromBottom > 0.5 {
-            // Something else moved us off the end (SwiftUI settling its layout): back to it.
-            schedulePin(animated: false)
+            return
         }
+        guard !animating, current != nil else { return }
+        if var move = unexplainedMove {
+            // More of the same turn's move: it still started where the first part did.
+            move.resized = move.resized || resized
+            unexplainedMove = move
+            return
+        }
+        guard let from else {
+            if state.following { schedulePin(animated: false) }
+            return
+        }
+        unexplainedMove = UnexplainedMove(from: from, resized: resized, sizeGeneration: sizeGeneration)
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.settleUnexplainedMove() }
+        }
+    }
+
+    /// A move with no scroll event and nothing resized in its turn is the person's, made some other way (the
+    /// scroller's track, VoiceOver): up and away breaks away, back down near the end resumes. A move that came with a
+    /// size change is SwiftUI laying out (rows realized or folded, the window resized), and while following it goes
+    /// back to the end. Pins asked for meanwhile wait for this, so a move of theirs isn't snatched back first.
+    private func settleUnexplainedMove() {
+        guard let move = unexplainedMove else { return }
+        unexplainedMove = nil
+        // A pin asked for while this waited (animated for a message sent, the jump button) is this one's to make.
+        let animated = pinAnimatedRequested
+        pinAnimatedRequested = false
+        // A scroll of theirs took it over, or an animated scroll is on its way (its landing pins).
+        guard !state.isUserScrolling, !animating, let current = position() else { return }
+        let layout = move.resized || sizeGeneration != move.sizeGeneration
+        if !layout {
+            let movedUp = current.offsetFromTop < move.from.offsetFromTop - 0.5
+            let movedDown = current.offsetFromTop > move.from.offsetFromTop + 0.5
+            if (movedUp && state.following) || (movedDown && !state.following) {
+                send(.userScrollBegan(move.from))
+                send(.userScrollEnded(current))
+                return
+            }
+        }
+        guard state.following else { return }
+        pin(animated: animated)
     }
 
     private func sizeChanged() {
@@ -303,6 +423,15 @@ final class TranscriptScrollDriver {
             // SwiftUI put a new document view in: watch that one instead.
             attach(scroll)
             return
+        }
+        sizeGeneration += 1
+        lastDocHeight = documentView?.frame.height ?? 0
+        lastClipSize = scrollView?.contentView.bounds.size ?? .zero
+        if !sizeChangedThisTurn {
+            sizeChangedThisTurn = true
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.sizeChangedThisTurn = false }
+            }
         }
         // A jump in height (a card opening, not a streamed chunk) right after a click in the transcript: theirs.
         if !expansionHandled, CACurrentMediaTime() - clickAt < Self.expansionWindow,
@@ -346,6 +475,8 @@ final class TranscriptScrollDriver {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.pinScheduled = false
+                // A move still to be settled goes first (it pins, as asked, if it wasn't the person's).
+                guard self.unexplainedMove == nil else { return }
                 let animated = self.pinAnimatedRequested
                 self.pinAnimatedRequested = false
                 self.pin(animated: animated)

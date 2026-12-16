@@ -284,4 +284,302 @@ final class TranscriptFollowTests: XCTestCase {
         spin()
         XCTAssertLessThan(abs(try XCTUnwrap(driver.position()).distanceFromBottom), 1)
     }
+
+    /// Hosts the test transcript with `count` rows in a window, pinned to the end.
+    private func hosted(_ count: Int) throws -> (Rows, TranscriptScroll, NSScrollView, NSWindow) {
+        let rows = Rows()
+        rows.count = count
+        let scroll = TranscriptScroll()
+        let host = NSHostingView(rootView: Transcript(rows: rows, scroll: scroll))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        spin()
+        return (rows, scroll, try XCTUnwrap(scroll.driver.scrollView), window)
+    }
+
+    func testAScrollWithNoScrollEventsBehindItStillBreaksAwayAndComesBack() throws {
+        let (rows, scroll, scrollView, window) = try hosted(300)
+        defer { window.close() }
+        let driver = scroll.driver
+        XCTAssertLessThan(abs(try XCTUnwrap(driver.position()).distanceFromBottom), 1)
+        let scroller = try XCTUnwrap(scrollView.verticalScroller)
+
+        // VoiceOver (or anything driving it through accessibility) moves the scroller up: that's a break-away.
+        scroller.setAccessibilityValue(NSNumber(value: 0.3))
+        spin()
+        XCTAssertFalse(scroll.following)
+        let away = try XCTUnwrap(driver.position())
+        XCTAssertGreaterThan(away.distanceFromBottom, 1_000, "it stays where it was moved to")
+
+        // New rows leave the reader where they are; a live scroll it left open (it may post a start and no end)
+        // closes once it has been quiet.
+        spin(TranscriptScrollDriver.liveSilenceLimit + 0.5)
+        XCTAssertFalse(driver.state.isUserScrolling)
+        XCTAssertFalse(driver.state.following)
+        rows.count = 400
+        spin()
+        XCTAssertFalse(scroll.following)
+        XCTAssertEqual(try XCTUnwrap(driver.position()).offsetFromTop, away.offsetFromTop, accuracy: 1)
+
+        // Moved back to the very end the same way: following again.
+        scroller.setAccessibilityValue(NSNumber(value: 1.0))
+        spin(TranscriptScrollDriver.liveSilenceLimit + 0.5)
+        XCTAssertTrue(scroll.following)
+        rows.count = 500
+        spin()
+        XCTAssertLessThan(abs(try XCTUnwrap(driver.position()).distanceFromBottom), 1)
+    }
+
+    func testALiveScrollThatNeverEndsDoesNotSuspendPinningForGood() throws {
+        let (rows, scroll, scrollView, window) = try hosted(300)
+        defer { window.close() }
+        // A live scroll starts and nothing more is heard of it.
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
+        XCTAssertTrue(scroll.driver.state.isUserScrolling)
+        spin(TranscriptScrollDriver.liveSilenceLimit + 0.5)
+        XCTAssertFalse(scroll.driver.state.isUserScrolling)
+        XCTAssertTrue(scroll.following)
+        rows.count = 400
+        spin()
+        XCTAssertLessThan(abs(try XCTUnwrap(scroll.driver.position()).distanceFromBottom), 1)
+    }
+
+    // MARK: Layout is never the person scrolling away
+
+    /// Rows whose heights, presence and identity the test changes, the way the real transcript's rows change under a
+    /// reader: tool cards opening and folding into groups, text rewrapping, another chat's rows coming in.
+    @Observable @MainActor
+    final class Layout {
+        var count = 300
+        var heights: [Int: CGFloat] = [:]
+        var lines: [Int: Int] = [:]
+        var removed: Set<Int> = []
+        var chat = 0
+    }
+
+    struct LayoutTranscript: View {
+        let rows: Layout
+        let scroll: TranscriptScroll
+        var body: some View {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach((0..<rows.count).filter { !rows.removed.contains($0) }.map { "\(rows.chat)-\($0)" },
+                            id: \.self) { id in
+                        let index = Int(id.split(separator: "-")[1])!
+                        if let lines = rows.lines[index] {
+                            Text((0..<lines).map { "Line \($0) of row \(index), wrapping when the window is narrow" }
+                                .joined(separator: "\n"))
+                        } else {
+                            Text("Row \(index)").frame(height: rows.heights[index] ?? 20)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .background(alignment: .topLeading) {
+                    TranscriptScrollProbe(driver: scroll.driver).frame(width: 1, height: 1)
+                }
+            }
+            .onChange(of: rows.count) { _, _ in scroll.contentChanged() }
+        }
+    }
+
+    private func hostedLayout() throws -> (Layout, TranscriptScroll, NSScrollView, NSWindow, NSView) {
+        let rows = Layout()
+        let scroll = TranscriptScroll()
+        let host = NSHostingView(rootView: LayoutTranscript(rows: rows, scroll: scroll))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        spin()
+        return (rows, scroll, try XCTUnwrap(scroll.driver.scrollView), window, host)
+    }
+
+    private func assertFollowingAtTheEnd(_ scroll: TranscriptScroll, _ what: String,
+                                         file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(scroll.following, "\(what): still following", file: file, line: line)
+        XCTAssertFalse(scroll.driver.state.isUserScrolling, "\(what): no scroll of the person's left open",
+                       file: file, line: line)
+        let distance = scroll.driver.position()?.distanceFromBottom ?? .infinity
+        XCTAssertLessThan(abs(distance), 1, "\(what): at the end", file: file, line: line)
+    }
+
+    func testLayoutChangesNeverBreakAwayWhileFollowing() throws {
+        let (rows, scroll, _, window, _) = try hostedLayout()
+        defer { window.close() }
+        assertFollowingAtTheEnd(scroll, "start")
+
+        // Rows on screen and just above it growing and shrinking (a card opening, a group folding).
+        for index in [295, 290, 285, 283, 280, 270, 10] {
+            rows.heights[index] = 260
+            spin()
+            assertFollowingAtTheEnd(scroll, "row \(index) grew")
+            rows.heights[index] = 20
+            spin()
+            assertFollowingAtTheEnd(scroll, "row \(index) shrank")
+        }
+        // Rows at the end folding away: the content shrinks by far more than the threshold and the clip view clamps
+        // its origin up to the new end.
+        rows.removed = Set(280..<298)
+        spin()
+        assertFollowingAtTheEnd(scroll, "rows at the end folded")
+        rows.removed = []
+        spin()
+        assertFollowingAtTheEnd(scroll, "rows at the end back")
+        rows.removed = Set(150..<200)
+        spin()
+        assertFollowingAtTheEnd(scroll, "rows far above folded")
+
+        // The window resized (and the split, and the plan panel: the visible area changes size), in one go and live.
+        var frame = window.frame
+        for (dw, dh) in [(0, 300), (0, -400), (-150, 0), (250, 0), (0, 250)] as [(CGFloat, CGFloat)] {
+            frame.size.width += dw
+            frame.size.height += dh
+            window.setFrame(frame, display: true)
+            spin()
+            assertFollowingAtTheEnd(scroll, "window resized by \(dw)x\(dh)")
+        }
+        for step in 0..<40 {
+            frame.size.height += step < 20 ? -9 : 9
+            frame.size.width += step % 2 == 0 ? -13 : 13
+            window.setFrame(frame, display: true)
+            spin(0.01)
+        }
+        spin()
+        assertFollowingAtTheEnd(scroll, "live resize")
+
+        // Rows SwiftUI has to measure (wrapping text, estimates off), then a reply streaming in.
+        for index in stride(from: 0, to: 300, by: 7) { rows.lines[index] = index % 6 + 1 }
+        spin()
+        assertFollowingAtTheEnd(scroll, "rows remeasured")
+        for _ in 0..<40 {
+            rows.count += 2
+            rows.lines[rows.count - 1] = rows.count % 5 + 1
+            spin(0.02)
+            XCTAssertTrue(scroll.following, "streaming")
+        }
+        spin()
+        assertFollowingAtTheEnd(scroll, "streamed")
+
+        // Another chat's rows come in.
+        rows.chat = 1
+        rows.count = 120
+        scroll.chatSwitched()
+        spin()
+        assertFollowingAtTheEnd(scroll, "chat switched")
+    }
+
+    func testTheClipMovingInTheSameTurnAsTheContentResizingIsLayout() throws {
+        let (rows, scroll, scrollView, window, host) = try hostedLayout()
+        defer { window.close() }
+        let clip = scrollView.contentView
+        let doc = try XCTUnwrap(scrollView.documentView)
+        XCTAssertTrue(doc.isFlipped)
+
+        // The content moved first and resized right after, in one turn (rows folding with the origin adjusted to keep
+        // what's on screen in place): layout, whichever order the two arrive in.
+        clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY - 200))
+        scrollView.reflectScrolledClipView(clip)
+        rows.removed = Set(285..<300)
+        host.layoutSubtreeIfNeeded()
+        spin()
+        assertFollowingAtTheEnd(scroll, "moved, then resized")
+
+        // And a row near the end growing with the origin moving down in the same turn.
+        rows.heights[296] = 300
+        host.layoutSubtreeIfNeeded()
+        clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY + 150))
+        scrollView.reflectScrolledClipView(clip)
+        spin()
+        assertFollowingAtTheEnd(scroll, "resized, then moved")
+    }
+
+    func testAMoveWithNoEventsAtAllBreaksAwayAndComesBackEvenAfterTheContentGrew() throws {
+        let (rows, scroll, scrollView, window, _) = try hostedLayout()
+        defer { window.close() }
+        let clip = scrollView.contentView
+        // Something moves the transcript up with no event of any kind behind it.
+        clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY - 400))
+        scrollView.reflectScrolledClipView(clip)
+        spin()
+        XCTAssertFalse(scroll.following)
+        XCTAssertFalse(scroll.driver.state.isUserScrolling)
+        let away = try XCTUnwrap(scroll.driver.position())
+
+        // The reply keeps growing below the reader (no move, so nothing re-measures where they are)...
+        rows.count += 30
+        spin()
+        XCTAssertFalse(scroll.following)
+        XCTAssertEqual(try XCTUnwrap(scroll.driver.position()).offsetFromTop, away.offsetFromTop, accuracy: 1)
+
+        // ...and moving back down to the end the same way still resumes: the growth was earlier, not with this move.
+        let doc = try XCTUnwrap(scrollView.documentView)
+        clip.scroll(to: NSPoint(x: 0, y: doc.frame.maxY - clip.bounds.height))
+        scrollView.reflectScrolledClipView(clip)
+        spin()
+        XCTAssertTrue(scroll.following)
+        rows.count += 30
+        spin()
+        assertFollowingAtTheEnd(scroll, "after coming back")
+    }
+
+    func testSmallAccessibilityMovesAddUpAndASingleOneSnapsBack() throws {
+        let (rows, scroll, scrollView, window, _) = try hostedLayout()
+        defer { window.close() }
+        let scroller = try XCTUnwrap(scrollView.verticalScroller)
+        let doc = try XCTUnwrap(scrollView.documentView)
+        let range = doc.frame.height - scrollView.contentView.bounds.height
+        func value(up: CGFloat) -> NSNumber { NSNumber(value: Double(1 - up / range)) }
+
+        // One small move up (VoiceOver posts a live scroll after it, never its start or end): it springs back.
+        scroller.setAccessibilityValue(value(up: 30))
+        spin()
+        XCTAssertTrue(scroll.following)
+        spin(TranscriptScrollDriver.liveSilenceLimit + 0.5)
+        assertFollowingAtTheEnd(scroll, "single nudge settled")
+
+        // Two of them in a row add up past the threshold: the first one counts too.
+        let start = try XCTUnwrap(scroll.driver.position())
+        XCTAssertLessThan(abs(start.distanceFromBottom), 1)
+        let range2 = doc.frame.height - scrollView.contentView.bounds.height
+        scroller.setAccessibilityValue(NSNumber(value: Double(1 - 30 / range2)))
+        spin(0.1)
+        scroller.setAccessibilityValue(NSNumber(value: Double(1 - 60 / range2)))
+        spin(0.1)
+        XCTAssertFalse(scroll.following, "30 + 30 points up is past the 48 point threshold")
+        spin(TranscriptScrollDriver.liveSilenceLimit + 0.5)
+        XCTAssertFalse(scroll.driver.state.isUserScrolling)
+        XCTAssertFalse(scroll.following)
+        let away = try XCTUnwrap(scroll.driver.position())
+        rows.count += 20
+        spin()
+        XCTAssertEqual(try XCTUnwrap(scroll.driver.position()).offsetFromTop, away.offsetFromTop, accuracy: 1)
+    }
+
+    func testAnAnimatedJumpWithLayoutOnTheWayLandsFollowing() throws {
+        let (rows, scroll, scrollView, window, _) = try hostedLayout()
+        defer { window.close() }
+        let clip = scrollView.contentView
+        clip.scroll(to: NSPoint(x: 0, y: 1_000))
+        scrollView.reflectScrolledClipView(clip)
+        spin()
+        XCTAssertFalse(scroll.following)
+
+        scroll.jumpToEnd()
+        spin(TranscriptScrollDriver.animationDuration / 3)
+        // Rows fold and grow while the jump is on its way.
+        rows.removed = Set(290..<296)
+        rows.count += 10
+        spin(TranscriptScrollDriver.animationDuration)
+        rows.heights[rows.count - 2] = 200
+        spin()
+        assertFollowingAtTheEnd(scroll, "jump landed")
+        rows.count += 10
+        spin()
+        assertFollowingAtTheEnd(scroll, "growth after the jump")
+    }
 }
