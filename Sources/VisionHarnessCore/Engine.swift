@@ -1003,6 +1003,11 @@ public struct Engine: Sendable {
             let asked = min(600, max(5, JSONArgs.int(arguments, "timeout", default: 120)))
             timeout = max(timeout, TimeInterval(asked + 15))
         }
+        // A Meshy model waits for Meshy as long as the call asked (up to 25 minutes), then downloads it: the watchdog
+        // gives it that and room to save the file, so the model the user paid for isn't dropped at the default limit.
+        if call.name == MeshyGenerate3DTool.name {
+            timeout = max(timeout, TimeInterval(MeshyGenerate3DTool.timeout(arguments) + 120))
+        }
         return await executeWithTimeout(executor, args: arguments, context: context, timeout: timeout)
     }
 

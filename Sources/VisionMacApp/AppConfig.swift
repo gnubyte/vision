@@ -460,6 +460,26 @@ public final class AppConfig {
         return secrets.read(service: Self.keychainService, account: provider.routeID) ?? ""
     }
 
+    // MARK: - Integrations
+
+    /// The integrations whose API key is saved (ElevenLabs, Meshy): their tools are offered to the agent. Read from
+    /// the Keychain when the settings load and kept current by `setIntegrationKey`.
+    public private(set) var configuredIntegrations: Set<Integration> = []
+
+    /// The integrations' keys, in the same Keychain as the routes' (memory in tests).
+    public var integrationKeys: IntegrationKeys { IntegrationKeys(store: secrets) }
+
+    /// Save an integration's key, or remove it with nil. The key goes to the Keychain only.
+    public func setIntegrationKey(_ key: String?, for integration: Integration) {
+        let keys = integrationKeys
+        keys.setKey(key, for: integration)
+        if keys.hasKey(integration) {
+            configuredIntegrations.insert(integration)
+        } else {
+            configuredIntegrations.remove(integration)
+        }
+    }
+
     // MARK: - Projects
 
     /// Record a folder as recently opened (newest first, capped).
@@ -529,6 +549,7 @@ public final class AppConfig {
             shield = decoded
         }
         loadTerms()
+        configuredIntegrations = integrationKeys.configured
         planPanelOpen = defaults.bool(forKey: Keys.planPanelOpen)
         planPanelWidth = defaults.object(forKey: Keys.planPanelWidth) as? Double ?? 320
         planPanelAutoOpen = defaults.object(forKey: Keys.planPanelAutoOpen) as? Bool ?? true

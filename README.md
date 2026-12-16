@@ -364,6 +364,8 @@ name for name, so prompts, skills, and habits from that ecosystem carry over:
 | `save_memory` / `read_memory` | the harness's own persistent memory (about the user, people, projects) — stored with the app, never in the code folder |
 | `list_chats` / `read_chat` | peer into the other conversations: what they discussed, decisions, paths |
 | `use_skill` | load one of your skills when the task matches it |
+| `elevenlabs_speech` | with an ElevenLabs key saved: text to an `.mp3` in the project, in your chosen voice or one named in the call (see [Integrations](#integrations)) |
+| `meshy_generate_3d` | with a Meshy key saved: a 3D model from a prompt or a picture, saved in the project as `.glb` (or `.fbx`, `.obj`, `.usdz`, `.stl`, `.3mf`). Costs Meshy credits, so it asks first unless the chat has full access |
 | `model_server` | with a Spark Swapper box connected: what each box serves, its models, memory and speed; switch models, change the context window, turn pictures on or off, install a model, look a Hugging Face model up or add it, read the box's activity. Anything that changes a box asks first (unless the chat has full access), never runs in plan mode, and is the main agent's alone |
 
 **Models without function calling still work.** Many Qwen-class models on Ollama or older vLLM emit
@@ -680,6 +682,12 @@ their words and bare addresses as "link", and markdown's asterisks and pipes are
 aloud** speaks each reply in the chat on screen when its turn ends (not one you cut short with Stop or **⌘.**),
 at the speed set beside it. Speech stops
 when you send a prompt or start voice input, so the microphone never hears it.
+
+**Voice: System / ElevenLabs** picks who reads. With an ElevenLabs key saved (Settings ▸ Integrations), choose
+one of your account's voices — listed from ElevenLabs and remembered — and a model (Flash v2.5 is fast and
+costs half; v4 sounds best). The reply goes to ElevenLabs and its audio plays here; stopping works the same way
+and cancels a request still on its way. If ElevenLabs can't be reached or refuses, the system voice reads it
+instead and a notice says why. Each reply read uses one ElevenLabs character per character.
 
 ### Changed files
 
@@ -1115,6 +1123,30 @@ process protocol — drop a file in `~/Library/Application Support/Vision/plugin
 `${key}` interpolates an argument, shell-quoted, so a value containing spaces or `;` cannot break out
 of its position. `requiresApproval` defaults to **true** — a plugin runs arbitrary shell, and silence
 is the wrong default. A plugin tool may not shadow a built-in.
+
+## Integrations
+
+**Settings ▸ Integrations** holds your own keys for services the agent can use besides its model:
+
+| Integration | What the agent gets | Key |
+|---|---|---|
+| **ElevenLabs** | `elevenlabs_speech`: speech saved as an `.mp3` in the project; and Read Aloud can use an ElevenLabs voice | [elevenlabs.io ▸ API keys](https://elevenlabs.io/app/developers/api-keys) |
+| **Meshy** | `meshy_generate_3d`: a 3D model from a prompt or a picture (a project file or an https URL), saved in the project | [meshy.ai ▸ API keys](https://www.meshy.ai/developers/keys) (Pro plan or higher) |
+
+Paste a key, **Save**, and it's tested at once against the service's cheapest call: ElevenLabs answers with your
+plan and the characters left this month, Meshy with your credits (a free call). **Test** asks again, **Remove**
+deletes it. Keys live in the Keychain, show as their last four characters, and are never put in front of the
+model — the agent gets the tool, which reads the key when it runs and sends it only to its own service (Meshy's
+finished model downloads from a signed link, without it). Each tool is offered only while its key is saved, and
+the sensitive-data shield masks the keys should one turn up in a chat.
+
+Both write into the project like `write_file` does: inside it without asking, outside it (or in Plan mode) they
+ask. Meshy spends credits on every model — about 30 for a textured one, 20 without texture — so outside **Full
+access** each new model asks first and says what it costs; Plan mode makes none. Meshy takes a couple of
+minutes: the tool waits (ten minutes by default, up to 25), reports the progress it saw, and downloads `.glb`
+by default. If the wait runs out it says so with the task id, and calling again with `task_id` picks the same
+model up without paying twice. It uses Meshy's API v2 in one call (the older preview-and-refine steps stop
+working in March 2027).
 
 ## Permissions
 

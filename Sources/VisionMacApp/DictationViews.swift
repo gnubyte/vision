@@ -146,6 +146,7 @@ struct VoiceSettingsSection: View {
     @AppStorage(DictationSettings.voiceSendKey) private var voiceSend = false
     @AppStorage(ReadAloudSettings.readRepliesKey) private var readReplies = false
     @AppStorage(ReadAloudSettings.rateKey) private var rate = 0.5
+    @AppStorage(ReadAloudSettings.engineKey) private var engine = SpeechVoiceEngine.system.rawValue
     /// The languages Speech recognizes, by name; loaded off the main thread when the section appears.
     @State private var languages: [(id: String, name: String)] = []
     @State private var onDeviceSupported: Bool?
@@ -197,6 +198,15 @@ struct VoiceSettingsSection: View {
                 Image(systemName: "tortoise")
             } maximumValueLabel: {
                 Image(systemName: "hare")
+            }
+            Picker("Voice", selection: $engine) {
+                ForEach(SpeechVoiceEngine.allCases, id: \.self) { option in
+                    Text(option.label).tag(option.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+            if engine == SpeechVoiceEngine.elevenLabs.rawValue {
+                ElevenLabsVoiceSettings()
             }
         } header: {
             Text("Voice")

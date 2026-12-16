@@ -102,6 +102,8 @@ enum Theme {
         case "view_image": return "photo"
         case "inspect_process": return "stethoscope"
         case "process_start", "process_read", "process_write", "process_stop", "process_list": return "gearshape.2"
+        case "elevenlabs_speech": return "waveform"
+        case "meshy_generate_3d": return "cube"
         default: return "wrench.and.screwdriver"
         }
     }
@@ -162,6 +164,8 @@ enum Theme {
         case "browser_downloads": return "Browser downloads"
         case "browser_resize": return "Resize viewport"
         case "browser_batch": return "Browser batch"
+        case "elevenlabs_speech": return "Speech"
+        case "meshy_generate_3d": return "3D model"
         default: return name
         }
     }

@@ -9,10 +9,58 @@ import VisionHarnessCore
 // (Settings ▸ General ▸ Voice) speaks each reply in the chat you're looking at when its turn ends. Markdown is
 // turned into plain sentences first (`SpeechText`): code blocks become "code block", links their words. Speech
 // stops when you send a prompt, start voice input, press ⌘. or click the speaker again.
+//
+// With an ElevenLabs key saved (Settings ▸ Integrations), the voice can be an ElevenLabs one instead: the text goes to
+// ElevenLabs off the main thread and the MP3 that comes back plays through AVAudioPlayer. Stopping cancels a request
+// still on its way. When the request fails, the system voice reads the reply instead and a notice says why.
+
+/// Which voice reads replies.
+enum SpeechVoiceEngine: String, CaseIterable, Sendable {
+    case system
+    case elevenLabs = "elevenlabs"
+
+    var label: String {
+        switch self {
+        case .system: "System"
+        case .elevenLabs: "ElevenLabs"
+        }
+    }
+}
 
 enum ReadAloudSettings {
     static let readRepliesKey = "Vision.speech.readReplies"
     static let rateKey = "Vision.speech.rate"
+    static let engineKey = "Vision.speech.engine"
+    static let elevenLabsVoiceKey = "Vision.speech.elevenlabs.voice"
+    static let elevenLabsVoiceNameKey = "Vision.speech.elevenlabs.voiceName"
+    static let elevenLabsModelKey = "Vision.speech.elevenlabs.model"
+    /// The account's voices as last listed (names and ids only, nothing secret), so the picker has them at once.
+    static let elevenLabsVoicesKey = "Vision.speech.elevenlabs.voices"
+
+    static var engine: SpeechVoiceEngine {
+        SpeechVoiceEngine(rawValue: UserDefaults.standard.string(forKey: engineKey) ?? "") ?? .system
+    }
+
+    /// The ElevenLabs voice and model chosen for Read Aloud; the speech tool uses them when a call names none.
+    static var speechDefaults: SpeechDefaults {
+        let defaults = UserDefaults.standard
+        func value(_ key: String) -> String? {
+            let text = defaults.string(forKey: key) ?? ""
+            return text.isEmpty ? nil : text
+        }
+        return SpeechDefaults(voiceID: value(elevenLabsVoiceKey), voiceName: value(elevenLabsVoiceNameKey),
+                              model: value(elevenLabsModelKey))
+    }
+
+    static var cachedVoices: [ElevenLabsVoice] {
+        get {
+            guard let data = UserDefaults.standard.data(forKey: elevenLabsVoicesKey) else { return [] }
+            return (try? JSONDecoder().decode([ElevenLabsVoice].self, from: data)) ?? []
+        }
+        set {
+            UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: elevenLabsVoicesKey)
+        }
+    }
 
     static var readReplies: Bool { UserDefaults.standard.bool(forKey: readRepliesKey) }
     /// 0.5 is the system's normal pace (AVSpeechUtteranceDefaultSpeechRate).
@@ -40,11 +88,28 @@ final class SpeechReader {
     /// Chats whose turn the person stopped, and when: the reply cut short isn't read out when the turn ends (soon after).
     @ObservationIgnored private var hushed: [String: Date] = [:]
 
+    // ElevenLabs.
+    /// Where the ElevenLabs key is read from (off the main thread, when a reply is read).
+    @ObservationIgnored var keys = IntegrationKeys(store: AppSecrets.keychain)
+    /// Says why the system voice took over (the app's banner).
+    @ObservationIgnored var onNotice: (@MainActor (String) -> Void)?
+    /// The request on its way to ElevenLabs; cancelled by `stop()`.
+    @ObservationIgnored private var fetching: Task<Data, any Error>?
+    /// Which reading the request belongs to: a stop or a newer reading changes it, and the late audio is dropped.
+    @ObservationIgnored private var reading: UUID?
+    @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored private let playerDelegate = PlayerDelegate()
+
     private init() {
         synthesizer.delegate = delegate
         delegate.onDone = { [weak self] utterance in
             guard let self, self.current == utterance else { return }
             self.current = nil
+            self.speaking = nil
+        }
+        playerDelegate.onDone = { [weak self] finished in
+            guard let self, let player = self.player, ObjectIdentifier(player) == finished else { return }
+            self.player = nil
             self.speaking = nil
         }
     }
@@ -54,11 +119,68 @@ final class SpeechReader {
         let text = SpeechText.plain(fromMarkdown: markdown)
         stop()
         guard !text.isEmpty, !DictationController.shared.isActive else { return }
+        speaking = markdown
+        if ReadAloudSettings.engine == .elevenLabs {
+            speakWithElevenLabs(text)
+        } else {
+            speakWithSystemVoice(text)
+        }
+    }
+
+    private func speakWithSystemVoice(_ text: String) {
         let utterance = AVSpeechUtterance(string: text)
         utterance.rate = ReadAloudSettings.rate
-        speaking = markdown
         current = ObjectIdentifier(utterance)
         synthesizer.speak(utterance)
+    }
+
+    /// Ask ElevenLabs for the audio off the main thread, then play it — unless reading stopped meanwhile.
+    private func speakWithElevenLabs(_ text: String) {
+        let id = UUID()
+        reading = id
+        let keys = keys, chosen = ReadAloudSettings.speechDefaults
+        let work = Task.detached(priority: .userInitiated) { () throws -> Data in
+            guard let key = keys.key(for: .elevenLabs) else {
+                throw IntegrationError("No ElevenLabs key is saved (Settings ▸ Integrations).")
+            }
+            return try await ElevenLabsClient(key: key).speech(text: text, voiceID: chosen.voiceID, model: chosen.model)
+        }
+        fetching = work
+        Task { [weak self] in
+            let outcome: Result<Data, any Error>
+            do { outcome = .success(try await work.value) } catch { outcome = .failure(error) }
+            guard let self, self.reading == id else { return }
+            self.fetching = nil
+            switch outcome {
+            case .success(let audio):
+                self.play(audio, orRead: text)
+            case .failure(let error):
+                if error is CancellationError { return }
+                self.fallBack(text, because: error.localizedDescription)
+            }
+        }
+    }
+
+    private func play(_ audio: Data, orRead text: String) {
+        do {
+            let player = try AVAudioPlayer(data: audio)
+            player.delegate = playerDelegate
+            player.enableRate = true
+            // The system voice's pace setting, as a playback speed around normal (0.5 is normal).
+            player.rate = Float(min(max(Double(ReadAloudSettings.rate) / 0.5, 0.7), 1.3))
+            self.player = player
+            guard player.play() else { throw IntegrationError("the audio wouldn't play") }
+        } catch {
+            player = nil
+            fallBack(text, because: "ElevenLabs' audio couldn't be played (\(error.localizedDescription))")
+        }
+    }
+
+    /// The ElevenLabs voice didn't work: say why, and read it with the system voice.
+    private func fallBack(_ text: String, because reason: String) {
+        onNotice?("Read Aloud used the system voice: \(reason)")
+        guard speaking != nil else { return }
+        speakWithSystemVoice(text)
     }
 
     /// Read it, or stop if it's the one being read.
@@ -67,9 +189,14 @@ final class SpeechReader {
     }
 
     func stop() {
-        guard speaking != nil || synthesizer.isSpeaking else { return }
+        guard speaking != nil || synthesizer.isSpeaking || player != nil || fetching != nil else { return }
         speaking = nil
         current = nil
+        reading = nil
+        fetching?.cancel()
+        fetching = nil
+        player?.stop()
+        player = nil
         synthesizer.stopSpeaking(at: .immediate)
     }
 
@@ -102,6 +229,24 @@ final class SpeechReader {
 
         private func done(_ utterance: AVSpeechUtterance) {
             let onDone = onDone, id = ObjectIdentifier(utterance)
+            Task { @MainActor in onDone?(id) }
+        }
+    }
+
+    /// The audio player's callbacks.
+    private final class PlayerDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
+        var onDone: (@MainActor (ObjectIdentifier) -> Void)?
+
+        func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+            done(player)
+        }
+
+        func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+            done(player)
+        }
+
+        private func done(_ player: AVAudioPlayer) {
+            let onDone = onDone, id = ObjectIdentifier(player)
             Task { @MainActor in onDone?(id) }
         }
     }

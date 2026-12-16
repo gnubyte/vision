@@ -44,6 +44,25 @@ xattr -d com.apple.quarantine /Applications/Vision.app
   ▸ General ▸ Chats ▸ Name chats**: Off, From the first reply, or Keep up with
   the chat (the default).
 
+**Integrations: ElevenLabs and Meshy**
+
+- **Settings ▸ Integrations** keeps your own ElevenLabs and Meshy API keys in the
+  Keychain. Saving a key tests it at once (ElevenLabs shows your plan and
+  characters left, Meshy your credits); **Test** and **Remove** are beside it.
+  Keys show only as their last four characters and never reach the model.
+- **Read Aloud in an ElevenLabs voice.** Settings ▸ General ▸ Voice ▸ **Voice:
+  System / ElevenLabs**, with a picker of your account's voices and a model
+  choice. Stopping works as before and cancels a request on its way; if
+  ElevenLabs fails, the system voice reads it and a notice says why.
+- **`elevenlabs_speech`**: with a key saved, the agent can turn text into an
+  `.mp3` in the project, in your chosen voice or one it names.
+- **`meshy_generate_3d`**: with a key saved, the agent can make a 3D model from
+  a prompt or a picture and save it to the project (`.glb` by default; `.fbx`,
+  `.obj`, `.usdz`, `.stl`, `.3mf`). It costs Meshy credits, so it asks first
+  (saying roughly how many) unless the chat has full access, and makes nothing
+  in Plan mode. It waits for Meshy with progress, and a model that takes longer
+  can be picked up again by its task id without paying twice.
+
 ## What's new in 0.22.0 — voice, Siri, every agent at a glance, a smoother app, and a new face
 
 - **A new logo.** The skull is Vision's icon on the Mac and on iPhone.

@@ -30,6 +30,9 @@ struct SettingsView: View {
             PluginSettings()
                 .tabItem { Label("Plugins", systemImage: "puzzlepiece.extension") }
                 .tag(SettingsTab.plugins)
+            IntegrationsSettings()
+                .tabItem { Label("Integrations", systemImage: "key.horizontal") }
+                .tag(SettingsTab.integrations)
             EditorSettings()
                 .tabItem { Label("Editor", systemImage: "text.cursor") }
                 .tag(SettingsTab.editor)
