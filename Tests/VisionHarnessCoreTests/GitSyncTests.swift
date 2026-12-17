@@ -20,6 +20,56 @@ final class GitSyncTests: XCTestCase {
         }
     }
 
+    func testStoppingDuringTheFetchSaysNothingAndChangesNothing() async {
+        // The user pressed Stop while "Syncing with origin…": the fetch that was stopped failing is not a notice, and
+        // the (possibly cut-short) reads must not lead to a merge.
+        let recorder = Recorder()
+        let git = GitSync { _, args, _ in
+            recorder.commands.append(args)
+            if args.contains("rev-parse") { return (0, "true") }
+            if args.contains("remote") { return (0, "origin") }
+            if args.contains("status") { return (0, "## main...origin/main [behind 2]\n") }
+            if args.contains("fetch") {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return (130, "git fetch was cancelled")
+            }
+            return (0, "")
+        }
+        let report = await Task { await git.check(workspace: URL(fileURLWithPath: "/tmp")) }.value
+        XCTAssertEqual(report.outcome, .cancelled)
+        XCTAssertNil(report.notice)
+        XCTAssertFalse(recorder.commands.contains { $0.contains("merge") })
+    }
+
+    func testStoppingAfterTheReadsStartsNoMerge() async {
+        let recorder = Recorder()
+        let git = GitSync { _, args, _ in
+            recorder.commands.append(args)
+            if args.contains("rev-parse") { return (0, "true") }
+            if args.contains("remote") { return (0, "origin") }
+            if args.contains("status") {
+                if recorder.commands.filter({ $0.contains("status") }).count == 2 { withUnsafeCurrentTask { $0?.cancel() } }
+                return (0, "## main...origin/main [behind 2]\n")
+            }
+            return (0, "")
+        }
+        let report = await Task { await git.check(workspace: URL(fileURLWithPath: "/tmp")) }.value
+        XCTAssertEqual(report.outcome, .cancelled)
+        XCTAssertFalse(recorder.commands.contains { $0.contains("merge") })
+    }
+
+    func testWhichGitCommandsChangeTheRepository() {
+        XCTAssertTrue(GitSync.changesTheRepository(["pull", "--rebase", "--quiet"]))
+        XCTAssertTrue(GitSync.changesTheRepository(["-c", "user.name=x", "-C", "/tmp", "commit", "-q", "-m", "m"]))
+        XCTAssertTrue(GitSync.changesTheRepository(["rebase", "--abort"]))
+        XCTAssertTrue(GitSync.changesTheRepository(["worktree", "add", "x"]))
+        XCTAssertFalse(GitSync.changesTheRepository(["status", "--porcelain", "-b"]))
+        XCTAssertFalse(GitSync.changesTheRepository(["fetch", "origin", "--quiet"]))
+        XCTAssertFalse(GitSync.changesTheRepository(["-c", "alias.merge=x", "diff"]))
+        XCTAssertFalse(GitSync.changesTheRepository([]))
+        XCTAssertEqual(GitSync.subcommand(["-c", "alias.hang=!sleep 1", "hang"]), "hang")
+    }
+
     func testSkipsNonRepository() async {
         let report = await notARepo().check(workspace: URL(fileURLWithPath: "/tmp"))
         XCTAssertEqual(report.outcome, .notARepository)

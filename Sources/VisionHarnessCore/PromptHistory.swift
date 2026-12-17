@@ -370,8 +370,8 @@ public enum PromptHistoryExport {
 }
 
 /// The durable prompt ledger. Thread-safe; one JSON document rewritten
-/// atomically on change (records are small; even thousands of prompts stay
-/// well under a megabyte).
+/// atomically on change (records are small, but at the 5,000-record cap the
+/// document is a couple of megabytes, so changes are gathered before a write).
 public final class PromptHistoryStore: @unchecked Sendable {
     private let lock = NSLock()
     /// Writes happen here, one at a time, in the order they were asked for.
@@ -385,11 +385,37 @@ public final class PromptHistoryStore: @unchecked Sendable {
     private var changes = 0
     /// How many records to keep. The oldest fall off the front.
     public var capacity: Int
+    /// How long changes are gathered before the ledger is written. A turn changes it two or three times (sent,
+    /// named, finished), and each write is the whole ledger; the newest snapshot is the one written.
+    public let writeDelay: TimeInterval
+    /// The snapshot waiting to be written, if any, and whether a write is queued for it.
+    private var pending: [PromptHistoryRecord]?
+    private var writeQueued = false
+    /// How big the ledger was when last written.
+    private var lastWrittenBytes = 0
+    /// A big ledger gathers changes for longer: at most about this many bytes a second go to the disk for it, up to
+    /// `maxGatherDelay` between writes. Twenty busy chats change it every second or two, and at its 5,000-record cap
+    /// each write is a couple of megabytes (the soak test measured the ledger as the biggest writer after the chat
+    /// logs). Quitting still writes what is waiting (`waitForWrites`).
+    static let writeBudgetPerSecond = 100_000
+    static let maxGatherDelay: TimeInterval = 20
+    private var writeErrorHandler: (@Sendable (String) -> Void)?
 
-    public init(fileURL: URL?, capacity: Int = 5_000) {
+    /// Called (on a background queue) when the ledger couldn't be written, with the reason.
+    public var onWriteError: (@Sendable (String) -> Void)? {
+        get { lock.withLock { writeErrorHandler } }
+        set { lock.withLock { writeErrorHandler = newValue } }
+    }
+
+    public init(fileURL: URL?, capacity: Int = 5_000, writeDelay: TimeInterval = 1.5) {
         self.fileURL = fileURL
         self.capacity = capacity
+        self.writeDelay = writeDelay
         self.records = Self.load(from: fileURL)
+        // What is there already counts as the last write (a big ledger from earlier runs gathers longer from the start).
+        if let path = fileURL?.path {
+            lastWrittenBytes = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int ?? 0
+        }
     }
 
     public static func standard() -> PromptHistoryStore {
@@ -397,33 +423,82 @@ public final class PromptHistoryStore: @unchecked Sendable {
     }
 
     private static func load(from url: URL?) -> [PromptHistoryRecord] {
-        guard let url, let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([PromptHistoryRecord].self, from: data) else { return [] }
-        return decoded
+        guard let url, let data = try? Data(contentsOf: url) else { return [] }   // none yet
+        if let decoded = try? JSONDecoder().decode([PromptHistoryRecord].self, from: data) { return decoded }
+        // There but not readable (damaged, or written by a newer build): set aside, never written over by the next
+        // prompt, so the history can still be recovered.
+        let stamp = Int(Date().timeIntervalSince1970)
+        try? FileManager.default.moveItem(at: url, to: url.deletingPathExtension().appendingPathExtension("unreadable-\(stamp).json"))
+        return []
     }
 
     private func persistLocked() {
         changes &+= 1
-        guard let fileURL else { return }
+        guard fileURL != nil else { return }
         if records.count > capacity { dropOldestLocked(records.count - capacity) }
-        let capped = Array(records.suffix(capacity))
-        let url = fileURL
         // Off the caller's thread (often the main actor — a prompt is recorded as it is sent, and again when the chat
         // is named and when the turn ends), encoding included: thousands of records are a noticeable stall. In order,
-        // though: each write is a snapshot of the whole ledger, and on a concurrent queue an older snapshot could
-        // land after a newer one — the record was there after a restart, its outcome and duration were not. (The
-        // snapshot is taken, and queued, under the lock, so the queue's order is the ledger's.)
-        Self.io.async {
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if let data = try? JSONEncoder().encode(capped) {
-                try? data.write(to: url, options: .atomic)
-            }
+        // though: each write is a snapshot of the whole ledger, so the newest one waiting replaces any older one and
+        // a single queue writes them — the record was there after a restart, its outcome and duration were not, when
+        // an older snapshot could land after a newer one.
+        pending = Array(records.suffix(capacity))
+        guard !writeQueued else { return }
+        writeQueued = true
+        Self.waiting.add(self)
+        Self.io.asyncAfter(deadline: .now() + gatherDelayLocked()) { [self] in writePending() }
+    }
+
+    /// How long changes are gathered before the next write: `writeDelay`, longer for a big ledger.
+    private func gatherDelayLocked() -> TimeInterval {
+        guard writeDelay > 0 else { return 0 }
+        let bySize = Double(lastWrittenBytes) / Double(Self.writeBudgetPerSecond)
+        return max(writeDelay, min(Self.maxGatherDelay, bySize))
+    }
+
+    /// The delay the next write would wait now (tests).
+    var currentGatherDelay: TimeInterval { lock.withLock { gatherDelayLocked() } }
+
+    /// Write the waiting snapshot, if there still is one (I/O queue).
+    private func writePending() {
+        let (snapshot, onError): ([PromptHistoryRecord]?, (@Sendable (String) -> Void)?) = lock.withLock {
+            let snapshot = pending
+            pending = nil
+            writeQueued = false
+            Self.waiting.remove(self)
+            return (snapshot, writeErrorHandler)
+        }
+        guard let snapshot, let url = fileURL else { return }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(snapshot)
+            try data.write(to: url, options: .atomic)
+            lock.withLock { lastWrittenBytes = data.count }
+        } catch {
+            onError?(error.localizedDescription)
         }
     }
 
-    /// Wait until every write asked for so far is on disk (tests).
+    /// Stores with a snapshot waiting, so `waitForWrites` can write them now.
+    private static let waiting = WaitingStores()
+
+    private final class WaitingStores: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stores: [ObjectIdentifier: PromptHistoryStore] = [:]
+        func add(_ store: PromptHistoryStore) { lock.withLock { stores[ObjectIdentifier(store)] = store } }
+        func remove(_ store: PromptHistoryStore) { lock.withLock { _ = stores.removeValue(forKey: ObjectIdentifier(store)) } }
+        var all: [PromptHistoryStore] { lock.withLock { Array(stores.values) } }
+    }
+
+    /// Write every snapshot still waiting, in every store, and wait until it is all on disk (quitting, tests).
     public static func waitForWrites() {
-        io.sync {}
+        io.sync {
+            for store in waiting.all { store.writePending() }
+        }
+    }
+
+    /// Write this store's waiting snapshot now and wait for it.
+    public func flush() {
+        Self.io.sync { writePending() }
     }
 
     // MARK: Writing
@@ -467,6 +542,21 @@ public final class PromptHistoryStore: @unchecked Sendable {
             persistLocked()
         }
         lock.unlock()
+    }
+
+    /// At launch: records still "working…" from before `date` belong to turns the app quit or crashed in the middle
+    /// of. Nothing will ever finish them, so they read "stopped" rather than working forever. Returns how many.
+    @discardableResult
+    public func settleUnfinished(before date: Date) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        var settled = 0
+        for i in records.indices where records[i].outcome == .working && records[i].at < date {
+            records[i].outcome = .stopped
+            settled += 1
+        }
+        if settled > 0 { persistLocked() }
+        return settled
     }
 
     /// A chat's title changed: keep the ledger's titles in step.

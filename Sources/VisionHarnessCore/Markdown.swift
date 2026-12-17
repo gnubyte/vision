@@ -197,6 +197,12 @@ public enum Markdown {
         inlineCache.value(for: text) { inline(text) }
     }
 
+    /// Forget every parsed document and rendered line (memory is tight; they are made again as they are shown).
+    public static func clearCaches() {
+        parsedCache.removeAll()
+        inlineCache.removeAll()
+    }
+
     /// Render one block's inline syntax (bold, italic, code spans, links).
     ///
     /// Falls back to the raw text when the inline parse fails, so malformed

@@ -145,19 +145,19 @@ struct ActiveAgentRow: View {
                 if let line = subtitle {
                     Text(line)
                         .font(.system(size: 10))
-                        .foregroundStyle(agent.needsAttention ? AnyShapeStyle(Theme.noticeTint) : AnyShapeStyle(.tertiary))
+                        .foregroundStyle(agent.needsAttention || agent.quietSince != nil
+                                         ? AnyShapeStyle(Theme.noticeTint) : AnyShapeStyle(.tertiary))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
             }
             Spacer(minLength: 4)
             if let started = agent.startedAt {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(max(0, context.date.timeIntervalSince(started)).formattedDuration)
-                        .font(.system(size: 10).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.top, 1)
+                // The app's one progress clock (it ticks while anything works), not a timer per row.
+                Text(max(0, now.timeIntervalSince(started)).formattedDuration)
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 1)
             }
             if agent.stop != nil {
                 Button {
@@ -182,9 +182,11 @@ struct ActiveAgentRow: View {
         .help(tooltip)
     }
 
-    /// "glm-4.6 · Execution · Running bash"
+    private var now: Date { max(ProgressClock.shared.now, Date()) }
+
+    /// "glm-4.6 · Execution · Running bash", and "no activity for 3 min" once the turn has gone quiet.
     private var subtitle: String? {
-        let parts = [agent.model, agent.phase].compactMap { $0 }.filter { !$0.isEmpty }
+        let parts = [agent.model, agent.phase, agent.inactivity(now: now)].compactMap { $0 }.filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 

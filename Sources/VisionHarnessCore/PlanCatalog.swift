@@ -376,7 +376,7 @@ public enum PlanCatalog {
     public static func explain(_ error: Error, plan: SubscriptionPlan, region: SubscriptionPlan.Region) -> String {
         if let llm = error as? LLMError {
             switch llm {
-            case .http(let status, let body), .rejected(let status, _, let body, _):
+            case .http(let status, let body), .rejected(let status, _, let body, _), .throttled(let status, _, let body):
                 return explain(status: status, body: body, plan: plan, region: region)
             case .connection, .sse:
                 return "Couldn't reach \(region.baseURL). Check your internet connection, then try again."

@@ -146,15 +146,15 @@ public enum StatusReply {
 extension SteeringInbox {
     /// Whether this message is still waiting for the agent's next step.
     public func isWaiting(_ id: String) -> Bool {
-        withLock { waitingMessages.contains { $0.id == id } }
+        withLock { unlockedWaiting.contains { $0.id == id } }
     }
 
     /// Take a message back before the agent reads it (a status reply answered it). False when the agent already has.
     @discardableResult
     public func withdraw(_ id: String) -> Bool {
         withLock {
-            guard let index = waitingMessages.firstIndex(where: { $0.id == id }) else { return false }
-            waitingMessages.remove(at: index)
+            guard let index = unlockedWaiting.firstIndex(where: { $0.id == id }) else { return false }
+            unlockedWaiting.remove(at: index)
             return true
         }
     }
@@ -163,9 +163,9 @@ extension SteeringInbox {
     @discardableResult
     public func annotate(_ id: String, with note: String) -> Bool {
         withLock {
-            guard let index = waitingMessages.firstIndex(where: { $0.id == id }) else { return false }
-            let old = waitingMessages[index]
-            waitingMessages[index] = SteerMessage(id: old.id, text: old.text + "\n\n" + note,
+            guard let index = unlockedWaiting.firstIndex(where: { $0.id == id }) else { return false }
+            let old = unlockedWaiting[index]
+            unlockedWaiting[index] = SteerMessage(id: old.id, text: old.text + "\n\n" + note,
                                                   attachments: old.attachments, at: old.at)
             return true
         }

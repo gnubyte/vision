@@ -216,6 +216,9 @@ enum ToolThumbnailCache {
     static func image(for key: Int) -> NSImage? { cache.object(forKey: NSNumber(value: key)) }
 
     static func insert(_ image: NSImage, for key: Int) { cache.setObject(image, forKey: NSNumber(value: key)) }
+
+    /// Forget every decoded thumbnail (memory is tight; a card on screen decodes its picture again).
+    static func removeAll() { cache.removeAllObjects() }
 }
 
 /// A picture decoded off the main thread, handed back to it. `NSImage` is only `Sendable` in newer SDKs (Swift 6.1's

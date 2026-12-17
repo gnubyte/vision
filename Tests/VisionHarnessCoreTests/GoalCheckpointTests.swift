@@ -42,6 +42,20 @@ final class GoalCheckpointTests: XCTestCase {
         XCTAssertNotNil(store.load("chat-2"))
     }
 
+    func testASaveThatFailsSaysSo() throws {
+        // A file where the folder should be: the directory can't be made, so nothing can be written.
+        try Data("not a folder".utf8).write(to: dir)
+        let store = GoalCheckpointStore(directory: dir)
+        let told = expectation(description: "the failure is reported")
+        store.onWriteError = { reason in
+            XCTAssertFalse(reason.isEmpty)
+            told.fulfill()
+        }
+        store.save(GoalCheckpoint(chatID: "chat-1", goal: "ship it"))
+        store.flush()
+        wait(for: [told], timeout: 5)
+    }
+
     func testStepsRoundTripThroughTodos() {
         let todos = [TodoItem(id: "a", content: "one", status: .completed),
                      TodoItem(id: "b", content: "two", status: .inProgress),
@@ -85,5 +99,18 @@ final class GoalCheckpointTests: XCTestCase {
         let clipped = GoalCheckpoint.summary(of: long, limit: 100)!
         XCTAssertTrue(clipped.hasSuffix("THE END"))
         XCTAssertEqual(clipped.count, 101)
+    }
+
+    func testACheckpointThatCantBeWrittenSaysSo() throws {
+        // A file where the folder should be: the write fails.
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let blocker = dir.appendingPathComponent("blocked")
+        try Data().write(to: blocker)
+        let store = GoalCheckpointStore(directory: blocker)
+        let reported = expectation(description: "reported")
+        store.onWriteError = { _ in reported.fulfill() }
+        store.save(GoalCheckpoint(chatID: "c", goal: "g", roundsDone: 0, steps: [], lastSummary: "", status: .stopped))
+        wait(for: [reported], timeout: 2)
+        GoalCheckpointStore.waitForWrites()
     }
 }

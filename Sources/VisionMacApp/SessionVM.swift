@@ -175,6 +175,9 @@ public final class SessionVM: Identifiable {
     /// Tool calls whose card the user opened in the transcript: they stay out of the runs that fold into one line
     /// (`TranscriptLayout.items`). Not observed: the next fold comes with a change to `entries` anyway.
     @ObservationIgnored public var openToolCards: Set<String> = []
+    /// Which of `entries` the transcript shows (`TranscriptWindow`): the newest page, and any earlier pages the person
+    /// scrolled up into. Kept here so it lasts through the transcript's redraws; only the transcript reads it.
+    var transcriptWindow = TranscriptWindow()
     /// False while the stored timeline hasn't been read into `entries` (a chat
     /// from a previous launch, or an archived queue chat whose timeline was
     /// released). `AppTransport.hydrate` loads it; nothing may resync a chat
@@ -200,10 +203,55 @@ public final class SessionVM: Identifiable {
     @ObservationIgnored private var pendingFileChanges: [FileChange] = []
 
     public var running: Bool = false {
-        // A turn that ended (or was stopped mid-tool) leaves nothing in flight for the next one to report.
-        didSet { if !running, oldValue { clearToolsInFlight() } }
+        didSet {
+            // A turn that ended (or was stopped mid-tool) leaves nothing in flight for the next one to report.
+            if !running, oldValue { clearToolsInFlight() }
+            // A run that starts is its own first sign of life; one that ended has nothing to be quiet about.
+            if running, !oldValue { lastProgressAt = .now } else if !running { lastProgressAt = nil }
+        }
     }
+
+    // MARK: Signs of life
+
+    /// When the running turn last showed a sign of life: a streamed delta, a tool starting or finishing, a retry
+    /// (`AppTransport.apply` stamps it for every event the run sends). Nil while nothing runs. Not observed: it
+    /// changes many times a second while a reply streams, and what shows it ("model quiet for 40s") redraws from the
+    /// app's one progress clock instead (`ProgressClock`).
+    @ObservationIgnored public private(set) var lastProgressAt: Date?
+
+    public func noteProgress(at now: Date = .now) {
+        if running { lastProgressAt = now }
+    }
+
+    /// How long the chat's model has been quiet, when that's worth saying: a turn is running, nothing has arrived
+    /// for at least `threshold` seconds, and nothing else explains the silence — no tool running (its own line
+    /// says what is happening), no retry (it has a countdown), no question waiting for the user, not stopping, not
+    /// waiting in line for a model server's free slot (with many chats on one server that is most of them, often
+    /// for minutes, and its status line already says so). A silent stream looked exactly like a working one; this
+    /// is what tells them apart.
+    public func quietFor(now: Date, threshold: TimeInterval = SessionVM.quietAfter) -> TimeInterval? {
+        guard running, !stopping, retry == nil, runningToolName == nil, pendingGates.isEmpty,
+              !(activity?.hasPrefix(Self.modelSlotActivityPrefix) ?? false),
+              let last = lastProgressAt else { return nil }
+        let quiet = now.timeIntervalSince(last)
+        return quiet >= threshold ? quiet : nil
+    }
+
+    /// After this many seconds without a sign of life, the working row says the model is quiet.
+    public static let quietAfter: TimeInterval = 30
+    /// After this many, Active Agents says the chat has shown no activity.
+    public static let inactiveAfter: TimeInterval = 60
+    /// How the status line starts while the turn waits for a free slot on its model server (`AppTransport.apply`).
+    public static let modelSlotActivityPrefix = "Waiting for a free model slot"
     public var stopping: Bool = false
+    /// When Stop was last pressed: Force Stop is offered once a run is still stopping some seconds after it.
+    @ObservationIgnored public var stopRequestedAt: Date?
+    /// The token of the run working in this chat now, bumped when a run starts and when Force Stop lets one go (see
+    /// `AppTransport.beginRun`). A run that finds the token changed under it is no longer the chat's, and leaves it alone.
+    @ObservationIgnored public var runGeneration = 0
+    /// A turn here ended in an error while the user wasn't looking at the chat: it counts towards the Dock badge until
+    /// the chat is opened. Not kept across launches.
+    public var unseenError = false
     /// The running turn takes messages while it works (an ordinary turn or a `/goal`; not a queue task or a
     /// compaction): Return in the composer sends into it.
     public var acceptsSteering = false

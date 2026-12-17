@@ -222,7 +222,7 @@ public enum ImageLimit {
     static func refusalText(_ error: Error) -> String? {
         guard let error = error as? LLMError else { return nil }
         switch error {
-        case .http(let code, let body): return (400..<500).contains(code) ? body : nil
+        case .http(let code, let body), .throttled(let code, _, let body): return (400..<500).contains(code) ? body : nil
         case .rejected(let status, let message, let body, _):
             return (400..<500).contains(status) ? message + "\n" + body : nil
         default: return nil
@@ -233,7 +233,7 @@ public enum ImageLimit {
     static func errorText(_ error: Error) -> String? {
         guard let error = error as? LLMError else { return nil }
         switch error {
-        case .http(let code, let body): return (400..<600).contains(code) ? body : nil
+        case .http(let code, let body), .throttled(let code, _, let body): return (400..<600).contains(code) ? body : nil
         case .rejected(let status, let message, let body, _):
             return (400..<600).contains(status) ? message + "\n" + body : nil
         default: return nil

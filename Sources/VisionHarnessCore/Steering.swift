@@ -39,14 +39,14 @@ public final class SteeringInbox: @unchecked Sendable {
 
     public init() {}
 
-    /// For the extensions in other files (`StatusReply`): the lock, and the list it guards (read and written only
-    /// inside `withLock`).
+    /// For the extensions in other files (`StatusReply`): the lock, and the list it guards, which is read and
+    /// written only inside `withLock` (`waitingMessages` takes the lock itself, so it can't be used in there).
     func withLock<T>(_ body: () -> T) -> T {
         lock.lock(); defer { lock.unlock() }
         return body()
     }
 
-    var waitingMessages: [SteerMessage] {
+    var unlockedWaiting: [SteerMessage] {
         get { waiting }
         set { waiting = newValue }
     }
@@ -65,6 +65,12 @@ public final class SteeringInbox: @unchecked Sendable {
     public var count: Int {
         lock.lock(); defer { lock.unlock() }
         return waiting.count
+    }
+
+    /// What is waiting now, oldest first, left in place (the app keeps a copy on disk until the model reads it).
+    public var waitingMessages: [SteerMessage] {
+        lock.lock(); defer { lock.unlock() }
+        return waiting
     }
 
     /// Queue a message for the run's next step; the returned message's id lets the UI match the delivery to its bubble.

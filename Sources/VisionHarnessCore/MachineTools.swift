@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import ImageIO
 
 // MARK: - Machine tools (see and steer what's on screen)
 //
@@ -72,24 +73,76 @@ public enum WindowServices {
 
 /// Cap what travels to the model: a 6K-px Retina window screenshot is ~1.5 MB
 /// and thousands of vision tokens; 1600 px long-edge PNGs read fine and stay
-/// near 200-400 KB. `sips` is the no-dependency downscaler.
+/// near 200-400 KB. ImageIO downscales in-process: no helper program to spawn
+/// (a spawn can fail once a long session runs short of processes or files) and
+/// nothing to wait on.
 enum ImagePipeline {
+    /// Downscale a capture the tools wrote to a temporary file, then delete it.
+    /// Always re-encoded, so two captures of the same pixels compare equal
+    /// (screen_watch counts identical frames) whatever metadata the capture had.
     static func prepare(pngAt file: URL, longEdge: Int) -> Data? {
-        let scaled = file.deletingPathExtension().appendingPathExtension("s.png")
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
-        task.arguments = ["-Z", "\(longEdge)", file.path, "--out", scaled.path]
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
-        try? task.run()
-        task.waitUntilExit()
-        var chosen: Data?
-        if task.terminationStatus == 0 { chosen = try? Data(contentsOf: scaled) }
-        if chosen == nil { chosen = try? Data(contentsOf: file) }
-        try? FileManager.default.removeItem(at: file)
-        try? FileManager.default.removeItem(at: scaled)
-        guard let chosen, chosen.count > 32 else { return nil }
+        defer { try? FileManager.default.removeItem(at: file) }
+        return prepare(imageAt: file, longEdge: longEdge, reencode: true)
+    }
+
+    /// The image at `url`, downscaled so its long edge is at most `longEdge`
+    /// pixels. The file is only read. An image already small enough, in a
+    /// format the models take, comes back as it is; a bigger one is re-encoded
+    /// (JPEG stays JPEG, anything else becomes PNG). When ImageIO can't read it,
+    /// the file's own bytes come back, as before.
+    static func prepare(imageAt url: URL, longEdge: Int, reencode: Bool = false) -> Data? {
+        // Read, not mapped: the bytes can outlive the file (they ride in the chat), and a mapped file
+        // that is later truncated takes the app down when they're touched.
+        guard let original = try? Data(contentsOf: url) else { return nil }
+        let chosen = downscale(original, longEdge: longEdge, reencode: reencode) ?? original
+        guard chosen.count > 32 else { return nil }
         return chosen
+    }
+
+    /// Nil when the data isn't an image ImageIO can read, or can't be encoded.
+    static func downscale(_ data: Data, longEdge: Int, reencode: Bool = false) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) > 0,
+              let type = CGImageSourceGetType(source) as String? else { return nil }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+        let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 0
+        let height = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let isJPEG = type == "public.jpeg"
+        let modelReadable: Set<String> = ["public.png", "public.jpeg", "com.compuserve.gif", "org.webmproject.webp"]
+        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+        if !reencode, width > 0, height > 0, max(width, height) <= longEdge, modelReadable.contains(type), orientation == 1 {
+            return data
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, longEdge),
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let output = NSMutableData()
+        let outType = (isJPEG ? "public.jpeg" : "public.png") as CFString
+        guard let destination = CGImageDestinationCreateWithData(output as CFMutableData, outType, 1, nil) else { return nil }
+        let encode: [CFString: Any] = isJPEG ? [kCGImageDestinationLossyCompressionQuality: 0.85] : [:]
+        CGImageDestinationAddImage(destination, image, encode as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return output as Data
+    }
+
+    /// `name` with the extension that matches what `data` actually is, so the
+    /// attachment's MIME type (read from the name) agrees with its bytes: a
+    /// HEIC or TIFF that was re-encoded as PNG must not be sent as image/heic.
+    static func attachmentName(_ name: String, for data: Data) -> String {
+        let ext = (name as NSString).pathExtension.lowercased()
+        let base = (name as NSString).deletingPathExtension
+        let bytes = [UInt8](data.prefix(4))
+        if bytes.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
+            return ext == "png" ? name : base + ".png"
+        }
+        if bytes.starts(with: [0xFF, 0xD8]) {
+            return ext == "jpg" || ext == "jpeg" ? name : base + ".jpg"
+        }
+        return name
     }
 }
 
@@ -98,39 +151,27 @@ private func tempPNG(_ tag: String) -> URL {
         .appendingPathComponent("vision-\(tag)-\(UUID().uuidString.prefix(8)).png")
 }
 
-/// Run a short helper binary (screencapture/osascript) capturing stdout.
-private func runBinary(_ path: String, _ args: [String], timeout: TimeInterval) async
+/// Run a short helper binary (screencapture/osascript) capturing stdout. Never
+/// wedges: output over the pipe buffer is read as it comes, the deadline
+/// stops the helper, and cancelling the tool call stops it at once (see
+/// ChildProcess). A helper that couldn't start, ran out of time or was
+/// cancelled reports a non-zero status with the reason in `err`.
+func runBinary(_ path: String, _ args: [String], timeout: TimeInterval) async
     -> (out: Data, err: Data, status: Int32) {
-    await withCheckedContinuation { continuation in
-        DispatchQueue.global(qos: .userInitiated).async {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: path)
-            task.arguments = args
-            let outPipe = Pipe(), errPipe = Pipe()
-            task.standardOutput = outPipe
-            task.standardError = errPipe
-            do { try task.run() } catch {
-                continuation.resume(returning: (Data(), Data("\(error.localizedDescription)".data(using: .utf8) ?? Data()), -1))
-                return
-            }
-            // Read to EOF on a deadline so a hung helper can't wedge the loop.
-            let deadline = Date().addingTimeInterval(timeout)
-            var outData = Data(), errData = Data()
-            while task.isRunning || Date() < deadline {
-                outData.append(outPipe.fileHandleForReading.availableData)
-                errData.append(errPipe.fileHandleForReading.availableData)
-                if !task.isRunning { break }
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if task.isRunning {
-                task.terminate()
-                // Drain whatever remains after the kill signal lands.
-                outData.append(outPipe.fileHandleForReading.readDataToEndOfFile())
-            }
-            task.waitUntilExit()
-            continuation.resume(returning: (outData, errData, task.terminationStatus))
-        }
+    let result = await ChildProcess.run(path, args, timeout: timeout)
+    let name = URL(fileURLWithPath: path).lastPathComponent
+    if let launchError = result.launchError {
+        return (Data(), Data(launchError.utf8), -1)
     }
+    if result.cancelled {
+        return (result.output, Data("\(name) was stopped: the tool call was cancelled".utf8), -1)
+    }
+    if result.timedOut {
+        // osascript waiting on an unanswered Automation prompt looks exactly like this.
+        let why = "\(name) didn't finish within \(Int(timeout))s and was stopped (macOS may be waiting on a permission prompt)"
+        return (result.output, Data(why.utf8) + result.error, -1)
+    }
+    return (result.output, result.error, result.status)
 }
 
 // MARK: - screenshot
@@ -289,6 +330,9 @@ public struct ScreenWatchTool: ToolExecutor {
         var changed: [MessageAttachment] = []
         var identical = 0
         for index in 0..<shots {
+            // Stopped: the sleep below returns at once, so without this the
+            // loop would race through its remaining frames.
+            if Task.isCancelled { return .init(output: "Error: cancelled by user.") }
             let file = tempPNG("watch")
             let result = await runBinary("/usr/sbin/screencapture",
                                         ["-x", "-o", "-t", "png", "-l", "\(hit.id)", file.path],
@@ -688,6 +732,9 @@ public struct KeyboardTool: ToolExecutor {
         if let text = Self.string(args, "text"), !text.isEmpty {
             // Unicode string injection: layout-independent, handles any scalar.
             for chunk in text.splitChunked(size: 20) {
+                // Stopped mid-way: the rest of the text must not keep landing in
+                // whatever the user is doing now.
+                if Task.isCancelled { break }
                 var utf16 = Array(chunk.utf16)
                 if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) {
                     down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
@@ -703,6 +750,7 @@ public struct KeyboardTool: ToolExecutor {
             }
         }
         for combo in combos {
+            if Task.isCancelled { break }
             var flags = CGEventFlags(rawValue: 0)
             if combo.cmd { flags.insert(.maskCommand) }
             if combo.ctrl { flags.insert(.maskControl) }
@@ -889,20 +937,19 @@ public struct ViewImageTool: ToolExecutor {
         guard ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp"].contains(ext) else {
             return .init(output: "Error: \(url.lastPathComponent) doesn't look like an image (\(ext.isEmpty ? "no extension" : ext)).")
         }
-        // Downscale through a temp copy so the user's file is untouched.
-        let tmp = tempPNG("view")
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/cp")
-        task.arguments = [url.path, tmp.path]
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
-        try? task.run()
-        task.waitUntilExit()
-        guard task.terminationStatus == 0, let data = ImagePipeline.prepare(pngAt: tmp, longEdge: 1600) else {
-            try? FileManager.default.removeItem(at: tmp)
+        // Read and downscale in this process; the user's file is only read. Off the
+        // cooperative pool, so a file on a stalled network volume holds a GCD
+        // thread rather than one of the few threads every chat shares.
+        let data: Data? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: ImagePipeline.prepare(imageAt: url, longEdge: 1600))
+            }
+        }
+        guard let data else {
             return .init(output: "Error: cannot read \(url.path).")
         }
-        let picture = MessageAttachment(kind: .image, name: url.lastPathComponent, data: data)
+        let picture = MessageAttachment(kind: .image, name: ImagePipeline.attachmentName(url.lastPathComponent, for: data),
+                                        data: data)
         let size = ImageSize.dimensions(of: data)
         let look = await ScreenshotTool.separateLook(args, picture: picture, size: size, in: context)
         return .init(output: "Loaded \(url.lastPathComponent) (\(data.count / 1024) KB\(size.map { ", \($0.width)×\($0.height) px" } ?? "")).\(look)",

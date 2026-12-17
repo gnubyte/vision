@@ -131,6 +131,20 @@ final class PromptHistoryStoreTests: XCTestCase {
         XCTAssertEqual(history.count, 5)
         XCTAssertEqual(history.all.first?.text, "prompt 7")
     }
+
+    func testSettleUnfinishedStopsOnlyOlderWorkingRecords() {
+        let history = PromptHistoryStore(fileURL: nil)
+        let launch = Date()
+        history.add(.init(id: "old", chatID: "c", chatTitle: "T", mode: .chat, text: "cut off", at: launch.addingTimeInterval(-60)))
+        history.add(.init(id: "done", chatID: "c", chatTitle: "T", mode: .chat, text: "finished",
+                          at: launch.addingTimeInterval(-50), outcome: .completed(evidence: 1)))
+        history.add(.init(id: "new", chatID: "c", chatTitle: "T", mode: .chat, text: "working now", at: launch.addingTimeInterval(5)))
+        XCTAssertEqual(history.settleUnfinished(before: launch), 1)
+        XCTAssertEqual(history.record(withID: "old")?.outcome, .stopped)
+        XCTAssertEqual(history.record(withID: "done")?.outcome, .completed(evidence: 1))
+        XCTAssertEqual(history.record(withID: "new")?.outcome, .working, "a turn started since isn't touched")
+        XCTAssertEqual(history.settleUnfinished(before: launch), 0)
+    }
 }
 
 // MARK: - Self tools (the harness managing itself)
@@ -257,6 +271,22 @@ final class SelfToolsTests: XCTestCase {
         XCTAssertTrue(hit.output.contains("scopeScale"), hit.output)
         let miss = await tool.execute(args: #"{"query":"zebra-unicorn"}"#, in: context)
         XCTAssertTrue(miss.output.contains("No chat mentions"), miss.output)
+    }
+
+    func testSearchChatsReadsOutputKeptBesideTheChat() async throws {
+        let conversations = dir.appendingPathComponent("conversations")
+        try FileManager.default.createDirectory(at: conversations, withIntermediateDirectories: true)
+        let output = "build log\n" + String(repeating: "compiling module\n", count: 400) + "linker said quokka-overflow\n"
+        let ref = ChatBlobs.ref(for: output)
+        let file = conversations.appendingPathComponent("chat-3.json")
+        _ = try ChatBlobs.write(output, ref: ref, in: ChatBlobs.directory(forChatFile: file))
+        let chat: [String: Any] = [
+            "session": ["id": "chat-3", "title": "Build"],
+            "items": [["seq": 0, "kind": "tool", "outputBlob": ref, "isError": false, "at": 770000000.0]],
+        ]
+        try JSONSerialization.data(withJSONObject: chat).write(to: file)
+        let hit = await SearchChatsTool(directory: conversations).execute(args: #"{"query":"quokka-overflow"}"#, in: context)
+        XCTAssertTrue(hit.output.contains("Build"), hit.output)
     }
 
     func testHarnessInfoReportsStores() async {

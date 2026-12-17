@@ -51,6 +51,9 @@ public struct ToolContext: Sendable {
     /// What this chat's agent has read and written, so a write over a file that changed in the meantime is
     /// caught. Nil = not tracked.
     public let fileLedger: FileLedger?
+    /// The chat whose background processes (`process_start` and friends) this run sees and owns: the root chat's
+    /// id, which subagents inherit. Nil = processes that belong to no chat.
+    public let processOwner: String?
 
     public init(workspace: URL, policy: PermissionPolicy,
                 client: any LLMClient, registry: ToolRegistry, depth: Int = 0,
@@ -61,7 +64,7 @@ public struct ToolContext: Sendable {
                 fleet: AgentFleet? = nil, roster: AgentRoster? = nil, agentTypes: AgentCatalog? = nil,
                 retry: RetryPolicy? = nil, visionEnabled: Bool = true,
                 temperature: Double? = nil, maxOutputTokens: Int? = nil, unattended: Bool = false,
-                fileLedger: FileLedger? = nil) {
+                fileLedger: FileLedger? = nil, processOwner: String? = nil) {
         self.workspace = workspace
         self.policy = policy
         self.client = client
@@ -83,6 +86,7 @@ public struct ToolContext: Sendable {
         self.maxOutputTokens = maxOutputTokens
         self.unattended = unattended
         self.fileLedger = fileLedger
+        self.processOwner = processOwner
     }
 }
 

@@ -290,11 +290,12 @@ final class BackgroundAgentsTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(pool.all.count, 200)
+        // The pool remembers only the newest finished jobs (stopped ones are never waiting to be announced).
+        XCTAssertEqual(pool.all.count, BackgroundAgents.maxFinishedKept)
         XCTAssertTrue(pool.running.isEmpty)
         XCTAssertTrue(pool.all.allSatisfy { $0.status == .stopped })
         XCTAssertFalse(pool.hasUnreported)
-        XCTAssertEqual(Set(pool.all.map(\.id)).count, 200)
+        XCTAssertEqual(Set(pool.all.map(\.id)).count, BackgroundAgents.maxFinishedKept)
         // Every job was announced once as started and once as stopped, the start first.
         let events = told.all
         XCTAssertEqual(events.count, 400)
@@ -356,5 +357,53 @@ final class BackgroundAgentsTests: XCTestCase {
         XCTAssertEqual(seen.all, ["Write tests|for the parser|false|true"])
         let missing = await tool.execute(args: #"{"details":"x"}"#, in: ctx).output
         XCTAssertTrue(missing.hasPrefix("Error"))
+    }
+
+    func testOnlyTheNewestFinishedJobsAreKeptButNoneTheAgentHasntSeen() async {
+        let pool = BackgroundAgents(maxConcurrent: 500)
+        let total = BackgroundAgents.maxFinishedKept + 10
+        var ids: [String] = []
+        for i in 0..<total {
+            guard case .success(let job) = pool.launch(description: "job \(i)", work: { (true, "report \(i)") })
+            else { return XCTFail("launch failed") }
+            _ = await pool.wait(job.id, timeout: 5)
+            ids.append(job.id)
+        }
+        // Nothing handed to the main agent yet: every finished job is still waiting to be announced, so none goes.
+        XCTAssertEqual(pool.all.count, total)
+        XCTAssertEqual(pool.takeUnreported().count, total)
+        // Once seen, the oldest go as the next one finishes.
+        guard case .success(let last) = pool.launch(description: "last", work: { (true, "done") })
+        else { return XCTFail("launch failed") }
+        _ = await pool.wait(last.id, timeout: 5)
+        XCTAssertEqual(pool.all.count, BackgroundAgents.maxFinishedKept)
+        XCTAssertNil(pool.job(ids[0]), "the oldest seen job went")
+        XCTAssertNotNil(pool.job(last.id), "the newest stays, still waiting to be announced")
+        XCTAssertEqual(pool.takeUnreported().map(\.id), [last.id])
+    }
+
+    func testAVeryLongReportIsCutWithANote() async {
+        let pool = BackgroundAgents()
+        let long = String(repeating: "x", count: BackgroundAgents.maxReportLength + 5_000)
+        guard case .success(let job) = pool.launch(description: "verbose", work: { (true, long) })
+        else { return XCTFail("launch failed") }
+        let done = await pool.wait(job.id, timeout: 5)
+        let report = done?.report ?? ""
+        XCTAssertTrue(report.hasSuffix("[… report truncated]"))
+        XCTAssertLessThan(report.count, BackgroundAgents.maxReportLength + 100)
+        XCTAssertEqual(BackgroundAgents.capped("short"), "short")
+    }
+
+    func testTheChatsListIsBoundedLikeThePool() {
+        func job(_ n: Int, _ status: BackgroundAgents.Status) -> BackgroundAgents.Job {
+            BackgroundAgents.Job(id: "bg-\(n)", description: "j", startedAt: Date(), status: status)
+        }
+        let finished = (0..<(BackgroundAgents.maxFinishedKept + 5)).map { job($0, .done) }
+        let list = [job(999, .running)] + finished
+        let trimmed = BackgroundAgents.trimmedForDisplay(list)
+        XCTAssertEqual(trimmed.count, BackgroundAgents.maxFinishedKept + 1)
+        XCTAssertEqual(trimmed.first?.id, "bg-999", "a running job always stays")
+        XCTAssertFalse(trimmed.contains { $0.id == "bg-0" }, "the oldest finished ones go")
+        XCTAssertTrue(trimmed.contains { $0.id == "bg-\(BackgroundAgents.maxFinishedKept + 4)" })
     }
 }

@@ -118,6 +118,32 @@ final class PlainChatTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
     }
 
+    /// A server the chat started with process_start belongs to that chat: the chat's own Stop leaves it serving,
+    /// and deleting the chat ends it.
+    func testDeletingTheChatEndsTheProcessesItStartedButStopDoesNot() async throws {
+        transport.config.preset = PermissionPreset.fullAccess.rawValue
+        FakeModelServer.reset { seen, _ in
+            if seen.lastUser == "serve", seen.fresh {
+                return .toolCall("process_start", #"{"command":"sleep 300"}"#)
+            }
+            return .text("Started.")
+        }
+        let vm = transport.newSession(cwd: nil)
+        defer { ProcessManager.shared.stopAll(owner: vm.id) }
+        try await ask("serve", in: vm)
+        let process = try XCTUnwrap(ProcessManager.shared.all(owner: vm.id).first, "the process belongs to the chat")
+        XCTAssertTrue(process.isRunning)
+
+        transport.stopSession(vm.id)
+        XCTAssertTrue(process.isRunning, "the chat's Stop leaves its servers running")
+
+        transport.deleteSession(vm.id)
+        XCTAssertTrue(ProcessManager.shared.all(owner: vm.id).isEmpty)
+        let deadline = Date().addingTimeInterval(5)
+        while process.isRunning && Date() < deadline { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertFalse(process.isRunning, "deleting the chat ends what it started")
+    }
+
     func testAQueueTaskFromTheChatWorksInTheChatsFolder() async throws {
         transport.adoptProject(project())   // a project is open, but the task belongs to the plain chat
         FakeModelServer.reset { seen, _ in

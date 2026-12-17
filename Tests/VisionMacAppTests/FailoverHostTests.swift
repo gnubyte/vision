@@ -19,6 +19,7 @@ final class FailoverHostTests: XCTestCase {
         transport?.stopAll()
         try? await Task.sleep(nanoseconds: 50_000_000)
         OpenAIClient.protocolClassesForTesting = nil
+        FailoverState.forgetShared()  // chats share what they learn about a primary; tests mustn't
         if let defaultsSuite { ThrowawayDefaults.remove(defaultsSuite) }
         PromptHistoryStore.waitForWrites()  // a prompt-history write still queued would put the folder back
         try? FileManager.default.removeItem(at: dir)

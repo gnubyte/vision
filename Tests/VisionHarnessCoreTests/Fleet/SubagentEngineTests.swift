@@ -197,7 +197,7 @@ final class SubagentEngineTests: XCTestCase {
         guard outputs.count == 3 else { return XCTFail("expected three tool results, got \(outputs)") }
         XCTAssertTrue(outputs[0].hasPrefix("slept"), outputs[0])
         XCTAssertTrue(outputs[1].hasPrefix("slept"), outputs[1])
-        XCTAssertEqual(outputs[2], "Error: tool timed out after 1s.")
+        XCTAssertTrue(outputs[2].hasPrefix("Error: tool timed out after 1s."), outputs[2])
     }
 
     // MARK: - The vault

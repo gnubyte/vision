@@ -14,9 +14,14 @@ import Foundation
 
 public struct OpenAIClient: LLMClient {
     public let profile: ProviderProfile
-    private let session: URLSession
+    /// Model replies: long-lived streams.
+    let session: URLSession
     /// The session's certificate handling: the route's pin, and which certificate each host showed.
     private let trust: PinningDelegate
+    /// Quick metadata requests (`listModels`, `modelInfo`, the SGLang probes): a small session of their own, so
+    /// they never queue behind long streams on the same server and time out.
+    let probeSession: URLSession
+    private let probeTrust: PinningDelegate
 
     public init(profile: ProviderProfile, session: URLSession = .shared) {
         self.profile = profile
@@ -24,10 +29,21 @@ public struct OpenAIClient: LLMClient {
         // Idle timeout between bytes. Generous: a local server prefilling a
         // few hundred thousand tokens sends nothing until the first token, and
         // a timeout here only means a retry (see RequestRetry) that starts the
-        // prefill over.
+        // prefill over. (Once the reply has started, a much shorter watchdog
+        // takes over — see `streamIdleLimit`.)
         cfg.timeoutIntervalForRequest = Self.idleTimeout
         // A whole streamed reply may legitimately run for hours on a slow box.
         cfg.timeoutIntervalForResource = 24 * 3_600
+        // A local server over plain http is HTTP/1.1: one connection per stream. The system default of 6 per host
+        // let only six of twenty chats (and their subagents) stream at once; the rest waited silently inside
+        // URLSession with the request timer running. Servers that can only run a few requests at a time are
+        // queued in the app instead (see `ModelRequestGate`).
+        cfg.httpMaximumConnectionsPerHost = Self.maxConnectionsPerHost
+        // No disk cache. A model reply is never served twice, but the default configuration's shared URLCache still
+        // stored replies in its SQLite database and fsCachedData folder (the soak test caught it: more disk
+        // writes than the chat logs themselves, from twenty chats streaming).
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         // Deliberately NOT waitsForConnectivity: a server that refuses (the
         // Spark asleep, a wrong port) must fail at once so the engine's retry
         // policy can back off properly — waitsForConnectivity would park the
@@ -36,10 +52,30 @@ public struct OpenAIClient: LLMClient {
             cfg.protocolClasses = stubs + (cfg.protocolClasses ?? [])
         }
         (self.session, self.trust) = Self.sharedSession(cfg, pinned: profile.pinnedCertificate)
+        (self.probeSession, self.probeTrust) = Self.sharedProbeSession(pinned: profile.pinnedCertificate)
     }
 
     /// Seconds without a byte before a request times out (and is retried).
     public static let idleTimeout: TimeInterval = 600
+
+    /// Seconds a reply that has started may go without a byte before it is given up on and retried. The long
+    /// `idleTimeout` is only for the silent prefill before the first output; a stream that stops mid-reply (a
+    /// server that died, a socket left half-open by sleep or a network change) is otherwise indistinguishable from
+    /// a working one for ten minutes. A test hook as much as a setting.
+    nonisolated(unsafe) public static var streamIdleLimit: TimeInterval = 150
+
+    /// What the silent-stream error's reason starts with (`FailoverClient` reads it as a timeout).
+    static let silentStreamPrefix = "no data from the server for"
+
+    /// The mid-reply limit in force per server: `streamIdleLimit`, lengthened on a server whose replies the
+    /// watchdog had to cut (see `StreamIdleLimits`).
+    static let idleLimits = StreamIdleLimits(cap: idleTimeout)
+
+    /// Which server a reply's silence is judged by: its host and port, whatever the model or key.
+    static func idleKey(for profile: ProviderProfile) -> String { ModelRequestGate.key(for: profile) }
+
+    /// Connections a model session may open to one server (see `init`).
+    public static let maxConnectionsPerHost = 64
 
     /// Test hook: URLProtocol stubs every new client's session routes through.
     nonisolated(unsafe) static var protocolClassesForTesting: [AnyClass]?
@@ -49,6 +85,7 @@ public struct OpenAIClient: LLMClient {
     /// one URLSession each — a multi-day outage retries thousands of times.
     private static let sessionLock = NSLock()
     nonisolated(unsafe) private static var sessions: [String: (URLSession, PinningDelegate)] = [:]
+    nonisolated(unsafe) private static var probeSessions: [String: (URLSession, PinningDelegate)] = [:]
     private static func sharedSession(_ cfg: URLSessionConfiguration, pinned: String?) -> (URLSession, PinningDelegate) {
         let pin = CertificatePin.normalized(pinned) ?? ""
         let key = (cfg.protocolClasses ?? []).map { NSStringFromClass($0) }.joined(separator: ",") + "|" + pin
@@ -57,6 +94,30 @@ public struct OpenAIClient: LLMClient {
         let delegate = PinningDelegate(pinned: pin.isEmpty ? nil : pin)
         let made = (URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil), delegate)
         sessions[key] = made
+        ModelRequests.register(made.0)
+        return made
+    }
+
+    /// The probe session for a pin: ephemeral, short timeouts, a few connections per server.
+    private static func sharedProbeSession(pinned: String?) -> (URLSession, PinningDelegate) {
+        let cfg = URLSessionConfiguration.ephemeral
+        // Each probe sets its own (shorter) timeout; these only bound one that forgot to.
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 60
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        if let stubs = protocolClassesForTesting {
+            cfg.protocolClasses = stubs + (cfg.protocolClasses ?? [])
+        }
+        let pin = CertificatePin.normalized(pinned) ?? ""
+        let key = (cfg.protocolClasses ?? []).map { NSStringFromClass($0) }.joined(separator: ",") + "|" + pin
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        if let cached = probeSessions[key] { return cached }
+        let delegate = PinningDelegate(pinned: pin.isEmpty ? nil : pin)
+        let made = (URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil), delegate)
+        probeSessions[key] = made
+        ModelRequests.register(made.0)
         return made
     }
 
@@ -89,6 +150,16 @@ public struct OpenAIClient: LLMClient {
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
+                    // A server that runs only a few requests at once: wait for a slot here, where Stop ends the
+                    // wait and no network timer is counting it.
+                    let slot = try await ModelRequestGate.shared.acquire(for: client.profile)
+                    defer { slot.release() }
+                    // Another chat on this route was just told to slow down: wait with it instead of sending one
+                    // more request into the limit.
+                    if let hold = RouteCooldown.shared.active(RouteCooldown.key(for: client.profile)) {
+                        throw LLMError.throttled(status: hold.status, retryAfter: hold.until.timeIntervalSinceNow,
+                                                 body: hold.body)
+                    }
                     let result = try await client.runTurn(request, onText: { delta in
                         continuation.yield(.text(delta))
                     }, onReasoning: { delta in
@@ -126,9 +197,9 @@ public struct OpenAIClient: LLMClient {
         applyHeaders(&req)
         let data: Data, response: URLResponse
         do {
-            (data, response) = try await session.data(for: req)
+            (data, response) = try await probeSession.data(for: req)
         } catch {
-            throw certificateError(error, url: url)
+            throw Self.certificateError(error, host: url.host, trust: probeTrust)
         }
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw LLMError.http(http.statusCode, String(decoding: data, as: UTF8.self))
@@ -166,7 +237,7 @@ public struct OpenAIClient: LLMClient {
             var req = URLRequest(url: url)
             req.timeoutInterval = 8
             applyHeaders(&req)
-            if let (data, response) = try? await session.data(for: req),
+            if let (data, response) = try? await probeSession.data(for: req),
                let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let arr = obj["data"] as? [[String: Any]] {
@@ -206,7 +277,7 @@ public struct OpenAIClient: LLMClient {
             var req = URLRequest(url: url)
             req.timeoutInterval = 6
             applyHeaders(&req)
-            guard let (data, response) = try? await session.data(for: req) else {
+            guard let (data, response) = try? await probeSession.data(for: req) else {
                 allAnswered = false
                 continue
             }
@@ -359,20 +430,61 @@ public struct OpenAIClient: LLMClient {
             if http.statusCode == 413 {
                 throw LLMError.overflow(limit: 0, detail: "request too large for the server (HTTP 413)")
             }
+            if let throttled = Self.throttle(status: http.statusCode, headers: http.allHeaderFields, body: body) {
+                // Every chat on this route waits too, not just this one (see `RouteCooldown`).
+                if case .throttled(let status, _, let body) = throttled,
+                   let hold = Self.sharedHold(throttled, headers: http.allHeaderFields) {
+                    RouteCooldown.shared.hold(RouteCooldown.key(for: profile), for: hold, status: status, body: body)
+                }
+                throw throttled
+            }
+            if http.statusCode == 429 {
+                // "Slow down" with no time named: a short shared pause, so the other chats on this key don't each
+                // run into the same limit a moment later.
+                RouteCooldown.shared.hold(RouteCooldown.key(for: profile), for: Self.plainThrottlePause,
+                                          status: 429, body: body)
+            }
             throw LLMError.http(http.statusCode, body)
         }
 
         var stream = StreamState()
 
+        // Once the reply has started, a stream that goes quiet for `streamIdleLimit` (longer on a server that
+        // needed it: see `idleLimits`) is cancelled here and
+        // retried, rather than waiting out URLSession's ten-minute timer (which also stops counting while the Mac
+        // sleeps). Before the first output the long timer alone applies: that silence is the prefill.
+        let idleKey = Self.idleKey(for: profile)
+        let idleLimit = Self.idleLimits.limit(for: idleKey, base: Self.streamIdleLimit)
+        let idle = StreamIdleWatch(limit: idleLimit)
+        let inFlight = SessionTaskHandle(bytes.task)
+        let watchdog = idle.watch { inFlight.cancel() }
+        defer { watchdog.cancel() }
+
         // Assemble complete lines from raw bytes so UTF-8 sequences that
         // span chunk boundaries never break.
         var raw = Data()
-        for try await byte in bytes {
-            raw.append(byte)
-            guard byte == 0x0A else { continue }
-            let line = String(decoding: raw.dropLast(), as: UTF8.self) // strip the newline
-            raw.removeAll(keepingCapacity: true)
-            try parseLine(line, into: &stream, onText: onText, onReasoning: onReasoning)
+        do {
+            for try await byte in bytes {
+                raw.append(byte)
+                guard byte == 0x0A else {
+                    // A very long line (a big tool call in one event) still counts as data arriving.
+                    if raw.count & 0xFFF == 0 { idle.touch() }
+                    continue
+                }
+                idle.touch()
+                let line = String(decoding: raw.dropLast(), as: UTF8.self) // strip the newline
+                raw.removeAll(keepingCapacity: true)
+                try parseLine(line, into: &stream, onText: onText, onReasoning: onReasoning)
+                // Output has started (not just a role header or a keep-alive): from now on, silence counts.
+                if !stream.text.isEmpty || !stream.reasoning.isEmpty || !stream.pending.isEmpty { idle.arm() }
+            }
+        } catch {
+            if idle.didFire, !Task.isCancelled {
+                // The retry gets longer: this server may be one that holds a long tool call back until it's whole.
+                Self.idleLimits.lengthen(idleKey, after: idleLimit)
+                throw LLMError.sse("\(Self.silentStreamPrefix) \(Int(idleLimit.rounded())) s after the reply started")
+            }
+            throw error
         }
         // A server may omit the final newline.
         if !raw.isEmpty {
@@ -426,6 +538,35 @@ public struct OpenAIClient: LLMClient {
 
         return TurnResult(text: stream.text, calls: calls, finish: stream.finish, usage: stream.usage,
                           reasoning: stream.reasoning)
+    }
+
+    /// How long every chat on a route pauses after a plain 429 that named no wait.
+    static let plainThrottlePause: TimeInterval = 10
+
+    /// How long every chat on a route pauses after a used-up quota whose server named no wait. Shorter than the
+    /// fifteen minutes this chat waits (`RequestRetry.quotaWait`), which is only a guess: once someone tops the
+    /// account up, a message sent again must not be refused unsent for a quarter of an hour.
+    static let quotaHold: TimeInterval = 60
+
+    /// How long a throttle holds every chat on the route: the wait the server named, else (a used-up quota) a
+    /// short pause.
+    static func sharedHold(_ throttled: LLMError, headers: [AnyHashable: Any], now: Date = Date()) -> TimeInterval? {
+        guard case .throttled(_, let wait?, _) = throttled else { return nil }
+        if let named = RequestRetry.retryAfter(headers: headers, now: now) { return min(named, RequestRetry.longestHint) }
+        return min(wait, quotaHold)
+    }
+
+    /// A refused reply as a throttle with a wait, when it is one: a 429 or 503 whose headers name a wait
+    /// (Retry-After, a used-up rate limit's reset), or a 429 saying the quota is used up (a long fixed wait, unless
+    /// the server named a longer one). Nil for anything else, which stays an ordinary HTTP error.
+    static func throttle(status: Int, headers: [AnyHashable: Any], body: String, now: Date = Date()) -> LLMError? {
+        guard status == 429 || status == 503 else { return nil }
+        let named = RequestRetry.retryAfter(headers: headers, now: now).map { min($0, RequestRetry.longestHint) }
+        if status == 429, RequestRetry.isQuotaExhausted(body) {
+            return .throttled(status: status, retryAfter: max(named ?? 0, RequestRetry.quotaWait), body: body)
+        }
+        guard let named else { return nil }
+        return .throttled(status: status, retryAfter: named, body: body)
     }
 
     /// Everything one streamed reply accumulates.
