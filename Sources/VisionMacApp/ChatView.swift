@@ -229,8 +229,9 @@ private struct TranscriptView: View {
                             .id("phase-\(phase.turnID)")
                     }
                     // While the agent works between replies (a tool running, thinking, a retry): one steady row that
-                    // changes its words, not five spinners that come and go with each tool.
-                    if running, streamingID == nil {
+                    // changes its words, not five spinners that come and go with each tool. It stays while a reply streams
+                    // too: gone and back at every switch between writing and tools, it bounced the end of the chat.
+                    if running {
                         ThinkingRow(session: session)
                             .padding(.top, Theme.rowSpacing)
                     }
@@ -1510,17 +1511,25 @@ private struct MessageRow: View, Equatable {
                     if let masked, let summary = masked.summary {
                         MaskedChip(summary: summary, categories: masked.categories)
                     }
-                    // The time and the read-aloud button sit under a turn's last answer (the one with its stats);
-                    // the replies along the way show them only under the pointer, so the work reads as one flow.
-                    if body_.role == .assistant, !streaming, body_.stats != nil || hovering {
-                        HStack(spacing: 8) {
-                            ReplyFooter(at: at, stats: body_.stats)
-                                .equatable()
-                            ReadAloudButton(text: body_.text)
-                        }
+                    // The time and the read-aloud button sit under a turn's last answer (the one with its stats).
+                    if body_.role == .assistant, !streaming, body_.stats != nil {
+                        footer
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                // The replies along the way show them only under the pointer, so the work reads as one flow — floated
+                // over the reply's corner, never a line of their own: a row that grew under the pointer moved every
+                // row below it, and the transcript jittered as it scrolled under a still mouse.
+                .overlay(alignment: .bottomTrailing) {
+                    if hovering, body_.role == .assistant, !streaming, body_.stats == nil {
+                        footer
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Theme.raised, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.hairline))
+                            .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
+                    }
+                }
                 .onHover { hovering = $0 }
                 .contextMenu {
                     if body_.role == .assistant, !streaming {
@@ -1569,6 +1578,15 @@ private struct MessageRow: View, Equatable {
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, 56)
+    }
+
+    /// The reply's time, stats and read-aloud button.
+    private var footer: some View {
+        HStack(spacing: 8) {
+            ReplyFooter(at: at, stats: body_.stats)
+                .equatable()
+            ReadAloudButton(text: body_.text)
+        }
     }
 
     @ViewBuilder
@@ -2623,10 +2641,11 @@ private struct ThinkingRow: View {
             }
             .frame(minHeight: 20)
             if !session.reasoning.isEmpty {
+                // Three lines from its first word: grown a line at a time, it pushed the bottom down as it streamed.
                 Text(tail)
                     .font(Theme.metaFont)
                     .foregroundStyle(.tertiary)
-                    .lineLimit(3)
+                    .lineLimit(3, reservesSpace: true)
                     .truncationMode(.head)
                     .padding(.leading, 28)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2642,6 +2661,7 @@ private struct ThinkingRow: View {
             return "Model unavailable (\(retry.reason)) — \(when) · attempt \(retry.attempt + 1). Stop to give up."
         }
         if let activity = session.activity { return activity }
+        if session.streamingID != nil { return "Writing…" }
         if let entry = TranscriptLayout.runningToolEntry(in: session.entries), let tool = entry.tool {
             let line = "\(Theme.toolLabel(tool.name)) \(tool.preview)"
             let seconds = Int(now.timeIntervalSince(entry.at))
