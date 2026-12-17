@@ -244,7 +244,7 @@ private struct VaultRow: View {
         HStack(spacing: 8) {
             Image(systemName: icon).foregroundStyle(.secondary).frame(width: 16)
             VStack(alignment: .leading, spacing: 2) {
-                Text(entry.name).font(Theme.mono(12)).lineLimit(1)
+                Text(entry.name).font(Theme.mono(12)).fontDesign(.monospaced).lineLimit(1)
                 Text(subtitle).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
             }
             Spacer()
@@ -332,7 +332,7 @@ private struct VaultEditor: View {
             VStack(alignment: .leading, spacing: 12) {
                 Form {
                     TextField("Name", text: $name, prompt: Text("OPENAI_API_KEY"))
-                        .font(Theme.mono(12))
+                        .font(Theme.mono(12)).fontDesign(.monospaced)
                     Picker("Kind", selection: $kind) {
                         ForEach(VaultEntry.Kind.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
@@ -366,7 +366,7 @@ private struct VaultEditor: View {
             if let entry {
                 HStack(spacing: 6) {
                     Text(revealed ?? (entry.fingerprint.isEmpty ? "No password stored — one-time code only" : entry.fingerprint))
-                        .font(Theme.mono(12))
+                        .font(Theme.mono(12)).fontDesign(.monospaced)
                         .textSelection(.enabled)
                         .lineLimit(3)
                         .foregroundStyle(revealed == nil ? .secondary : .primary)
@@ -392,7 +392,7 @@ private struct VaultEditor: View {
                     }
                 }
                 .textFieldStyle(.roundedBorder)
-                .font(Theme.mono(12))
+                .font(Theme.mono(12)).fontDesign(.monospaced)
                 Button { showNewValue.toggle() } label: { Image(systemName: showNewValue ? "eye.slash" : "eye") }
                     .help(showNewValue ? "Hide what you type" : "Show what you type")
             }

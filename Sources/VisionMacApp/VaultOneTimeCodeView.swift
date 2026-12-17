@@ -75,7 +75,7 @@ struct VaultExtrasSection: View {
         HStack(spacing: 6) {
             SecureField("otpauth://totp/… link or setup key", text: $codeInput)
                 .textFieldStyle(.roundedBorder)
-                .font(Theme.mono(12))
+                .font(Theme.mono(12)).fontDesign(.monospaced)
             Button("Save") {
                 guard let parsed = OneTimeCode(codeInput) else {
                     error = "That isn't an otpauth://totp link or a base32 setup key."

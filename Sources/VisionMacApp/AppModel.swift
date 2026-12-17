@@ -25,7 +25,7 @@ enum WorkspaceMode: String, CaseIterable, Identifiable {
     }
 }
 
-enum SettingsTab: Hashable { case general, models, spark, guardian, skills, computer, plugins, editor, automations, integrations }
+enum SettingsTab: Hashable { case general, themes, models, spark, guardian, skills, computer, plugins, editor, automations, integrations }
 enum SkillsAction: Equatable { case generate, importSkills, newManual }
 
 /// A pending "new chat in a worktree", waiting for its name.
@@ -91,6 +91,12 @@ final class AppModel {
     var showVault = false
     /// The durable prompt-history viewer (all modes).
     var showPromptHistory = false
+    /// The VS Code-style colour theme picker (⌃⌘T).
+    var showThemePicker = false
+    /// A theme shown for a moment while the picker moves over it (nil: the chosen one).
+    var previewThemeID: String?
+    /// The theme the window draws with now: the one being previewed, else the chosen one.
+    var activeTheme: AppTheme { ThemeCatalog.theme(previewThemeID ?? config.themeID) }
     /// The chat the prompt history opens on (nil: every chat).
     var promptHistoryChatID: String?
     /// A prompt (its record id) the history opens unfolded, once.

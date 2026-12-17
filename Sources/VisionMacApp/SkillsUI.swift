@@ -586,7 +586,7 @@ struct SkillEditorSheet: View {
             .padding(12)
             Divider()
             TextEditor(text: $text)
-                .font(Theme.mono(12))
+                .font(Theme.mono(12)).fontDesign(.monospaced)
                 .disabled(readOnly)
                 .padding(4)
             if !issues.isEmpty && !readOnly {
@@ -797,7 +797,7 @@ struct GenerateSkillSheet: View {
                 Text("Review and edit it, then save it to the approval queue or activate it now.")
                     .font(.callout).foregroundStyle(.secondary)
                 TextEditor(text: $text)
-                    .font(Theme.mono(12))
+                    .font(Theme.mono(12)).fontDesign(.monospaced)
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.hairline))
                     .frame(minHeight: 280)
                 ForEach(lintWarnings) { issue in

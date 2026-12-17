@@ -41,7 +41,7 @@ struct SensitiveDataSection: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Custom terms").font(.callout.weight(.semibold))
                 TextEditor(text: $terms)
-                    .font(Theme.mono(11))
+                    .font(Theme.mono(11)).fontDesign(.monospaced)
                     .frame(height: 70)
                     .scrollContentBackground(.hidden)
                     .padding(4)
@@ -69,7 +69,7 @@ struct SensitiveDataSection: View {
                     .lineLimit(2...5)
                 Text("What a model that isn't private would receive:").font(.caption).foregroundStyle(.secondary)
                 Text(masked.isEmpty ? " " : masked)
-                    .font(Theme.mono(11))
+                    .font(Theme.mono(11)).fontDesign(.monospaced)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)

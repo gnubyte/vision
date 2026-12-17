@@ -298,7 +298,7 @@ struct MemorySkillsView: View {
             .padding(8)
             Divider()
             TextEditor(text: $buffer)
-                .font(Theme.mono(12))
+                .font(Theme.mono(12)).fontDesign(.monospaced)
                 .padding(4)
         }
     }
@@ -321,7 +321,7 @@ struct MemorySkillsView: View {
     private var promptPreview: some View {
         ScrollView {
             Text(previewText)
-                .font(Theme.mono(11))
+                .font(Theme.mono(11)).fontDesign(.monospaced)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)

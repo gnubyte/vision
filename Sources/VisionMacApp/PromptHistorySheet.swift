@@ -244,7 +244,7 @@ struct PromptHistorySheet: View {
             } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Text(Self.stamp.string(from: record.at))
-                        .font(Theme.mono(10))
+                        .font(Theme.mono(10)).fontDesign(.monospaced)
                         .foregroundStyle(.secondary)
                         .frame(width: 138, alignment: .leading)
                     VStack(alignment: .leading, spacing: 2) {
@@ -267,7 +267,7 @@ struct PromptHistorySheet: View {
                     }
                     if let duration = record.duration {
                         Text(duration.formattedDuration)
-                            .font(Theme.mono(9.5)).foregroundStyle(.tertiary)
+                            .font(Theme.mono(9.5)).fontDesign(.monospaced).foregroundStyle(.tertiary)
                     }
                     outcomeChip(record.outcome)
                     Image(systemName: "chevron.right")
@@ -340,7 +340,7 @@ struct PromptHistorySheet: View {
                 }
                 Spacer()
                 if let name = record.model, !name.isEmpty {
-                    Text(name).font(Theme.mono(9.5)).foregroundStyle(.tertiary)
+                    Text(name).font(Theme.mono(9.5)).fontDesign(.monospaced).foregroundStyle(.tertiary)
                 }
             }
             .font(Theme.metaFont)

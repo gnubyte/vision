@@ -15,7 +15,7 @@ struct MarkdownView: View {
     var body: some View {
         if monospaced {
             Text(source)
-                .font(Theme.codeFont)
+                .font(Theme.codeFont).fontDesign(.monospaced)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
@@ -238,7 +238,7 @@ private struct CodeBlock: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(text)
-                    .font(Theme.codeFont)
+                    .font(Theme.codeFont).fontDesign(.monospaced)
                     .textSelection(.enabled)
                     .padding(.horizontal, 8)
                     .padding(.bottom, 8)

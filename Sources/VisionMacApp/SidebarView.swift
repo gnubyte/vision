@@ -46,10 +46,17 @@ struct SidebarView: View {
                 }
             }
             .listStyle(.sidebar)
+            // A colour theme with its own sidebar fill shows it behind the rows (the default keeps the translucency).
+            .scrollContentBackground(ThemeStore.current.sidebar == nil ? .automatic : .hidden)
             // Rows scrolled past the top stay out from under the buttons above the list.
             .clipped()
         }
         .safeAreaInset(edge: .bottom) { footer }
+        .background {
+            if ThemeStore.current.sidebar != nil {
+                Theme.themed(\.sidebarOrCanvas).ignoresSafeArea()
+            }
+        }
         .confirmationDialog("Delete “\(deleting?.title ?? "this chat")”?",
                             isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
                             titleVisibility: .visible) {
@@ -386,7 +393,7 @@ private struct NewChatButton: View {
                         .font(.system(size: 13, weight: .semibold))
                     Spacer(minLength: 0)
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(Theme.onAccent)
                 .padding(.horizontal, 12)
                 .frame(height: Self.height)
                 .frame(maxWidth: .infinity)
@@ -406,7 +413,7 @@ private struct NewChatButton: View {
                 } label: {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Theme.onAccent)
                         .frame(width: 30, height: Self.height)
                         .background(Theme.accent)
                         .contentShape(Rectangle())

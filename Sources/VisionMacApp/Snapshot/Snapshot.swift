@@ -20,7 +20,8 @@ import VisionHarnessCore
 //   --snapshot <folder>         where the PNGs go (or VISION_SNAPSHOT_DIR)
 //   --snapshot-scenes a,b       only these scenes (chat, code, code-agent, code-narrow, chat-new, prompt-history,
 //                               setup, settings-models, settings-general, code-focus, code-vscode, chat-steering,
-//                               composer-history)
+//                               composer-history, settings-themes, theme-picker)
+//   --snapshot-theme <id>       draw every scene in this colour theme (an id from ThemeCatalog)
 //   --snapshot-live <profile>   run the chat for real first, on Amazon Bedrock with this AWS profile, and save what
 //                               happened as chat-transcript.json (the seeded chat is made from such a run)
 //   --snapshot-region <region>  the live run's Region (default us-west-2)
@@ -50,6 +51,10 @@ enum Snapshot {
         case chatSteering = "chat-steering"
         /// The composer walking the prompt history (⌃↑).
         case composerHistory = "composer-history"
+        /// Settings ▸ Themes: every colour theme, calm to unhinged.
+        case themes = "settings-themes"
+        /// The VS Code-style theme picker (⌃⌘T), previewing a theme on the chat behind it.
+        case themePicker = "theme-picker"
     }
 
     /// The rows the `chat-steering` scene added to the main chat, from this index on (taken away again after).
@@ -68,6 +73,8 @@ enum Snapshot {
         var output: URL
         var scenes: [Scene] = Scene.allCases
         var live: Live?
+        /// The colour theme every scene is drawn in (nil: the default).
+        var theme: String?
     }
 
     /// The window's content size, in points; the PNGs are twice that.
@@ -96,6 +103,7 @@ enum Snapshot {
         var live: Live?
         var region: String?
         var model: String?
+        var theme: String?
         var index = 1
         func value() -> String? {
             index += 1
@@ -109,6 +117,7 @@ enum Snapshot {
             case "--snapshot-live": live = value().map { Live(profile: $0) }
             case "--snapshot-region": region = value()
             case "--snapshot-model": model = value()
+            case "--snapshot-theme": theme = value()
             default: break
             }
             index += 1
@@ -118,7 +127,7 @@ enum Snapshot {
         if let model, live != nil { live?.model = model }
         let folder = URL(fileURLWithPath: (output as NSString).expandingTildeInPath, isDirectory: true)
         return Options(output: folder.standardizedFileURL, scenes: scenes?.isEmpty == false ? scenes! : Scene.allCases,
-                       live: live)
+                       live: live, theme: theme)
     }
 
     // MARK: Before the app starts
@@ -239,6 +248,10 @@ enum Snapshot {
         if let live = options.live {
             await runLive(model, live, output: options.output)
         }
+        if let theme = options.theme {
+            model.config.themeID = theme
+            await pause(1.0)
+        }
 
         for scene in options.scenes {
             await stage(scene, model, window: window)
@@ -351,6 +364,18 @@ enum Snapshot {
             model.mode = .chat
             model.settingsTab = .general
             model.showSettings = true
+        case .themes:
+            model.mode = .chat
+            model.settingsTab = .themes
+            model.showSettings = true
+        case .themePicker:
+            model.mode = .chat
+            model.config.planPanelOpen = false
+            showMainChat(chatID, model)
+            model.showThemePicker = true
+            await pause(0.6)
+            // Two steps down from the current theme: the window behind shows the one being previewed.
+            model.previewThemeID = "neon-sunset"
         case .codeFocus:
             model.config.planPanelOpen = false
             model.config.windowLayout = .focus
@@ -486,7 +511,10 @@ enum Snapshot {
     private static func unstage(_ scene: Scene, _ model: AppModel, window: NSWindow) async {
         switch scene {
         case .setup: model.showWizard = false
-        case .models, .general: model.showSettings = false
+        case .models, .general, .themes: model.showSettings = false
+        case .themePicker:
+            model.showThemePicker = false
+            model.previewThemeID = nil
         case .newChat: break
         case .codeNarrow:
             model.mode = .chat

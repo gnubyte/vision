@@ -39,6 +39,26 @@ final class SteeringHostTests: XCTestCase {
         XCTAssertEqual(vm.entries.last?.message?.text, "Keeping the columns")
     }
 
+    func testAStatusReplyGoesRightUnderTheQuestionAndTheWorkCarriesOnBelow() {
+        let vm = SessionVM(id: "s", title: "Chat", cwd: nil)
+        vm.appendMessage(.user, "Add a totals row")
+        vm.startTool(id: "t1", name: "run_shell_command", preview: "swift test")
+        vm.appendSteer(id: "q", text: "how's it going?")
+        vm.appendSteer(id: "c", text: "and update the README")
+
+        // Answered in full: the question is done and no longer waits for the agent.
+        let reply = vm.answerSteer(id: "q", reply: "I'm running swift test, 2 min in.", relay: false)
+        XCTAssertEqual(vm.entries.firstIndex { $0.id == reply }, vm.entries.firstIndex { $0.id == "q" }.map { $0 + 1 })
+        XCTAssertEqual(vm.entries.first { $0.id == "q" }?.message?.steer, .answered)
+        XCTAssertEqual(vm.waitingSteers, 1)
+
+        // Acknowledged but still for the agent: it keeps waiting.
+        vm.answerSteer(id: "c", reply: "I'll do that at my next step.", relay: true)
+        XCTAssertEqual(vm.entries.first { $0.id == "c" }?.message?.steer, .waiting)
+        XCTAssertEqual(vm.waitingSteers, 1)
+        XCTAssertNil(vm.answerSteer(id: "gone", reply: "x", relay: false))
+    }
+
     func testAMessageThatNeverReachedTheAgentIsTakenAway() {
         let vm = SessionVM(id: "s", title: "Chat", cwd: nil)
         vm.appendMessage(.user, "Add a totals row")

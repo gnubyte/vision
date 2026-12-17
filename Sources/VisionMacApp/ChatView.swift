@@ -263,8 +263,9 @@ private struct JumpToEndButton: View {
     }
 }
 
-/// How the transcript lays its rows out: consecutive finished tool calls fold into one line, and rows of the same
-/// run of work sit closer together than the turns of the conversation.
+/// How the transcript lays its rows out: every run of finished tool calls folds into one quiet line ("Ran 2 commands,
+/// edited a file ›"), calls still running stay out of it (the working row under the transcript names them), and rows
+/// of the same run of work sit closer together than the turns of the conversation.
 enum TranscriptLayout {
     /// One row of the transcript: an entry, or a run of finished tool calls shown as one line.
     struct Item: Identifiable, Equatable {
@@ -286,17 +287,24 @@ enum TranscriptLayout {
         }
     }
 
-    /// The fewest finished tool calls in a row that fold into one line. (Two stay as they are: folding them saves
-    /// nothing.)
-    static let minimumGroup = 3
+    /// The fewest finished tool calls in a row that fold into one line: one. Even a single call reads as a line of
+    /// prose ("Ran a command ›"), not a box.
+    static let minimumGroup = 1
     /// The space between two tool rows of the same run of work.
     static let toolGap: CGFloat = 4
 
-    /// Whether an entry can fold into a run: a tool call that finished and worked. A running call, a failed one, a
-    /// skill being used, and one that captured pictures stay on their own.
+    /// Whether an entry can fold into a run: a tool call that finished, worked or not. A skill being used and a call
+    /// that captured pictures stay on their own (they have something to show).
     static func foldable(_ entry: ChatEntry) -> Bool {
         guard case .tool(let activity) = entry.kind else { return false }
-        return activity.isOk == true && activity.name != UseSkillTool.name && activity.images.isEmpty
+        return activity.isFinished && activity.name != UseSkillTool.name && activity.images.isEmpty
+    }
+
+    /// A call still running: not drawn in the transcript (the working row names it), and it doesn't break the run
+    /// it sits in — when it finishes it joins the same line.
+    static func inFlight(_ entry: ChatEntry) -> Bool {
+        guard case .tool(let activity) = entry.kind else { return false }
+        return !activity.isFinished && activity.images.isEmpty
     }
 
     /// `keepOut`: tool calls whose card the user opened, which stay on their own rather than fold into a run under
@@ -326,6 +334,8 @@ enum TranscriptLayout {
         for entry in entries {
             if foldable(entry), keepOut.isEmpty || !keepOut.contains(entry.id) {
                 run.append(entry)
+            } else if inFlight(entry) {
+                continue
             } else {
                 flush()
                 append(entry.id, .entry(entry), isTool: entry.tool != nil)
@@ -335,29 +345,23 @@ enum TranscriptLayout {
         return items
     }
 
-    /// "Used 9 tools · Read ×4 · Search ×3 · Run ×2" — the commonest first.
+    /// "Ran 2 commands, edited 3 files, 1 failed" — what the calls did, in the order they first did it, the way a
+    /// person would say it.
     static func summary(of entries: [ChatEntry]) -> String {
-        var order: [String] = []
-        var counts: [String: Int] = [:]
-        for entry in entries {
-            guard let tool = entry.tool else { continue }
-            let label = Theme.toolLabel(tool.name)
-            if counts[label] == nil { order.append(label) }
-            counts[label, default: 0] += 1
-        }
-        let total = counts.values.reduce(0, +)
-        let parts = order.enumerated()
-            .sorted { (counts[$0.element]!, -$0.offset) > (counts[$1.element]!, -$1.offset) }
-            .map { counts[$0.element]! > 1 ? "\($0.element) ×\(counts[$0.element]!)" : $0.element }
-        return (["Used \(total) tool\(total == 1 ? "" : "s")"] + parts).joined(separator: " · ")
+        ToolRunSummary.sentence(entries.compactMap(\.tool).map { ($0.name, $0.preview, $0.isOk != false) })
     }
 
     /// The tool call still in flight, looked for among the newest rows only. A call starts at the end of the
     /// transcript and the rows after it are few (its siblings, a message sent meanwhile), so this never walks a long
     /// transcript the way a full search did when nothing was running.
     static func runningTool(in entries: [ChatEntry], lookBack: Int = 24) -> ToolActivity? {
+        runningToolEntry(in: entries, lookBack: lookBack)?.tool
+    }
+
+    /// The same, with its row (whose time is when the call started).
+    static func runningToolEntry(in entries: [ChatEntry], lookBack: Int = 24) -> ChatEntry? {
         for entry in entries.reversed().prefix(lookBack) {
-            if let tool = entry.tool, !tool.isFinished { return tool }
+            if let tool = entry.tool, !tool.isFinished { return entry }
         }
         return nil
     }
@@ -675,9 +679,10 @@ private struct ChatComposer: View {
         .font(Theme.metaFont)
     }
 
-    /// The field takes typing while the chat is idle, and while a turn runs that takes messages (see `send`).
+    /// The field takes typing while the chat is idle, and while anything runs that isn't stopping: a turn that takes
+    /// messages gets them at its next step, and any run can be asked how it is going (a status reply answers).
     private var composerEnabled: Bool {
-        !session.running || (session.acceptsSteering && !session.stopping)
+        !session.running || !session.stopping
     }
 
     private var canSend: Bool {
@@ -687,9 +692,10 @@ private struct ChatComposer: View {
 
     private var placeholder: String {
         if session.running {
-            return session.acceptsSteering && !session.stopping
-                ? "Add to what the agent is doing — it reads this at its next step"
-                : "The agent is working…"
+            if session.stopping { return "The agent is stopping…" }
+            return session.acceptsSteering
+                ? "Ask how it's going, or add to what the agent is doing"
+                : "Ask how it's going — this run takes no other messages"
         }
         return "Ask anything — / for commands, ⌃↑ for earlier prompts"
     }
@@ -1183,7 +1189,7 @@ struct ComposerField: NSViewRepresentable {
 private struct RoundButton: View {
     let symbol: String
     let fill: Color
-    var glyph: Color = .white
+    var glyph: Color = Theme.onAccent
     let action: () -> Void
 
     var body: some View {
@@ -1270,20 +1276,16 @@ private struct EntryRow: View, Equatable {
                 }
             }
         case .todos(let items):
-            // With the plan panel open the plan is there; the transcript keeps just a line.
-            if planPanelOpen {
-                CollapsedTodoCard(items: items)
-            } else {
-                TodoCard(items: items)
-            }
+            // One quiet line; it opens to the list (the plan panel has it in full).
+            CollapsedTodoCard(items: items)
         case .compaction(let note):
             CompactionCard(note: note)
         }
     }
 }
 
-/// A run of finished tool calls as one quiet line — "Used 9 tools · Read ×4 · Search ×3 · Run ×2" — that opens to
-/// the calls themselves. A long agent run reads as its prose, not as a wall of near-identical cards.
+/// A run of finished tool calls as one quiet gray line — "Ran 2 commands, edited a file ›" — that opens to the
+/// calls themselves, one line each. No box: a long agent run reads as its prose.
 private struct ToolGroupRow: View, Equatable {
     let entries: [ChatEntry]
     let workspaceURL: URL?
@@ -1294,30 +1296,21 @@ private struct ToolGroupRow: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: TranscriptLayout.toolGap) {
+        VStack(alignment: .leading, spacing: 2) {
             Button {
                 withAnimation(.easeOut(duration: 0.12)) { expanded.toggle() }
             } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "wrench.and.screwdriver")
-                        .font(Theme.glyphFont)
-                        .foregroundStyle(Theme.successTint)
-                        .frame(width: Theme.statusSlot)
+                HStack(spacing: 5) {
                     Text(TranscriptLayout.summary(of: entries))
-                        .font(Theme.metaFont)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    Spacer(minLength: 4)
                     Image(systemName: "chevron.right")
                         .font(Theme.chevronFont)
                         .foregroundStyle(.tertiary)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
-                        .frame(width: Theme.statusSlot, height: Theme.statusSlot)
                 }
-                .padding(8)
-                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.corner))
-                .overlay(RoundedRectangle(cornerRadius: Theme.corner).strokeBorder(Theme.hairline, lineWidth: 1))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1325,11 +1318,19 @@ private struct ToolGroupRow: View, Equatable {
             .padding(.leading, Theme.gutter)
 
             if expanded {
-                ForEach(entries) { entry in
-                    if let activity = entry.tool {
-                        ToolCard(activity: activity, workspaceURL: workspaceURL)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(entries) { entry in
+                        if let activity = entry.tool {
+                            ToolCard(activity: activity, workspaceURL: workspaceURL)
+                        }
                     }
                 }
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Theme.hairline).frame(width: 1)
+                }
+                .padding(.leading, Theme.gutter + 2)
+                .padding(.top, 2)
             }
         }
     }
@@ -1343,6 +1344,11 @@ private struct MessageRow: View, Equatable {
     let streaming: Bool
     /// What the shield masked before this answer's request went out.
     let masked: ShieldReport?
+    @State private var hovering = false
+
+    nonisolated static func == (a: MessageRow, b: MessageRow) -> Bool {
+        a.body_ == b.body_ && a.at == b.at && a.streaming == b.streaming && a.masked == b.masked
+    }
 
     init(body: MessageBody, at: Date, streaming: Bool = false, masked: ShieldReport? = nil) {
         self.body_ = body
@@ -1364,7 +1370,9 @@ private struct MessageRow: View, Equatable {
                     if let masked, let summary = masked.summary {
                         MaskedChip(summary: summary, categories: masked.categories)
                     }
-                    if body_.role == .assistant, !streaming {
+                    // The time and the read-aloud button sit under a turn's last answer (the one with its stats);
+                    // the replies along the way show them only under the pointer, so the work reads as one flow.
+                    if body_.role == .assistant, !streaming, body_.stats != nil || hovering {
                         HStack(spacing: 8) {
                             ReplyFooter(at: at, stats: body_.stats)
                                 .equatable()
@@ -1373,6 +1381,7 @@ private struct MessageRow: View, Equatable {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .onHover { hovering = $0 }
                 .contextMenu {
                     if body_.role == .assistant, !streaming {
                         Button("Read Aloud") { SpeechReader.shared.speak(body_.text) }
@@ -1407,7 +1416,7 @@ private struct MessageRow: View, Equatable {
                 SentMedia(links: parts.links, attachments: body_.attachments)
                     .opacity(body_.steer == .waiting ? 0.7 : 1)
             }
-            if let steer = body_.steer {
+            if let steer = body_.steer, steer != .answered {
                 Label(steer == .waiting ? "Sent while working — read at the agent's next step" : "Read by the agent",
                       systemImage: steer == .waiting ? "clock" : "checkmark")
                     .font(Theme.captionFont)
@@ -1462,9 +1471,9 @@ private struct MessageRow: View, Equatable {
 
     private var foreground: Color {
         switch body_.role {
-        case .notice: .primary
+        case .notice: Theme.text
         case .error: Theme.errorTint
-        default: .primary
+        default: Theme.text
         }
     }
 }
@@ -1534,19 +1543,21 @@ private struct ToolCard: View {
             }
 
             if expanded, let output = activity.output, !output.isEmpty {
-                Divider().padding(.vertical, 6)
                 // A build log can run to megabytes, and laying it out in one go froze the window: the first part
                 // shows, and the rest is a click away (or copied whole).
                 let preview = showAll ? ToolOutputPreview(text: output, cut: false) : ToolOutputPreview(output)
                 // Both ways: a long result is read by scrolling down, not just the first twenty lines of it.
                 ScrollView([.horizontal, .vertical]) {
                     Text(preview.text)
-                        .font(Theme.mono(11))
+                        .font(Theme.mono(11)).fontDesign(.monospaced)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 260)
-                .padding(.bottom, 2)
+                .padding(8)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.corner))
+                .padding(.top, 2)
+                .padding(.bottom, 4)
                 if preview.cut {
                     HStack(spacing: 10) {
                         Text("Showing the first \(preview.shownLines.formatted()) of \(preview.totalLines.formatted()) lines")
@@ -1564,12 +1575,7 @@ private struct ToolCard: View {
                 }
             }
         }
-        .padding(8)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.corner))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.corner)
-                .strokeBorder(activity.isOk == false ? Theme.errorTint.opacity(0.4) : Theme.hairline, lineWidth: 1)
-        )
+        .padding(.vertical, 3)
         .padding(.leading, Theme.gutter)
         .contextMenu {
             if let output = activity.output {
@@ -1595,10 +1601,11 @@ private struct ToolCard: View {
                 .foregroundStyle(tint)
                 .frame(width: Theme.statusSlot)
             Text(Theme.toolLabel(activity.name))
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.secondary)
             Text(activity.preview)
-                .font(Theme.mono(11))
+                .font(Theme.mono(11)).fontDesign(.monospaced)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
                 // Head-truncate: the tail of a path or command is the part
                 // that identifies it.
@@ -1631,8 +1638,8 @@ private struct ToolCard: View {
     }
 
     private var tint: Color {
-        guard let ok = activity.isOk else { return .secondary }
-        return ok ? Theme.successTint : Theme.errorTint
+        // Quiet unless something went wrong.
+        activity.isOk == false ? Theme.errorTint : .secondary
     }
 
     private var isFilePath: Bool {
@@ -1743,10 +1750,9 @@ private struct SkillCard: View {
             }
             .buttonStyle(.plain)
             if expanded, let output = activity.output, !output.isEmpty {
-                Divider().padding(.vertical, 6)
                 ScrollView {
                     Text(output)
-                        .font(Theme.mono(11))
+                        .font(Theme.mono(11)).fontDesign(.monospaced)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -1765,62 +1771,51 @@ private struct TodoCard: View {
     let items: [TodoItem]
 
     var body: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Image(systemName: "checklist").font(.system(size: 11))
-                    Text("Plan")
-                        .font(.system(size: 11, weight: .semibold))
-                    Spacer()
-                    Text("\(items.filter { $0.status == .completed }.count)/\(items.count)")
-                        .font(Theme.metaFont)
-                        .monospacedDigit()
-                }
-                .foregroundStyle(.secondary)
-
-                ForEach(items) { item in
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: item.status.icon)
-                            .font(.system(size: 10))
-                            .foregroundStyle(item.status.tint)
-                        Text(item.content)
-                            .font(.callout)
-                            .strikethrough(item.status == .completed, color: .secondary)
-                            .foregroundStyle(item.status == .completed ? .secondary : .primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                    }
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(items) { item in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: item.status.icon)
+                        .font(.system(size: 10))
+                        .foregroundStyle(item.status.tint)
+                    Text(item.content)
+                        .font(.callout)
+                        .strikethrough(item.status == .completed, color: .secondary)
+                        .foregroundStyle(item.status == .completed ? .secondary : .primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
                 }
             }
         }
-        .padding(.leading, Theme.gutter)
+        .padding(.leading, 12)
+        .overlay(alignment: .leading) { Rectangle().fill(Theme.hairline).frame(width: 1) }
+        .padding(.leading, Theme.gutter + 2)
     }
 }
 
-/// The plan as one line while the plan panel shows it in full: "Plan updated — 3 of 7 done · Show".
+/// The to-do list as one quiet line — "To-do list · 3 of 7 done ›" — that opens to the items.
 private struct CollapsedTodoCard: View {
     let items: [TodoItem]
     @State private var expanded = false
 
     var body: some View {
-        if expanded {
-            VStack(alignment: .leading, spacing: 4) {
-                TodoCard(items: items)
-                Button("Hide") { expanded = false }
-                    .buttonStyle(.plain).font(Theme.metaFont).foregroundStyle(.tint)
-                    .padding(.leading, Theme.gutter)
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                withAnimation(.easeOut(duration: 0.12)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 5) {
+                    Text("To-do list · \(items.filter { $0.status == .completed }.count) of \(items.count) done")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(Theme.chevronFont)
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }
+                .contentShape(Rectangle())
             }
-        } else {
-            HStack(spacing: 6) {
-                Image(systemName: "checklist").font(.system(size: 11))
-                Text("Plan updated — \(items.filter { $0.status == .completed }.count) of \(items.count) done")
-                    .font(Theme.metaFont)
-                Text("·").font(Theme.metaFont)
-                Button("Show") { expanded = true }
-                    .buttonStyle(.plain).font(Theme.metaFont).foregroundStyle(.tint)
-            }
-            .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
             .padding(.leading, Theme.gutter)
+            if expanded { TodoCard(items: items) }
         }
     }
 }
@@ -1858,7 +1853,7 @@ private struct CompactionCard: View {
                 Divider().padding(.vertical, 6)
                 ScrollView([.horizontal, .vertical]) {
                     Text(note.summary)
-                        .font(Theme.mono(11))
+                        .font(Theme.mono(11)).fontDesign(.monospaced)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -1923,7 +1918,7 @@ struct PhaseCard: View, Equatable {
                 phaseChip(.results)
                 Spacer()
                 if ended {
-                    Text("Ended early").font(Theme.mono(10)).foregroundStyle(.secondary)
+                    Text("Ended early").font(Theme.mono(10)).fontDesign(.monospaced).foregroundStyle(.secondary)
                 } else if state.phase != .results {
                     runtime
                 }
@@ -2007,7 +2002,7 @@ struct PhaseCard: View, Equatable {
         if let start = state.startedAt {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 Text("runtime \(max(0, context.date.timeIntervalSince(start)).formattedDuration)")
-                    .font(Theme.mono(10))
+                    .font(Theme.mono(10)).fontDesign(.monospaced)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
@@ -2106,7 +2101,7 @@ struct PhaseCard: View, Equatable {
                         ForEach(Array(shown.enumerated().reversed()), id: \.offset) { offset, step in
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text(step.at, style: .time)
-                                    .font(Theme.microMono)
+                                    .font(Theme.microMono).fontDesign(.monospaced)
                                     .foregroundStyle(.tertiary)
                                 Text(step.text)
                                     .font(Theme.captionFont)
@@ -2156,7 +2151,7 @@ struct PhaseCard: View, Equatable {
                 Spacer()
                 if let finished = state.finishedAt {
                     Text(finished, style: .time)
-                        .font(Theme.mono(10))
+                        .font(Theme.mono(10)).fontDesign(.monospaced)
                         .foregroundStyle(.tertiary)
                 }
             }
@@ -2173,7 +2168,7 @@ struct PhaseCard: View, Equatable {
                                 Text(item.title)
                                     .font(.system(size: 11, weight: .medium))
                                 Text(item.at, style: .time)
-                                    .font(Theme.microMono)
+                                    .font(Theme.microMono).fontDesign(.monospaced)
                                     .foregroundStyle(.tertiary)
                             }
                             if !item.detail.isEmpty {
@@ -2292,7 +2287,7 @@ private struct ProducedFilesRow: View {
                     HStack(spacing: 4) {
                         Circle().fill(change.kind.tint).frame(width: 6, height: 6)
                         Text(name(change.url))
-                            .font(Theme.mono(11))
+                            .font(Theme.mono(11)).fontDesign(.monospaced)
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 8)
@@ -2459,7 +2454,9 @@ private struct ThinkingRow: View {
     let session: SessionVM
 
     var body: some View {
+        // A running tool counts its seconds too: a long build or test run says how long it has been going.
         let counting = session.retry != nil || (!session.reasoning.isEmpty && session.reasoningStarted != nil)
+            || TranscriptLayout.runningToolEntry(in: session.entries) != nil
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 10) {
                 Image(systemName: session.reasoning.isEmpty ? "sparkle" : "brain")
@@ -2503,13 +2500,22 @@ private struct ThinkingRow: View {
             return "Model unavailable (\(retry.reason)) — \(when) · attempt \(retry.attempt + 1). Stop to give up."
         }
         if let activity = session.activity { return activity }
-        if let tool = TranscriptLayout.runningTool(in: session.entries) {
-            return "\(Theme.toolLabel(tool.name)) \(tool.preview)"
+        if let entry = TranscriptLayout.runningToolEntry(in: session.entries), let tool = entry.tool {
+            let line = "\(Theme.toolLabel(tool.name)) \(tool.preview)"
+            let seconds = Int(now.timeIntervalSince(entry.at))
+            return seconds >= 5 ? "\(line) · \(Self.elapsed(seconds))" : line
         }
         if !session.reasoning.isEmpty, let start = session.reasoningStarted {
             return "Thinking… \(Int(now.timeIntervalSince(start)))s"
         }
         return "Working…"
+    }
+
+    /// "42s", "3m 05s", "1h 02m".
+    static func elapsed(_ seconds: Int) -> String {
+        if seconds < 60 { return "\(seconds)s" }
+        if seconds < 3_600 { return String(format: "%dm %02ds", seconds / 60, seconds % 60) }
+        return String(format: "%dh %02dm", seconds / 3_600, (seconds % 3_600) / 60)
     }
 
     /// The last few lines of reasoning, flattened.
@@ -2555,7 +2561,7 @@ private struct SlashHints: View {
                     pick(info.usage)
                 } label: {
                     HStack(spacing: 10) {
-                        Text(info.usage).font(Theme.mono(11))
+                        Text(info.usage).font(Theme.mono(11)).fontDesign(.monospaced)
                         Text(info.summary).font(Theme.metaFont).foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer()
@@ -2620,7 +2626,7 @@ private struct GateCard: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.noticeTint)
                 Text(gate.detail)
-                    .font(Theme.mono(11))
+                    .font(Theme.mono(11)).fontDesign(.monospaced)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {

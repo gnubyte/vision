@@ -98,7 +98,7 @@ struct SwapperCodePage: View {
             if guide.usesLogin {
                 GuideField(label: "Address", hint: "The Swapper's web page, like https://192.168.1.42:8999. A bare name or IP is fine.") {
                     TextField("https://192.168.1.42:8999", text: $guide.address)
-                        .textFieldStyle(.roundedBorder).font(Theme.mono(12))
+                        .textFieldStyle(.roundedBorder).font(Theme.mono(12)).fontDesign(.monospaced)
                 }
                 GuideField(label: "Username") {
                     TextField("", text: $guide.username).textFieldStyle(.roundedBorder)
@@ -110,7 +110,7 @@ struct SwapperCodePage: View {
             } else {
                 GuideField(label: "Connection code") {
                     TextEditor(text: $guide.codeText)
-                        .font(Theme.mono(11))
+                        .font(Theme.mono(11)).fontDesign(.monospaced)
                         .frame(height: 110)
                         .scrollContentBackground(.hidden)
                         .padding(6)
@@ -144,7 +144,7 @@ struct SwapperCheckPage: View {
                 GuideBusy("Connecting…")
             } else if let fingerprint = guide.untrustedFingerprint {
                 GuideNote(.info, "The Swapper uses its own (self-signed) certificate. Trust it only if this fingerprint matches the one on its web page, or the box's own (`sudo openssl x509 -in /etc/spark-swapper/tls.crt -noout -fingerprint -sha256`).", title: "Is this your box?") {
-                    Text(fingerprint).font(Theme.mono(10)).textSelection(.enabled)
+                    Text(fingerprint).font(Theme.mono(10)).fontDesign(.monospaced).textSelection(.enabled)
                     Button("Trust This Certificate and Sign In") { guide.trustCertificate() }
                         .buttonStyle(.borderedProminent)
                 }
@@ -189,7 +189,7 @@ struct SwapperModelPage: View {
                     VStack(alignment: .leading, spacing: 4) {
                         GuideBusy(guide.installProgress(at: context.date) ?? progress)
                         if let line = guide.installLine {
-                            Text(line).font(Theme.mono(10)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            Text(line).font(Theme.mono(10)).fontDesign(.monospaced).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                         }
                     }
                 }

@@ -20,14 +20,23 @@ enum Theme {
 
     // MARK: Colours
 
-    /// The warm palette the chat sits on: paper-like in light, warm charcoal in dark.
-    static let canvas = warm(light: 0xFAF9F5, dark: 0x262624)
+    // Every colour below follows the chosen colour theme (`ThemeStore.current`, Settings ▸ Themes) and the window's
+    // appearance. They are dynamic: AppKit asks for the value each time it draws, so a theme change shows on the next
+    // redraw (RootView rebuilds the window's views when the theme changes, to make that happen at once).
+
+    /// The canvas the chat sits on.
+    static let canvas = themed(\.canvas)
     /// The composer card (a step up from the canvas).
-    static let raised = warm(light: 0xFFFFFF, dark: 0x30302E)
+    static let raised = themed(\.raised)
     /// The user's messages.
-    static let userBubble = warm(light: 0xF0EEE6, dark: 0x1F1E1D)
-    /// Terracotta: the send button, the gauge, links and selections in the chat.
-    static let accent = warm(light: 0xD97757, dark: 0xD97757)
+    static let userBubble = themed(\.userBubble)
+    /// The send button, the gauge, links and selections in the chat.
+    static let accent = themed(\.accent)
+    /// Text and glyphs on the accent.
+    static let onAccent = themed(\.onAccent)
+
+    /// The text colour: the theme's own when it has one, else the system's.
+    static var text: Color { ThemeStore.current.text == nil ? .primary : themed(\.textOrClear) }
 
     static let userTint = accent
     static let assistantTint = Color.secondary
@@ -40,17 +49,27 @@ enum Theme {
     static var surfaceStrong: Color { Color.primary.opacity(0.075) }
     static var hairline: Color { Color.primary.opacity(0.10) }
 
-    /// A colour that follows the window's appearance (light, dark), from two 0xRRGGBB values.
-    private static func warm(light: UInt32, dark: UInt32) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            let hex = isDark ? dark : light
-            return NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
-                           green: CGFloat((hex >> 8) & 0xFF) / 255,
-                           blue: CGFloat(hex & 0xFF) / 255,
-                           alpha: 1)
-        })
+    /// A colour of the current theme, for the window's appearance.
+    static func themed(_ swatch: KeyPath<AppTheme, AppTheme.Swatch>) -> Color {
+        Color(nsColor: themedNS(swatch))
     }
+
+    static func themedNS(_ swatch: KeyPath<AppTheme, AppTheme.Swatch>) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            return nsColor(ThemeStore.current[keyPath: swatch].value(dark: isDark))
+        }
+    }
+
+    /// 0xRRGGBB as an sRGB colour.
+    static func nsColor(_ hex: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+                green: CGFloat((hex >> 8) & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255,
+                alpha: 1)
+    }
+
+    static func color(_ hex: UInt32) -> Color { Color(nsColor: nsColor(hex)) }
 
     // MARK: Fonts
 
@@ -396,19 +415,94 @@ extension Date {
 // MARK: - code-mode tokens
 
 extension Theme {
-    /// The editor's and the terminal's ground: white in light, a warm near-black in dark, so code mode reads as part
-    /// of the same tool as the chat's canvas rather than a cool system-white panel beside it.
-    static let editorBackgroundNS = NSColor(name: nil) { appearance in
-        let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let hex: UInt32 = isDark ? 0x1F1E1D : 0xFFFFFF
-        return NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
-                       green: CGFloat((hex >> 8) & 0xFF) / 255,
-                       blue: CGFloat(hex & 0xFF) / 255,
-                       alpha: 1)
-    }
+    /// The editor's and the terminal's ground (the theme's `editor`): in the default theme white in light and a warm
+    /// near-black in dark, so code mode reads as part of the same tool as the chat's canvas.
+    static let editorBackgroundNS = themedNS(\.editor)
     static let editorBackground = Color(nsColor: editorBackgroundNS)
     /// One height for the file tree's header, the editor's tab bar and the terminal's header, so the dividers under
     /// them line up across the split.
     static let paneHeaderHeight: CGFloat = 30
     static var paneHeaderFont: Font { .system(size: 11) }
+}
+
+// MARK: - The colour theme in use
+
+/// The colour theme the window draws with (Settings ▸ Themes). Read by the dynamic colours in `Theme` each time
+/// AppKit draws, so it is a plain locked value rather than something SwiftUI observes; `AppConfig.themeID` is the
+/// observed setting, and sets this.
+enum ThemeStore {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var stored: AppTheme = ThemeCatalog.default
+    /// The appearance the last applied theme asked for (nil: none applied yet).
+    @MainActor private static var appliedAppearance: AppTheme.Appearance?
+
+    static var current: AppTheme {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
+
+    /// Make `theme` the one in use: the colours, and the appearance of every window (a light or dark theme looks the
+    /// same whatever macOS is set to; the default follows it).
+    @MainActor
+    static func apply(_ theme: AppTheme) {
+        current = theme
+        // A theme that follows the system leaves the app's appearance alone unless a fixed one set it (so launching
+        // in the default theme changes nothing).
+        let previous = appliedAppearance
+        appliedAppearance = theme.appearance
+        switch theme.appearance {
+        case .system:
+            if let previous, previous != .system { NSApp.appearance = nil }
+        case .light:
+            NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark:
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
+        // The title bar and toolbar sit on the window's own background.
+        for window in NSApp.windows where window.canBecomeMain {
+            window.backgroundColor = Theme.themedNS(\.canvas)
+        }
+    }
+}
+
+extension AppTheme.Typeface {
+    /// The design the chat's text takes in this typeface.
+    var design: Font.Design {
+        switch self {
+        case .standard: .default
+        case .rounded: .rounded
+        case .monospaced: .monospaced
+        case .serif: .serif
+        }
+    }
+}
+
+extension View {
+    /// The window's content in the current colour theme: its typeface, its text colour (when it has one), the accent
+    /// on controls, and the sidebar's fill. `id` is the theme's id (the caller rebuilds on change).
+    func themed(_ theme: AppTheme) -> some View {
+        modifier(ThemedContent(theme: theme))
+    }
+}
+
+private struct ThemedContent: ViewModifier {
+    let theme: AppTheme
+
+    func body(content: Content) -> some View {
+        let tinted = content
+            .fontDesign(theme.typeface.design)
+            .tint(Theme.accent)
+        if theme.text != nil {
+            tinted.foregroundStyle(Theme.themed(\.textOrClear))
+        } else {
+            tinted
+        }
+    }
+}
+
+extension AppTheme {
+    /// The text colour, for `Theme.themed` (a theme without one never asks for it).
+    var textOrClear: Swatch { text ?? Swatch(0x808080) }
+    /// The sidebar fill, for `Theme.themed`.
+    var sidebarOrCanvas: Swatch { sidebar ?? canvas }
 }

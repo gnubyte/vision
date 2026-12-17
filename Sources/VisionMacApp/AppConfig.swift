@@ -50,7 +50,8 @@ public final class AppConfig {
         static let sidebarCollapsed = "sidebar.collapsed.v1"
         static let editorPane = "code.editorPane.v1"
         static let windowLayout = "window.layout.v1"
-        static let turnStyle = "turn.style.v1"
+        static let turnStyle = "turn.style.v2"
+        static let theme = "appearance.theme.v1"
         static let chatNaming = "chats.naming.v1"
         static let maxImages = "images.perRequest.v1"
         static let learnedImageLimits = "images.learnedLimits.v1"
@@ -146,9 +147,17 @@ public final class AppConfig {
     /// How code mode is arranged: chat-first (the default) or the VS Code-style layout (see `WindowLayout`).
     public var windowLayout: WindowLayout = .focus { didSet { save(windowLayout.rawValue, Keys.windowLayout) } }
 
+    /// The colour theme (an id from `ThemeCatalog`; Settings ▸ Themes, or ⌃⌘T).
+    public var themeID: String = ThemeCatalog.defaultID {
+        didSet {
+            save(themeID, Keys.theme)
+            ThemeStore.current = ThemeCatalog.theme(themeID)
+        }
+    }
+
     // How a turn is presented.
     /// Whether a turn gets the Planning → Execution → Results card (see `TurnStyle`).
-    public var turnStyle: TurnStyle = .automatic { didSet { save(turnStyle.rawValue, Keys.turnStyle) } }
+    public var turnStyle: TurnStyle = .conversational { didSet { save(turnStyle.rawValue, Keys.turnStyle) } }
     /// How the model names chats: not at all, once from the first reply, or keeping up as the work moves on.
     public var chatNaming: ChatNamingMode = .keepUp { didSet { save(chatNaming.rawValue, Keys.chatNaming) } }
 
@@ -581,7 +590,9 @@ public final class AppConfig {
         sidebarCollapsed = Set(defaults.stringArray(forKey: Keys.sidebarCollapsed) ?? [])
         editorPane = EditorPaneMode(rawValue: defaults.string(forKey: Keys.editorPane) ?? "") ?? .hidden
         windowLayout = WindowLayout(rawValue: defaults.string(forKey: Keys.windowLayout) ?? "") ?? .focus
-        turnStyle = TurnStyle(rawValue: defaults.string(forKey: Keys.turnStyle) ?? "") ?? .automatic
+        // v2: the chat talks by default (v1 defaulted to Automatic, which put a plan card on too many turns).
+        turnStyle = TurnStyle(rawValue: defaults.string(forKey: Keys.turnStyle) ?? "") ?? .conversational
+        themeID = ThemeCatalog.theme(defaults.string(forKey: Keys.theme)).id
         chatNaming = ChatNamingMode(rawValue: defaults.string(forKey: Keys.chatNaming) ?? "") ?? .keepUp
         maxImagesPerRequest = defaults.object(forKey: Keys.maxImages) as? Int ?? ImageBudget.defaultMaxImages
         learnedImageLimits = defaults.dictionary(forKey: Keys.learnedImageLimits) as? [String: Int] ?? [:]
@@ -646,7 +657,7 @@ public enum TurnStyle: String, CaseIterable, Sendable {
     case automatic
     /// Every turn gets the Planning → Execution → Results card.
     case alwaysPlan
-    /// No turn gets it.
+    /// No ordinary turn gets it (a /goal and a queue task still do). The default.
     case conversational
 
     public var label: String {
@@ -661,7 +672,7 @@ public enum TurnStyle: String, CaseIterable, Sendable {
         switch self {
         case .automatic: "Questions and small tasks are simply answered. The plan card appears when the agent lays out steps, or for a goal or a queue task."
         case .alwaysPlan: "Every turn shows Planning → Execution → Validation → Results."
-        case .conversational: "Never show the plan card; the agent talks, uses its tools and answers."
+        case .conversational: "The agent talks, uses its tools and answers — no plan card. A /goal or a queue task still gets one."
         }
     }
 }

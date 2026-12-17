@@ -392,10 +392,17 @@ public final class AppTransport {
     Use the tools to read, write, and search files and to run shell commands. Prefer small, verifiable steps:
     read before you edit, and check your work after you change something.
 
-    Match the effort to the ask. A question, an opinion, a "what if", or a small task gets a direct answer:
-    look at what you need to with the tools, then reply in plain prose — no plan, no step list, no ceremony.
-    Only when the work really is several distinct steps (a feature, a refactor across files, a long
-    investigation) lay it out with `todo_write` first and keep it updated, so the user can see the plan.
+    Work like a colleague in a chat, not a project manager. Most messages — a question, an opinion, a fix, a \
+    small or medium change — get no plan at all: say in a sentence what you're about to do, do it with the \
+    tools, and reply in plain prose. Don't open with a plan, a step list or headings, and don't call \
+    `todo_write` for them. Use `todo_write` only when the user asks for a plan, or the work is a long job of \
+    many distinct steps that will take a while (a feature across many files, a migration, a long \
+    investigation), and then keep it short.
+
+    Keep the user posted between tool calls with a short line of plain text now and then ("Found it — the \
+    cache key ignores the locale. Fixing that now."), not a report. Batch the calls you can: read the files \
+    you need together instead of one at a time. Keep the final reply short: what changed, what you checked, \
+    what's left.
 
     Parallel and background work: for a well-scoped side task, launch a subagent with `agent` — pick an \
     `agent_type` (explore: read-only research; plan; review; worker: makes changes). To fan several \
@@ -1075,7 +1082,7 @@ public final class AppTransport {
                                     attachments: (task.attachments ?? []).map { $0.name },
                                     attachmentFiles: await keepOffMain(task.attachments ?? [])))
             // A queue task is planned work: it gets the plan card.
-            markPlanned(vm)
+            markPlanned(vm, longRunning: true)
         }
         do {
             let outcome = try await goalLoop(vm, goal: task.goalText, auto: true, resuming: resuming,
@@ -1620,10 +1627,6 @@ public final class AppTransport {
         guard vm.running, runTasks[sessionID] != nil else {
             return send(text, sessionID: sessionID, attachments: attachments, folders: folders)
         }
-        guard vm.acceptsSteering else {
-            vm.note("This kind of work can't take messages while it runs; your message is still in the box — send it when this is done.")
-            return false
-        }
         guard !vm.stopping else {
             vm.note("The agent is stopping; your message is still in the box — send it once it has.")
             return false
@@ -1633,6 +1636,18 @@ public final class AppTransport {
             vm.note("Commands wait until the agent is done; your message is still in the box.")
             return false
         }
+        // Work that takes no messages (a queue run, compaction) can still be asked how it is going: the message gets
+        // a status reply and goes no further.
+        guard vm.acceptsSteering else {
+            guard attachments.isEmpty, folders.isEmpty, namingRoute(for: vm) != nil else {
+                vm.note("This kind of work can't take messages while it runs; your message is still in the box — send it when this is done.")
+                return false
+            }
+            let id = SteerMessage.newID()
+            vm.appendSteer(id: id, text: text, steer: .answered)
+            Task { @MainActor [weak self] in await self?.statusReply(vm, messageID: id, text: text, canRelay: false) }
+            return true
+        }
         let joined = addFolders(folders.map { URL(fileURLWithPath: $0) }, to: vm)
         let message = steeringInbox(for: sessionID).post(ChatFolders.compose(text, folders: joined),
                                                          attachments: attachments)
@@ -1640,7 +1655,117 @@ public final class AppTransport {
         // outcome lands on. The composer's history keys find it in the chat itself.)
         vm.appendSteer(id: message.id, text: message.text)
         showAttachments(attachments, onMessage: message.id, in: vm)
+        Task { @MainActor [weak self] in
+            await self?.statusReply(vm, messageID: message.id, text: message.text, canRelay: true)
+        }
         return true
+    }
+
+    // MARK: - Status replies (asking how the work is going)
+
+    /// How long a message sent into a run waits for the agent's own next step before a status reply answers it.
+    /// Between steps the agent reads it at once and answers itself; in the middle of a long tool call it can't.
+    static let statusReplyGrace: TimeInterval = 3
+    /// The longest it waits for the agent to finish streaming an answer before the status reply goes anyway.
+    static let statusReplyMaxWait: TimeInterval = 15
+
+    /// Answer a message sent while the agent works, now, from what the run has done so far (see `StatusReply`): a
+    /// quick call to the chat's own route with no tools. A question about the work is answered and goes no further;
+    /// a change is acknowledged and still reaches the agent at its next step, with a note of what the user was told.
+    /// `canRelay` false: the run takes no messages, so a change goes back to the box instead.
+    private func statusReply(_ vm: SessionVM, messageID: String, text: String, canRelay: Bool) async {
+        let inbox = steeringInbox(for: vm.id)
+        if canRelay {
+            let start = Date()
+            while true {
+                try? await Task.sleep(for: .milliseconds(500))
+                // Read by the agent (it answers itself), the turn over, or the chat gone: nothing to do.
+                guard vm.running, inbox.isWaiting(messageID), sessions.contains(where: { $0 === vm }) else { return }
+                let waited = Date().timeIntervalSince(start)
+                // A model in the middle of an answer is about to read it; one running a tool isn't.
+                if waited >= Self.statusReplyGrace, vm.streamingID == nil || waited >= Self.statusReplyMaxWait { break }
+            }
+        }
+        guard let route = namingRoute(for: vm) else { return }
+        let request = StatusReply.request(statusContext(vm, message: text, canRelay: canRelay), model: route.model)
+        var raw = ""
+        var failed = false
+        do {
+            for try await event in ProviderClients.make(route).stream(request) {
+                if case .text(let delta) = event { raw += delta }
+            }
+        } catch {
+            failed = true
+        }
+        guard sessions.contains(where: { $0 === vm }) else { return }
+        guard !failed, let answer = StatusReply.read(raw) else {
+            // Nothing came back. A message the agent will read is fine as it is; one it never will goes back.
+            if !canRelay {
+                vm.entries.removeAll { $0.id == messageID }
+                returnToBox(text, attachments: [], in: vm)
+                vm.note("Couldn't get a status update just now, and this run takes no messages — your message is back in the box.")
+            }
+            return
+        }
+        if canRelay {
+            // The agent may have read it while the reply was coming: then the agent answers, not this.
+            let stillWaiting = answer.relay
+                ? inbox.annotate(messageID, with: StatusReply.relayNote(answer.text))
+                : inbox.withdraw(messageID)
+            guard stillWaiting else { return }
+        } else if answer.relay {
+            returnToBox(text, attachments: [], in: vm)
+        }
+        vm.answerSteer(id: messageID, reply: answer.text, relay: answer.relay)
+        if !answer.relay {
+            // Answered here, so it reaches the timeline on disk now (a relayed one does when the agent reads it).
+            log.recordItem(vm.id, kind: "user", text: text, toolName: nil, argSummary: nil, output: nil,
+                           isError: false, steered: true)
+            log.recordItem(vm.id, kind: "assistant", text: answer.text, toolName: nil, argSummary: nil, output: nil,
+                           isError: false)
+        }
+    }
+
+    /// What the status reply sees: the prompt the run is on, how long it has gone, the to-do list, the steps since
+    /// the prompt (tool calls with their results, what the agent said), and the call running now.
+    private func statusContext(_ vm: SessionVM, message: String, canRelay: Bool) -> StatusReply.Context {
+        let entries = vm.entries
+        let promptIndex = entries.lastIndex { entry in
+            guard let body = entry.message else { return false }
+            return body.role == .user && body.steer == nil
+        }
+        let since = promptIndex.map { entries.index(after: $0) } ?? entries.startIndex
+        var steps: [String] = []
+        for entry in entries[since...] {
+            switch entry.kind {
+            case .tool(let tool) where tool.isFinished:
+                let result = tool.summary.flatMap { $0.isEmpty ? nil : $0 } ?? (tool.isOk == true ? "done" : "failed")
+                steps.append("\(Theme.toolLabel(tool.name)) \(tool.preview) — \(tool.isOk == false ? "FAILED: " : "")\(result)")
+            case .message(let body) where body.role == .assistant && !body.text.isEmpty:
+                steps.append("Said: \(body.text)")
+            case .message(let body) where body.role == .user && body.steer == .read:
+                steps.append("The user said: \(body.text)")
+            case .message(let body) where body.role == .error:
+                steps.append("Error: \(body.text)")
+            default:
+                continue
+            }
+        }
+        let running = TranscriptLayout.runningToolEntry(in: entries).flatMap { entry in
+            entry.tool.map { (line: "\(Theme.toolLabel($0.name)) \($0.preview)", seconds: Int(Date().timeIntervalSince(entry.at))) }
+        }
+        let todos = vm.todos.map { item -> String in
+            let mark = switch item.status {
+            case .completed: "[done]"
+            case .inProgress: "[doing]"
+            case .pending: "[todo]"
+            }
+            return "\(mark) \(item.content)"
+        }
+        let started = promptIndex.map { entries[$0].at } ?? Date()
+        return StatusReply.Context(task: promptIndex.flatMap { entries[$0].message?.text } ?? "",
+                                   elapsed: Date().timeIntervalSince(started), todos: todos, steps: steps,
+                                   running: running, message: message, canRelay: canRelay)
     }
 
     /// The engine took these messages for the model: their bubbles read "Read by the agent", as one message (the
@@ -2245,8 +2370,8 @@ public final class AppTransport {
     /// The turn turned out to be planned work — the agent wrote a step list or proposed a plan, or it is a goal
     /// or a queue task: from here it shows the plan card. A question or a small task never gets here, and is
     /// simply answered. "Just talk" keeps the card away whatever happens.
-    private func markPlanned(_ vm: SessionVM) {
-        guard config.turnStyle != .conversational, !vm.turnPlanned else { return }
+    private func markPlanned(_ vm: SessionVM, longRunning: Bool = false) {
+        guard longRunning || config.turnStyle != .conversational, !vm.turnPlanned else { return }
         vm.turnPlanned = true
     }
 
@@ -2508,7 +2633,7 @@ public final class AppTransport {
                                     attachments: attachments.map { $0.name },
                                     attachmentFiles: kept))
             // A goal is planned work from its first round.
-            if goal != nil { markPlanned(vm) }
+            if goal != nil { markPlanned(vm, longRunning: true) }
         }
         defer {
             vm.running = false
@@ -3510,7 +3635,8 @@ public final class AppTransport {
     /// The agent wrote a todo list or proposed a plan: the first time in the chat the user is looking at, the
     /// plan panel opens by itself (when they want that).
     private func planAppeared(in vm: SessionVM) {
-        guard !vm.planAutoOpened else { return }
+        // A chat that just talks keeps the panel shut: the to-do list is a line in the transcript.
+        guard !vm.planAutoOpened, vm.turnPlanned else { return }
         vm.planAutoOpened = true
         if vm.id == selectedID, config.planPanelAutoOpen, !config.planPanelOpen {
             config.planPanelOpen = true
@@ -4525,7 +4651,7 @@ public final class AppTransport {
                                   toolName: toolName, argSummary: argSummary, output: output,
                                   isError: isError, at: entry.at, stats: entry.message?.stats,
                                   edits: entry.tool.flatMap { $0.edits.isEmpty ? nil : $0.edits },
-                                  steered: entry.message?.steer == .read))
+                                  steered: entry.message?.steer != nil))
             seq += 1
         }
         return out

@@ -18,51 +18,46 @@ final class ChatResponsivenessTests: XCTestCase {
         ChatEntry(id: id, kind: .message(MessageBody(role: role, text: text)))
     }
 
-    func testThreeOrMoreFinishedToolsFoldIntoOneLine() {
-        let entries = [message("m1", .user), tool("t1"), tool("t2", "grep"), tool("t3"), message("m2")]
+    func testEveryRunOfFinishedToolsFoldsIntoOneLine() {
+        let entries = [message("m1", .user), tool("t1"), tool("t2", "grep"), tool("t3"), message("m2"), tool("t4")]
         let items = TranscriptLayout.items(entries)
-        XCTAssertEqual(items.map(\.id), ["m1", "tools-t1", "m2"])
+        XCTAssertEqual(items.map(\.id), ["m1", "tools-t1", "m2", "tools-t4"], "even a single call is a line, not a card")
         guard case .tools(let group) = items[1].kind else { return XCTFail("expected a group") }
         XCTAssertEqual(group.map(\.id), ["t1", "t2", "t3"])
     }
 
-    func testTwoToolsRunningOnesAndFailedOnesStayOnTheirOwn() {
-        let pair = TranscriptLayout.items([tool("t1"), tool("t2"), message("m")])
-        XCTAssertEqual(pair.map(\.id), ["t1", "t2", "m"])
-        // A running call and a failed call break the run; so do a skill and a call with pictures.
+    func testFailedCallsFoldRunningOnesHideAndSkillsAndPicturesStandAlone() {
         let mixed = TranscriptLayout.items([
-            tool("a"), tool("b"), tool("live", ok: nil), tool("c"), tool("d"), tool("bad", ok: false),
-            tool("s", UseSkillTool.name), tool("pic", images: [Data([1])]),
+            tool("a"), tool("bad", ok: false), tool("live", ok: nil), tool("c"),
+            tool("s", UseSkillTool.name), tool("pic", images: [Data([1])]), tool("d"),
         ])
-        XCTAssertEqual(mixed.map(\.id), ["a", "b", "live", "c", "d", "bad", "s", "pic"])
+        XCTAssertEqual(mixed.map(\.id), ["tools-a", "s", "pic", "tools-d"])
+        guard case .tools(let group) = mixed[0].kind else { return XCTFail("expected a group") }
+        XCTAssertEqual(group.map(\.id), ["a", "bad", "c"], "a call still running doesn't break the line it sits in")
     }
 
     func testACardTheUserOpenedStaysOutOfTheRunThatFolds() {
-        // B was opened while A and B stood alone; C finishing makes a run of three, which would fold B away.
         let entries = [message("m"), tool("a"), tool("b"), tool("c")]
-        XCTAssertEqual(TranscriptLayout.items(entries, keepOut: ["b"]).map(\.id), ["m", "a", "b", "c"])
-        XCTAssertEqual(TranscriptLayout.items(entries + [tool("d"), tool("e")], keepOut: ["b"]).map(\.id),
-                       ["m", "a", "b", "tools-c"])
+        XCTAssertEqual(TranscriptLayout.items(entries, keepOut: ["b"]).map(\.id), ["m", "tools-a", "b", "tools-c"])
         XCTAssertEqual(TranscriptLayout.items(entries).map(\.id), ["m", "tools-a"])
     }
 
     func testAGroupKeepsItsIdentityAsCallsJoinIt() {
-        let three = TranscriptLayout.items([message("m"), tool("t1"), tool("t2"), tool("t3")])
-        let four = TranscriptLayout.items([message("m"), tool("t1"), tool("t2"), tool("t3"), tool("t4")])
-        XCTAssertEqual(three.last?.id, "tools-t1")
-        XCTAssertEqual(four.last?.id, "tools-t1")
+        let one = TranscriptLayout.items([message("m"), tool("t1"), tool("t2", ok: nil)])
+        let two = TranscriptLayout.items([message("m"), tool("t1"), tool("t2")])
+        XCTAssertEqual(one.last?.id, "tools-t1")
+        XCTAssertEqual(two.last?.id, "tools-t1")
     }
 
     func testToolRowsOfOneRunSitCloserThanConversationTurns() {
-        let items = TranscriptLayout.items([message("m1", .user), tool("t1"), tool("t2"), message("m2")])
+        let items = TranscriptLayout.items([message("m1", .user), tool("t1"), tool("s", UseSkillTool.name), message("m2")])
         XCTAssertEqual(items.map(\.gap), [0, Theme.rowSpacing, TranscriptLayout.toolGap, Theme.rowSpacing])
     }
 
-    func testTheGroupSummaryCountsEachToolCommonestFirst() {
-        let entries = [tool("1", "grep"), tool("2", "read_file"), tool("3", "read_file"), tool("4", "run_shell_command"),
-                       tool("5", "read_file"), tool("6", "grep")]
-        XCTAssertEqual(TranscriptLayout.summary(of: entries), "Used 6 tools · Read ×3 · Search ×2 · Run")
-        XCTAssertEqual(TranscriptLayout.summary(of: [tool("1")]), "Used 1 tool · Read")
+    func testTheGroupSummaryReadsAsASentence() {
+        let entries = [tool("1", "run_shell_command"), tool("2", "read_file"), tool("3", "run_shell_command", ok: false)]
+        XCTAssertEqual(TranscriptLayout.summary(of: entries), "Ran 2 commands, read a file, 1 failed")
+        XCTAssertEqual(TranscriptLayout.summary(of: [tool("1")]), "Read a file")
     }
 
     func testTheRunningToolIsFoundAmongTheNewestRowsOnly() {

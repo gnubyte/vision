@@ -39,6 +39,18 @@ public final class SteeringInbox: @unchecked Sendable {
 
     public init() {}
 
+    /// For the extensions in other files (`StatusReply`): the lock, and the list it guards (read and written only
+    /// inside `withLock`).
+    func withLock<T>(_ body: () -> T) -> T {
+        lock.lock(); defer { lock.unlock() }
+        return body()
+    }
+
+    var waitingMessages: [SteerMessage] {
+        get { waiting }
+        set { waiting = newValue }
+    }
+
     /// Called (on the engine's task) for each message the model is about to read.
     public func onDelivered(_ handler: (@Sendable (SteerMessage) -> Void)?) {
         lock.lock(); defer { lock.unlock() }
