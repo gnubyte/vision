@@ -9,6 +9,16 @@ prompt on first launch — right-click the app and choose **Open**, or run:
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.23.1 — a steady chat while the agent works
+
+- **No more jitter as the chat moves down.** A reply's time and read-aloud
+  button float over its corner when you point at it, instead of adding a line
+  and pushing everything below it down. The "Working…" line stays put for the
+  whole run and says "Writing…" while a reply comes in, rather than vanishing
+  and coming back. The thinking preview keeps its three lines from the start.
+- **The plan card is back to Automatic by default.** Questions and small tasks
+  are simply answered, and the plan card appears when the agent lays out steps.
+
 ## What's new in 0.23.0 — chats that read like a conversation, "how's it going?" mid-run, fifteen themes, and steadier long runs
 
 **Chats**

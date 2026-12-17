@@ -15,8 +15,8 @@ options:
   generateEmptyDirectories: true
 settings:
   base:
-    MARKETING_VERSION: "0.23.0"
-    CURRENT_PROJECT_VERSION: "24"
+    MARKETING_VERSION: "0.23.1"
+    CURRENT_PROJECT_VERSION: "25"
     # XcodeGen's header-copy step for the static library writes outside the script sandbox.
     ENABLE_USER_SCRIPT_SANDBOXING: NO
 targets:
