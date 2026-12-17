@@ -9,6 +9,52 @@ prompt on first launch — right-click the app and choose **Open**, or run:
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.23.0 — chats that read like a conversation, "how's it going?" mid-run, fifteen themes, and steadier long runs
+
+**Chats**
+
+- **A conversation, not a ceremony.** A question or a small task is just
+  answered. The plan card shows up only when the agent lays out real steps, or
+  for a goal or a queue task.
+- **Quieter tool calls.** Finished calls fold into one grey line, like "Ran 2
+  commands, edited 3 files ›". Click it to see each call, and open a call to see
+  its output. The to-do list is a single line too.
+- **Less clutter.** A message's footer shows when you hover over it, and the
+  thinking line shows how long the run has gone.
+
+**Ask how it's going**
+
+- **The message box stays open while the agent works.** Ask "how's it going?"
+  and a short answer appears right under your question, from what the run has
+  done so far. The agent keeps working below it.
+- **Changes still reach the agent.** A message that changes the work goes to the
+  agent at its next step, as before.
+
+**Themes**
+
+- **Fifteen colour themes**, from calm to unhinged: Vision, Paper, Graphite,
+  Fjord, Dune, Evergreen, Abyss, Nightshade, Mint Soda, Ember, Bubblegum,
+  Neon Sunset, Phosphor, Acid and Vapor.
+- **Settings › Themes** shows each one with a preview.
+- **Color Theme… (⌃⌘T)** opens a quick picker. The arrow keys preview a theme,
+  Return keeps it and Esc goes back.
+- Code stays monospaced in every theme.
+
+**Long runs hold up**
+
+- **Twenty chats at once.** Model requests share their connections and rate
+  limits. A stalled reply is noticed, and a per-minute limit is no longer taken
+  for a used-up quota.
+- **Long chats stay quick.** A chat opens at its latest page and loads earlier
+  messages as you scroll up, keeping your place. Chat logs write in the
+  background, and long output is stored once.
+- **Stop means stop.** Stop and the tool watchdog end a tool call even when the
+  tool ignores them. Force Stop is there for the stubborn ones. Stop no longer
+  kills git part-way through a rebase, merge or commit.
+- **Fewer leaks and stuck threads.** Helper programs, terminals and the local API
+  server let go of what they hold when they finish. Messages you sent to a busy
+  agent are kept across a quit, and a quit asks first while work is running.
+
 ## What's new in 0.22.1 — DeepSeek, up-to-date plans, ElevenLabs and Meshy, chats that name themselves
 
 **Model providers**
