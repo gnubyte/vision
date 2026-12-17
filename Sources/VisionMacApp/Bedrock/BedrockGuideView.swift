@@ -249,7 +249,7 @@ struct SignInPage: View {
             if !guide.signInLog.isEmpty {
                 DisclosureGroup("What the AWS CLI said") {
                     Text(guide.signInLog)
-                        .font(Theme.mono(11))
+                        .font(Theme.mono(11)).fontDesign(.monospaced)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(8)
@@ -281,7 +281,7 @@ struct SignInPage: View {
                 GuideField(label: "Authorization code") {
                     HStack {
                         TextField("Paste the authorization code here", text: $guide.authorizationCode)
-                            .font(Theme.mono(12))
+                            .font(Theme.mono(12)).fontDesign(.monospaced)
                             .textFieldStyle(.roundedBorder)
                             .onSubmit { guide.submitCode() }
                         Button("Continue") { guide.submitCode() }

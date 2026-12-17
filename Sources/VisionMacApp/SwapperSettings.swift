@@ -122,7 +122,7 @@ struct SwapperBoxRow: View {
                 Text("Nothing has changed lately.").font(.caption).foregroundStyle(.secondary)
             } else {
                 ForEach(Array(box.activity.prefix(30).enumerated()), id: \.offset) { _, line in
-                    Text(line).font(Theme.mono(10)).foregroundStyle(.secondary)
+                    Text(line).font(Theme.mono(10)).fontDesign(.monospaced).foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -211,7 +211,7 @@ struct SwapperBoxRow: View {
                             Label(box.installProgressLine ?? line, systemImage: "arrow.down.circle").font(.caption)
                         }
                         if let detail = box.installJob?.lastLogLine {
-                            Text(detail).font(Theme.mono(10)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            Text(detail).font(Theme.mono(10)).fontDesign(.monospaced).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                         }
                     }
                     if let error = box.installError {
@@ -244,7 +244,7 @@ struct SwapperBoxRow: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("The Swapper uses a self-signed certificate. Trust it if this fingerprint matches the box's (`sudo openssl x509 -in /etc/spark-swapper/tls.crt -noout -fingerprint -sha256`):")
                         .font(.caption).fixedSize(horizontal: false, vertical: true)
-                    Text(fp).font(Theme.mono(10)).textSelection(.enabled)
+                    Text(fp).font(Theme.mono(10)).fontDesign(.monospaced).textSelection(.enabled)
                     Button("Trust This Certificate") { spark.trustPresentedCertificate(box) }
                         .controlSize(.small)
                 }
@@ -428,7 +428,7 @@ struct SwapperAddModelForm: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 TextField("Link", text: $link, prompt: Text("https://huggingface.co/owner/model  or  owner/model"))
-                    .font(Theme.mono(11))
+                    .font(Theme.mono(11)).fontDesign(.monospaced)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { Task { await check() } }
                 Button(working ?? "Check") { Task { await check() } }
@@ -510,14 +510,14 @@ struct SwapperLoginForm: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             TextField("Address", text: $address, prompt: Text("https://192.168.1.42:8999"))
-                .font(Theme.mono(11))
+                .font(Theme.mono(11)).fontDesign(.monospaced)
                 .textFieldStyle(.roundedBorder)
             TextField("Username", text: $user).textFieldStyle(.roundedBorder)
             SecureField("Password", text: $pass).textFieldStyle(.roundedBorder)
             if let fp = untrusted {
                 Text("The Swapper uses a self-signed certificate. Trust it if this fingerprint matches the box's (`sudo openssl x509 -in /etc/spark-swapper/tls.crt -noout -fingerprint -sha256`):")
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
-                Text(fp).font(Theme.mono(10)).textSelection(.enabled)
+                Text(fp).font(Theme.mono(10)).fontDesign(.monospaced).textSelection(.enabled)
             }
             HStack {
                 Button(working ? "Connecting…" : untrusted == nil ? "Connect" : "Trust and Connect") {

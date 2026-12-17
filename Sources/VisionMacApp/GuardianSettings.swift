@@ -395,7 +395,7 @@ struct GuardianSettings: View {
             case .message(let body):
                 return .init(kind: body.role.rawValue, text: body.text, toolName: nil, argSummary: nil,
                              output: nil, isError: false, at: entry.at, stats: body.stats,
-                             steered: body.steer == .read ? true : nil)
+                             steered: body.steer != nil ? true : nil)
             case .tool(let tool):
                 return .init(kind: "tool", text: tool.summary, toolName: tool.name, argSummary: tool.preview,
                              output: tool.output, isError: tool.isOk == false, at: entry.at,

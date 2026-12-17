@@ -253,6 +253,9 @@ struct AppCommands: Commands {
         }
 
         CommandGroup(after: .toolbar) {
+            Button("Color Theme…") { model.showThemePicker = true }
+                .keyboardShortcut("t", modifiers: [.command, .control])
+            Divider()
             Button("Chat Mode") { model.mode = .chat }
                 .keyboardShortcut("1", modifiers: .command)
             Button("Code Mode") { model.mode = .code }
@@ -321,6 +324,9 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var model = model
+        let theme = model.activeTheme
+        // Before anything below draws: the dynamic colours read it.
+        let _ = { ThemeStore.current = theme }()
 
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView()
@@ -383,6 +389,12 @@ struct RootView: View {
             }
             .toolbar { toolbar }
         }
+        // A new theme rebuilds the window's views, so every colour, the type and the text colour change at once
+        // (the colours are dynamic AppKit colours, which SwiftUI otherwise keeps until something else redraws).
+        // Sheets hang below this, so the theme picker stays open while it previews.
+        .themed(theme)
+        .id(theme.id)
+        .onChange(of: theme.id, initial: true) { ThemeStore.apply(theme) }
         .inspector(isPresented: $model.showQueuePanel) {
             QueueView()
                 .environment(model)
@@ -405,6 +417,9 @@ struct RootView: View {
         }
         .sheet(isPresented: $model.showPromptHistory) {
             PromptHistorySheet().environment(model)
+        }
+        .sheet(isPresented: $model.showThemePicker, onDismiss: { model.previewThemeID = nil }) {
+            ThemeQuickPick().environment(model)
         }
         .sheet(item: $model.worktreeRequest) { request in
             NewWorktreeSheet(request: request).environment(model)

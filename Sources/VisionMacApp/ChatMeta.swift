@@ -350,7 +350,7 @@ private struct FileDiffView: View {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                                 Text(line.isEmpty ? " " : line)
-                                    .font(Theme.mono(11))
+                                    .font(Theme.mono(11)).fontDesign(.monospaced)
                                     .foregroundStyle(ChangedFileDiff.tint(line))
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .background(ChangedFileDiff.tint(line).opacity(line.hasPrefix("+") || line.hasPrefix("-") ? 0.08 : 0))

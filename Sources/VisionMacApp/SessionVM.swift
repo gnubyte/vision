@@ -6,8 +6,8 @@ import VisionHarnessCore
 public struct MessageBody: Hashable, Sendable {
     public enum Role: String, Hashable, Sendable { case user, assistant, notice, error }
     /// A message sent into a turn that was already running (see `SteeringInbox`): waiting for the agent's next
-    /// step, then read.
-    public enum Steer: String, Hashable, Sendable { case waiting, read }
+    /// step, then read — or answered on the spot by a status reply (`StatusReply`) and never sent to the agent.
+    public enum Steer: String, Hashable, Sendable { case waiting, read, answered }
     public var role: Role
     public var text: String
     /// Set on a user message sent while the agent worked; nil on every other message.
@@ -512,8 +512,9 @@ public final class SessionVM: Identifiable {
     // MARK: Messages sent while the agent works
 
     /// A message sent into the running turn: the user's bubble, marked as waiting for the agent's next step.
-    public func appendSteer(id: String, text: String, at: Date = .now) {
-        entries.append(ChatEntry(id: id, at: at, kind: .message(.init(role: .user, text: text, steer: .waiting))))
+    /// `steer: .answered` for a message only a status reply will answer (the run takes no messages).
+    public func appendSteer(id: String, text: String, steer: MessageBody.Steer = .waiting, at: Date = .now) {
+        entries.append(ChatEntry(id: id, at: at, kind: .message(.init(role: .user, text: text, steer: steer))))
         updatedAt = .now
         recountSteers()
     }
@@ -559,6 +560,25 @@ public final class SessionVM: Identifiable {
 
     /// Messages read as one (`markSteersRead`): each one's id to the bubble that holds it now.
     @ObservationIgnored private var steersMerged: [String: String] = [:]
+
+    /// A status reply came back for a message sent while the agent worked: it goes right under the message. When
+    /// it answered the message in full (`relay == false`) the message is done — it no longer waits for the agent.
+    /// Returns the reply's id, or nil when the message is gone.
+    @discardableResult
+    public func answerSteer(id: String, reply: String, relay: Bool, at: Date = .now) -> String? {
+        let target = steersMerged[id] ?? id
+        guard let index = entries.firstIndex(where: { $0.id == target }),
+              case .message(var body) = entries[index].kind else { return nil }
+        if !relay, body.steer == .waiting {
+            body.steer = .answered
+            entries[index].kind = .message(body)
+        }
+        let answer = ChatEntry(at: at, kind: .message(.init(role: .assistant, text: reply)))
+        entries.insert(answer, at: index + 1)
+        updatedAt = .now
+        recountSteers()
+        return answer.id
+    }
 
     /// Take away the bubbles of messages that never reached the agent (they are sent again, or back in the box).
     public func removeSteers(ids: Set<String>) {

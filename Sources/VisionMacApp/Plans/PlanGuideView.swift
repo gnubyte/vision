@@ -153,7 +153,7 @@ struct PlanPastePage: View {
             GuideField(label: "API key", hint: guide.plan?.keyHint) {
                 SecureField("Paste the key here", text: $guide.key)
                     .textFieldStyle(.roundedBorder)
-                    .font(Theme.mono(12))
+                    .font(Theme.mono(12)).fontDesign(.monospaced)
             }
             if let problem = guide.keyProblem {
                 GuideNote(.warning, problem)

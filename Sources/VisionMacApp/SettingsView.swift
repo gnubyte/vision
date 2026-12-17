@@ -15,6 +15,9 @@ struct SettingsView: View {
             GeneralSettings()
                 .tabItem { Label("General", systemImage: "gearshape") }
                 .tag(SettingsTab.general)
+            ThemeSettings()
+                .tabItem { Label("Themes", systemImage: "paintpalette") }
+                .tag(SettingsTab.themes)
             ProviderSettings()
                 .tabItem { Label("AI Models", systemImage: "cpu") }
                 .tag(SettingsTab.models)
@@ -347,7 +350,7 @@ struct ProviderEditor: View {
                     .disabled(draft.kind == .bedrock)
                     TextField("Name", text: $draft.name)
                     TextField("Base URL", text: $draft.baseURL)
-                        .font(Theme.mono(11))
+                        .font(Theme.mono(11)).fontDesign(.monospaced)
                         .disabled(draft.kind == .bedrock)
                     if draft.kind == .bedrock {
                         Text("Bedrock's endpoint for the Region. To change the Region, model or AWS sign-in, use Change… on the Models page.")
@@ -364,7 +367,7 @@ struct ProviderEditor: View {
                 }
                 Section("Model") {
                     TextField("Model", text: $draft.model)
-                        .font(Theme.mono(11))
+                        .font(Theme.mono(11)).fontDesign(.monospaced)
                     if !models.isEmpty {
                         Picker("Discovered", selection: $draft.model) {
                             ForEach(models, id: \.self) { Text($0).tag($0) }
@@ -409,9 +412,9 @@ struct ProviderEditor: View {
                     ForEach($headerRows) { $row in
                         HStack(spacing: 8) {
                             TextField("name", text: $row.key)
-                                .font(Theme.mono(11))
+                                .font(Theme.mono(11)).fontDesign(.monospaced)
                             TextField("value", text: $row.value)
-                                .font(Theme.mono(11))
+                                .font(Theme.mono(11)).fontDesign(.monospaced)
                         }
                     }
                     .onDelete { headerRows.remove(atOffsets: $0) }
@@ -489,7 +492,7 @@ struct ProviderEditor: View {
             if let pin = draft.pinnedCertificate {
                 LabeledContent("Trusted (SHA-256)") {
                     HStack(alignment: .top) {
-                        Text(pin).font(Theme.mono(10)).textSelection(.enabled)
+                        Text(pin).font(Theme.mono(10)).fontDesign(.monospaced).textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                         Button("Forget") { draft.pinnedCertificate = nil }
                     }
@@ -499,7 +502,7 @@ struct ProviderEditor: View {
             } else if let fingerprint = untrusted {
                 Text("The server showed a certificate your Mac doesn't trust. Trust it only if this fingerprint matches the server's own:")
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
-                Text(fingerprint).font(Theme.mono(10)).textSelection(.enabled)
+                Text(fingerprint).font(Theme.mono(10)).fontDesign(.monospaced).textSelection(.enabled)
                 Button("Trust This Certificate") {
                     draft.pinnedCertificate = fingerprint
                     untrusted = nil
@@ -641,7 +644,7 @@ private struct PluginSettings: View {
                                 HStack(spacing: 5) {
                                     Image(systemName: "wrench.and.screwdriver")
                                         .font(.system(size: 9)).foregroundStyle(.tertiary)
-                                    Text(tool.name).font(Theme.mono(10))
+                                    Text(tool.name).font(Theme.mono(10)).fontDesign(.monospaced)
                                     Text(tool.description)
                                         .font(.caption2).foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -724,7 +727,7 @@ private struct EditorSettings: View {
                 }
                 LabeledContent("Shell") {
                     TextField(PTY.defaultShell, text: $config.terminalShell)
-                        .font(Theme.mono(11))
+                        .font(Theme.mono(11)).fontDesign(.monospaced)
                 }
                 Text("Leave the shell blank to use your login shell (\(PTY.defaultShell)). New terminals pick this up.")
                     .font(.caption).foregroundStyle(.secondary)

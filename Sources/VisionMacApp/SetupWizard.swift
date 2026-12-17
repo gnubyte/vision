@@ -377,7 +377,7 @@ struct SetupWizard: View {
                     Text("URL").frame(width: 70, alignment: .trailing)
                         .foregroundStyle(.secondary)
                     Text(baseURL)
-                        .font(Theme.mono(11))
+                        .font(Theme.mono(11)).fontDesign(.monospaced)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                 }
@@ -505,7 +505,7 @@ struct SetupWizard: View {
                     .fixedSize(horizontal: false, vertical: true)
                 TextField("model id", text: $modelID)
                     .textFieldStyle(.roundedBorder)
-                    .font(Theme.mono(12))
+                    .font(Theme.mono(12)).fontDesign(.monospaced)
             } else {
                 Text("These are the models \(baseURL) reports.")
                     .font(.callout).foregroundStyle(.secondary)
@@ -521,7 +521,7 @@ struct SetupWizard: View {
                                 HStack {
                                     Image(systemName: modelID == candidate ? "largecircle.fill.circle" : "circle")
                                         .foregroundStyle(modelID == candidate ? Color.accentColor : .secondary)
-                                    Text(candidate).font(Theme.mono(12))
+                                    Text(candidate).font(Theme.mono(12)).fontDesign(.monospaced)
                                     Spacer()
                                     if toolCapable.contains(candidate) {
                                         Text("tools")
@@ -543,7 +543,7 @@ struct SetupWizard: View {
 
                 TextField("or type a model id", text: $modelID)
                     .textFieldStyle(.roundedBorder)
-                    .font(Theme.mono(12))
+                    .font(Theme.mono(12)).fontDesign(.monospaced)
             }
 
             Card {
@@ -742,11 +742,11 @@ struct SetupWizard: View {
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
                     GridRow {
                         Text("Server").foregroundStyle(.secondary)
-                        Text(baseURL).font(Theme.mono(11)).textSelection(.enabled)
+                        Text(baseURL).font(Theme.mono(11)).fontDesign(.monospaced).textSelection(.enabled)
                     }
                     GridRow {
                         Text("Model").foregroundStyle(.secondary)
-                        Text(modelID.isEmpty ? "—" : modelID).font(Theme.mono(11))
+                        Text(modelID.isEmpty ? "—" : modelID).font(Theme.mono(11)).fontDesign(.monospaced)
                     }
                     GridRow {
                         Text("Permissions").foregroundStyle(.secondary)
