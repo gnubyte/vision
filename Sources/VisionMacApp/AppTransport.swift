@@ -15,8 +15,13 @@ public final class AppTransport {
     public private(set) var sessions: [SessionVM] = []
     public var selectedID: String? {
         // Moving to another chat writes what the one left behind still had waiting.
-        didSet { if let oldValue, oldValue != selectedID { log.flush(oldValue) } }
+        didSet {
+            if let oldValue, oldValue != selectedID { log.flush(oldValue) }
+            if oldValue != selectedID, selectedID != nil { onSelectionChanged?() }
+        }
     }
+    /// Told when another chat is selected, however it was (the app moves to the mode whose screen draws it).
+    @ObservationIgnored public var onSelectionChanged: (() -> Void)?
     public var banner: String? {
         // A banner about something else is no longer about the AWS sign-in.
         didSet { awsSignInProfile = nil }

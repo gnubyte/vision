@@ -15,6 +15,27 @@ enum WorkspaceMode: String, CaseIterable, Identifiable {
         case .automations: "Automations"
         }
     }
+    /// The mode to move to so `isAgent`'s chat shows, or nil when this one shows it. Agent threads live in Agent
+    /// mode. Every other chat shows in Chat or Code mode (either one draws it), and from Agent or Automations mode it
+    /// opens in its own: Code mode for a chat kept with the code chats (`inCode`), Chat mode otherwise.
+    func modeShowing(isAgent: Bool, inCode: Bool) -> WorkspaceMode? {
+        switch self {
+        case .agent: isAgent ? nil : (inCode ? .code : .chat)
+        case .chat, .code: isAgent ? .agent : nil
+        case .automations: isAgent ? .agent : (inCode ? .code : .chat)
+        }
+    }
+
+    /// Whether this mode's screen can't draw `isAgent`'s chat at all: Agent mode shows only Agent threads, Chat mode
+    /// none of them. (Code mode draws any chat; Automations shows its own screen whatever is selected.)
+    func cannotShow(isAgent: Bool) -> Bool {
+        switch self {
+        case .agent: !isAgent
+        case .chat: isAgent
+        case .code, .automations: false
+        }
+    }
+
     var icon: String {
         switch self {
         case .chat: "bubble.left.and.bubble.right"
@@ -65,6 +86,9 @@ final class AppModel {
     /// comes back to the same conversation.
     @ObservationIgnored private var lastChatID: String?
     @ObservationIgnored private var lastAgentID: String?
+    /// Set while the mode changes on the way to a particular chat: the mode change then picks no chat of its own
+    /// (the last one of that side, or a new Agent thread) on the way to the one asked for.
+    @ObservationIgnored private var openingChosenChat = false
     /// Showing the browsable archive of old chats.
     var showArchive = false
     /// Asking for the name of a new worktree chat, in this project.
@@ -282,6 +306,12 @@ final class AppModel {
 
         if mode == .agent { enterAgentMode() }
         refreshGuardianIfStale()
+        // A chat selected some other way (the queue following its task, a chat restored from the archive) that this
+        // mode's screen can't draw: on to the mode that does, once the change is complete (a new Agent thread is
+        // selected a moment before it is marked one).
+        transport.onSelectionChanged = { [weak self] in
+            Task { @MainActor in self?.followSelectionIntoItsMode() }
+        }
     }
 
     private func refreshFleetRoutes() {
@@ -601,6 +631,12 @@ final class AppModel {
     // MARK: - Sessions
 
     func select(_ id: String?) {
+        // A chat this mode doesn't show (an Agent thread from Chat mode, a chat from Agent or Automations mode):
+        // the mode that does comes first, so the chat opens there and nothing else is opened on the way.
+        if let id, let session = transport.sessions.first(where: { $0.id == id }),
+           let target = mode.modeShowing(isAgent: session.isAgent, inCode: session.historyBucket == .code) {
+            moveMode(to: target)
+        }
         transport.selectedID = id
         if let session = transport.selected {
             // A long chat's timeline loads off the main thread and arrives when ready; chats opened long ago let
@@ -615,6 +651,8 @@ final class AppModel {
             if !session.isAgent, let cwd = session.cwd, cwd != project?.path {
                 openProject(URL(fileURLWithPath: cwd), activateSession: false, remember: session.worktree == nil)
             }
+            // Code mode reached on the way here shows the project's files (its own catch-up was skipped).
+            if mode == .code, let project, code.root != project { code.open(root: project) }
             if session.worktree != nil {
                 Task { await transport.refreshWorktreeStatus(session) }
             }
@@ -697,13 +735,21 @@ final class AppModel {
 
     private func modeChanged(from old: WorkspaceMode) {
         guard old != mode else { return }
+        if mode == .agent {
+            lastChatID = transport.selected.flatMap { $0.isAgent ? nil : $0.id } ?? lastChatID
+            refreshGuardianIfStale()
+        } else if old == .agent {
+            lastAgentID = transport.selected.flatMap { $0.isAgent ? $0.id : nil } ?? lastAgentID
+        }
+        // On the way to a particular chat, that chat is selected next: no stop at another one first. Stopping there
+        // read it in, counted it as opened (which could let the chat asked for go from memory, to be read from disk
+        // again) and, in Agent mode with no thread yet, made an empty one.
+        guard !openingChosenChat else { return }
         // Code mode shows the project's files: catch up with a project opened while it wasn't on screen.
         if mode == .code, let project, code.root != project { code.open(root: project) }
         if mode == .agent {
-            lastChatID = transport.selected.flatMap { $0.isAgent ? nil : $0.id } ?? lastChatID
             enterAgentMode()
         } else if old == .agent {
-            lastAgentID = transport.selected.flatMap { $0.isAgent ? $0.id : nil } ?? lastAgentID
             let chats = transport.sessions.filter { !$0.isAgent }
             select(chats.first { $0.id == lastChatID }?.id ?? chats.first?.id)
         }
@@ -717,6 +763,30 @@ final class AppModel {
             newAgentThread()
         }
         refreshGuardianIfStale()
+    }
+
+    /// Changes the mode on the way to a chat that is selected right after, without the mode picking one of its own.
+    private func moveMode(to target: WorkspaceMode) {
+        guard mode != target else { return }
+        openingChosenChat = true
+        defer { openingChosenChat = false }
+        mode = target
+    }
+
+    /// Opens `id` in `target` mode: one step, so nothing else is opened on the way.
+    func open(_ id: String, in target: WorkspaceMode) {
+        moveMode(to: target)
+        select(id)
+    }
+
+    /// The selected chat can't be drawn by this mode's screen: on to the mode that draws it.
+    private func followSelectionIntoItsMode() {
+        guard let session = transport.selected, mode.cannotShow(isAgent: session.isAgent),
+              let target = mode.modeShowing(isAgent: session.isAgent, inCode: session.historyBucket == .code)
+        else { return }
+        moveMode(to: target)
+        // The mode's screen may need the project the chat works in (select does the rest of opening it).
+        if mode == .code, let project, code.root != project { code.open(root: project) }
     }
 
     @discardableResult
@@ -806,8 +876,7 @@ final class AppModel {
 
     /// Jump to a chat by id (used by the queue's "Open chat").
     func openSession(_ id: String) {
-        mode = .chat
-        select(id)
+        reveal(sessionID: id)
     }
 
     var anythingRunning: Bool { transport.anythingRunning }

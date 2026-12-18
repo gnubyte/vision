@@ -55,6 +55,9 @@ enum Snapshot {
         case themes = "settings-themes"
         /// The VS Code-style theme picker (⌃⌘T), previewing a theme on the chat behind it.
         case themePicker = "theme-picker"
+        /// Agent mode, then Code mode, then the main chat opened from outside them (as the Active Agents list does):
+        /// it opens in its own mode, at its last row.
+        case modeHop = "mode-hop"
     }
 
     /// The rows the `chat-steering` scene added to the main chat, from this index on (taken away again after).
@@ -349,6 +352,16 @@ enum Snapshot {
             model.config.planPanelOpen = false
             let fresh = model.newChat()
             model.select(fresh.id)
+        case .modeHop:
+            model.config.planPanelOpen = false
+            model.mode = .agent
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            model.mode = .code
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            model.reveal(sessionID: chatID)
+            if liveChatID == nil, let vm = model.transport.sessions.first(where: { $0.id == chatID }) {
+                SnapshotSeed.restoreLiveState(of: vm)
+            }
         case .codeNarrow:
             model.config.planPanelOpen = false
             model.config.editorPane = .whenFileOpen
@@ -516,6 +529,7 @@ enum Snapshot {
             model.showThemePicker = false
             model.previewThemeID = nil
         case .newChat: break
+        case .modeHop: model.mode = .chat
         case .codeNarrow:
             model.mode = .chat
             window.setContentSize(windowSize)

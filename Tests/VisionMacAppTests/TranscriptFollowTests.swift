@@ -303,6 +303,62 @@ final class TranscriptFollowTests: XCTestCase {
         return (rows, scroll, try XCTUnwrap(scroll.driver.scrollView), window)
     }
 
+    /// Content that shrinks under someone a little way up from the end (a reply re-laid out shorter, a card
+    /// folding, rows let go) never leaves the view past the end of the chat with blank space under its last line.
+    func testShrinkingUnderAReaderNearTheEndNeverShowsPastTheEnd() throws {
+        let (rows, scroll, scrollView, window) = try hosted(300)
+        defer { window.close() }
+        let driver = scroll.driver
+        let doc = try XCTUnwrap(scrollView.documentView)
+        // Up 200 points from the end, by the person: following stops.
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
+        let end = try XCTUnwrap(driver.position())
+        var origin = scrollView.contentView.bounds.origin
+        origin.y += doc.isFlipped ? -200 : 200
+        scrollView.contentView.scroll(to: origin)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: scrollView)
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
+        spin()
+        XCTAssertFalse(scroll.following)
+        XCTAssertEqual(try XCTUnwrap(driver.position()).distanceFromBottom, end.distanceFromBottom + 200, accuracy: 1)
+
+        // 40 rows (800 points) go from the end: more than the 200 the reader was above it.
+        rows.count = 260
+        spin()
+        let after = try XCTUnwrap(driver.position())
+        XCTAssertGreaterThan(after.distanceFromBottom, -1, "never past the end of the content")
+        let clip = scrollView.contentView.bounds
+        let visibleBottom = doc.isFlipped ? clip.maxY : clip.minY
+        let contentBottom = doc.isFlipped ? doc.frame.maxY : doc.frame.minY
+        XCTAssertLessThanOrEqual(doc.isFlipped ? visibleBottom - contentBottom : contentBottom - visibleBottom, 1,
+                                 "no blank space under the last row")
+    }
+
+    /// Another chat shown, its rows read from disk a moment later (uneven, so the stack's guesses miss): it opens at
+    /// its last row, not somewhere past it or above it.
+    func testAChatWhoseRowsArriveAfterTheSwitchOpensAtItsLastRow() throws {
+        let (rows, scroll, scrollView, window) = try hosted(40, uneven: true)
+        defer { window.close() }
+        let driver = scroll.driver
+        // The switch: the old rows go, the new chat's arrive on a later turn.
+        rows.count = 0
+        scroll.chatSwitched()
+        spin(0.05)
+        rows.count = 600
+        scroll.rowsChanged()
+        spin(0.05)
+        scroll.chatSwitched()   // `loaded` turning true
+        spin(0.8)
+        let doc = try XCTUnwrap(scrollView.documentView)
+        let at = try XCTUnwrap(driver.position())
+        XCTAssertLessThan(abs(at.distanceFromBottom), 1, "at the end")
+        let clip = scrollView.contentView.bounds
+        let gap = doc.isFlipped ? clip.maxY - doc.frame.maxY : doc.frame.minY - clip.minY
+        XCTAssertLessThanOrEqual(gap, 1, "no blank space under the last row")
+        XCTAssertTrue(scroll.following)
+    }
+
     func testAScrollWithNoScrollEventsBehindItStillBreaksAwayAndComesBack() throws {
         let (rows, scroll, scrollView, window) = try hosted(300)
         defer { window.close() }

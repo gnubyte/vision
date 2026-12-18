@@ -174,8 +174,8 @@ extension AppModel {
         case .code: .code
         case .chat: .chat
         }
-        if mode != target { mode = target }
-        select(session.id)
+        // One step: the mode doesn't stop at a chat of its own on the way.
+        open(session.id, in: target)
     }
 
     /// Stop an active agent, the way its own controls would.
