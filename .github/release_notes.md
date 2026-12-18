@@ -9,6 +9,17 @@ prompt on first launch — right-click the app and choose **Open**, or run:
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.23.2 — chats open straight away from any mode
+
+- **A chat from another mode opens in one step.** Opening a chat from Active
+  Agents, the queue's "Open chat" or the archive takes you straight to the mode
+  it belongs to. Before, Vision first opened another chat from that mode, which
+  could push the one you wanted out of memory so it had to load again from disk.
+  Going to Agent mode this way also no longer leaves an empty "Agent" thread.
+- **No more blank screens after a mode switch.** An agent thread opened from
+  Chat mode, or a chat opened from Agent mode, now moves to the mode that can
+  show it instead of showing an empty "Vision" or "Agent" screen.
+
 ## What's new in 0.23.1 — a steady chat while the agent works
 
 - **No more jitter as the chat moves down.** A reply's time and read-aloud
