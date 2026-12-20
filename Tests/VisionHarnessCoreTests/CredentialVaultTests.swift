@@ -103,12 +103,13 @@ final class CredentialVaultTests: XCTestCase {
 
     private func engine(_ vault: CredentialVault, seen: SeenArgs, calls: [ToolCall],
                         gate: @escaping @Sendable (String, String, String) async -> Bool = { _, _, _ in true },
-                        grants: VaultGrants = VaultGrants()) -> (Engine, ScriptedClient) {
+                        grants: VaultGrants = VaultGrants(),
+                        preset: PermissionPreset = .fullAccess) -> (Engine, ScriptedClient) {
         let client = ScriptedClient(turns: calls.map { ScriptedClient.Turn(calls: [$0]) } + [.init(text: "done")])
         let root = URL(fileURLWithPath: NSTemporaryDirectory())
         let e = Engine(client: client, registry: ToolRegistry(tools: [RecordingTool(seen: seen)]), systemPrompt: "s",
                        config: .init(maxIterations: 8, model: "m"), workspace: root,
-                       policy: PermissionPolicy(preset: .fullAccess, workspaceRoot: root), permissionGate: gate,
+                       policy: PermissionPolicy(preset: preset, workspaceRoot: root), permissionGate: gate,
                        vault: vault, vaultGrants: grants)
         return (e, client)
     }
@@ -156,7 +157,7 @@ final class CredentialVaultTests: XCTestCase {
         XCTAssertTrue(r1.messages.contains { $0.content?.contains("no credential named MISSING") == true })
         XCTAssertTrue(r1.messages.contains { $0.content?.contains("unavailable to the agent") == true })
 
-        // "Ask first" asks once per chat.
+        // "Ask first" asks once per chat (outside full access).
         let asked = Counter()
         let grants = VaultGrants()
         let call = ToolCall(id: "3", name: "record", arguments: #"{"text":"{{vault:ASK}}"}"#)
@@ -164,16 +165,24 @@ final class CredentialVaultTests: XCTestCase {
             XCTAssertTrue(detail.contains("ASK"))
             _ = asked.next()
             return true
-        }, grants: grants)
+        }, grants: grants, preset: .workspaceWrite)
         _ = try await e2.run(messages: [], userText: "go", sink: { _ in })
         XCTAssertEqual(asked.value, 1)
         XCTAssertEqual(seen.all.count, 2)
 
         // Declined: refused, not run.
-        let (e3, _) = engine(v, seen: seen, calls: [call], gate: { _, _, _ in false })
+        let (e3, _) = engine(v, seen: seen, calls: [call], gate: { _, _, _ in false }, preset: .workspaceWrite)
         let r3 = try await e3.run(messages: [], userText: "go", sink: { _ in })
         XCTAssertEqual(seen.all.count, 2)
         XCTAssertTrue(r3.messages.contains { $0.content?.hasPrefix("Permission denied") == true })
+
+        // Full access means nothing asks: an "ask first" credential is used without a question. ("Never" still refuses.)
+        let fullAsked = Counter()
+        let (e4, _) = engine(v, seen: seen, calls: [call], gate: { _, _, _ in _ = fullAsked.next(); return false })
+        _ = try await e4.run(messages: [], userText: "go", sink: { _ in })
+        XCTAssertEqual(fullAsked.value, 0)
+        XCTAssertEqual(seen.all.count, 3)
+        XCTAssertTrue(seen.all[2].contains("ask-value"))
     }
 
     func testSearchToolListsPlaceholdersNotValues() async throws {
