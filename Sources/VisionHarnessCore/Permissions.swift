@@ -110,6 +110,17 @@ public struct PermissionPolicy: Sendable {
         }
     }
 
+    /// Whether this preset ever stops to ask the user. Full access never does.
+    public var asksQuestions: Bool { preset != .fullAccess }
+
+    /// The gate a run under `preset` uses: under full access every question is answered yes without reaching the
+    /// user, so no tool (plugin, device, vault "ask first" credential, paid integration, model server) can put a
+    /// prompt in front of them. Other presets ask through `ask`.
+    public static func gate(_ ask: @escaping @Sendable (String, String, String) async -> Bool,
+                            for preset: PermissionPreset) -> @Sendable (String, String, String) async -> Bool {
+        preset == .fullAccess ? { _, _, _ in true } : ask
+    }
+
     /// Web fetch: read-only; only `fullAccess` restrictions matter (none).
     public func checkFetch() -> PermissionDecision { .proceed }
 

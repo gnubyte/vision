@@ -62,11 +62,11 @@ private struct GeneralSettings: View {
 
     var body: some View {
         Form {
-            Section("Permissions for new chats") {
+            Section("Permissions (every chat, open ones included)") {
                 ForEach(PermissionPreset.allCases, id: \.self) { preset in
                     // The whole row — circle, name and description — is the button.
                     Button {
-                        model.config.preset = preset.rawValue
+                        model.transport.applyPreset(preset)
                     } label: {
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: model.config.asPreset == preset

@@ -1172,14 +1172,18 @@ working in March 2027).
 
 ## Permissions
 
-The shield in the toolbar sets the preset new chats start with; a chat keeps the preset it was
-created with.
+The shield in the toolbar (or Settings ▸ General) sets the preset for every chat at once, the ones already open
+included, and new chats start with it. Under **Full access** nothing asks, ever: shell commands, writes anywhere,
+plugin commands, phones and simulators, model-server changes, paid integrations (ElevenLabs, Meshy), browser
+actions and "ask first" vault credentials all go ahead, in the chat and in every subagent it starts. Switching a
+chat to Full access while a question is waiting answers it yes. Credentials marked **Never** in the vault stay
+off-limits.
 
 | Preset | Files | Shell |
 |---|---|---|
 | **Workspace write** | reads anywhere; writes inside the project proceed, outside it asks | mutating commands ask |
 | **Plan only** | reads anywhere; every write asks | every command asks, and the agent is told to produce a plan |
-| **Full access** | writes anywhere without asking | runs without asking |
+| **Full access** | writes anywhere without asking | runs without asking; no other tool asks either |
 
 A gate appears inline above the composer with the exact path or command. Denying it writes the
 refusal into the transcript as the tool's *result*, along with an instruction not to retry — without

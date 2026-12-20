@@ -710,26 +710,22 @@ private struct PresetMenu: View {
 
     var body: some View {
         Menu {
-            Section("New chats start with") {
+            Section("Every chat, open ones included") {
                 ForEach(PermissionPreset.allCases, id: \.self) { preset in
                     Button {
                         if preset == .fullAccess {
                             confirmingFullAccess = true
                         } else {
-                            model.config.preset = preset.rawValue
+                            model.transport.applyPreset(preset)
                         }
                     } label: {
-                        if model.config.asPreset == preset {
+                        if current == preset {
                             Label(preset.label, systemImage: "checkmark")
                         } else {
                             Text(preset.label)
                         }
                     }
                 }
-            }
-            if let session = model.selectedSession {
-                Divider()
-                Text("This chat: \(session.preset.label)")
             }
         } label: {
             Label(current.label, systemImage: current.icon)
@@ -741,12 +737,13 @@ private struct PresetMenu: View {
         .alert("Turn on full access?", isPresented: $confirmingFullAccess) {
             Button("Cancel", role: .cancel) {}
             Button("Enable Full Access", role: .destructive) {
-                model.config.preset = PermissionPreset.fullAccess.rawValue
+                model.transport.applyPreset(.fullAccess)
             }
         } message: {
             Text("""
-            New chats will write files and run shell commands without asking, anywhere your user \
-            account can reach. Existing chats keep the preset they were created with.
+            Every chat — the ones already open included — writes files, runs commands, and uses plugins, \
+            devices, model servers, paid integrations and "ask first" vault credentials without asking, \
+            anywhere your user account can reach. Questions already waiting are answered yes.
             """)
         }
     }

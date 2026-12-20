@@ -206,7 +206,7 @@ extension PermissionPreset {
         case .plan:
             "Research only. Every write and every shell command asks first, and the agent is told to produce a plan instead of changing things."
         case .fullAccess:
-            "Writes and runs commands without asking. Only use this for a project you would hand the keys to."
+            "Never asks: writes, commands, plugins, devices, vault credentials and paid integrations all go ahead. Only use this for a project you would hand the keys to."
         }
     }
 

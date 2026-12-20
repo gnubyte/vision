@@ -284,7 +284,11 @@ public struct Engine: Sendable {
         self.config = config
         self.workspace = workspace
         self.policy = policy
-        self.permissionGate = permissionGate
+        // Full access means nothing asks: not the shell, not a plugin, not a device, not an "ask first" vault
+        // credential, not a paid integration. Every tool's question goes through this gate, and so does every
+        // subagent's (they inherit it), so answering here covers them all. Plan mode's refusals are denials, not
+        // questions, and still apply under the plan preset.
+        self.permissionGate = PermissionPolicy.gate(permissionGate, for: policy.preset)
         self.onTodos = onTodos
         self.compaction = compaction
         self.computerGrants = computerGrants

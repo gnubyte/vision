@@ -2531,6 +2531,9 @@ public final class AppTransport {
     private func askGate(sessionID: String, gateID callID: String, name: String, detail: String) async -> Bool {
         guard let vm = sessions.first(where: { $0.id == sessionID }) else { return false }
         if Task.isCancelled { return false }
+        // Full access never asks — read live, so switching a running chat to full access mid-turn takes effect at the
+        // next question rather than the next turn (the engine it runs on was built under the old preset).
+        if vm.preset == .fullAccess { return true }
         // Tool-call ids repeat ("call-0" every turn, in every chat): key the
         // question by a token of its own, so two chats can't overwrite each
         // other's continuation and an old timer can't answer a newer question.
@@ -2563,6 +2566,23 @@ public final class AppTransport {
         gates[gateID] = nil
         vm.pendingGates.removeAll { $0.id == gateID }
         return decision
+    }
+
+    /// Set the permission preset everywhere: the default for new chats and every chat already open, saved with each.
+    /// A chat once kept the preset it was created with, so turning on full access left every existing chat asking —
+    /// the preset in the toolbar now means what it says. Switching to full access also answers yes to any question
+    /// already waiting, so a turn stalled on one carries on.
+    public func applyPreset(_ preset: PermissionPreset) {
+        config.preset = preset.rawValue
+        for vm in sessions where vm.preset != preset {
+            vm.preset = preset
+            log.upsert(id: vm.id, cwd: vm.cwd, title: vm.title, preset: preset.rawValue)
+        }
+        guard preset == .fullAccess else { return }
+        for vm in sessions where !vm.pendingGates.isEmpty {
+            resolveAllGates(for: vm.id, with: true)
+            vm.pendingGates.removeAll()
+        }
     }
 
     /// Answer a pending gate from the UI.
