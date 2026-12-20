@@ -2657,7 +2657,11 @@ private struct ThinkingRow: View {
         if session.stopping { return "Stopping…" }
         if let retry = session.retry {
             let wait = Int(retry.nextAttempt.timeIntervalSince(now).rounded(.up))
-            let when = wait > 0 ? "retrying in \(wait)s" : "retrying now"
+            if RequestRetry.isUsageReason(retry.reason) {
+                let when = wait > 0 ? "checking again in \(Self.elapsed(wait))" : "checking now"
+                return "Paused: \(retry.reason) — \(when). Stop to give up."
+            }
+            let when = wait > 0 ? "retrying in \(Self.elapsed(wait))" : "retrying now"
             return "Model unavailable (\(retry.reason)) — \(when) · attempt \(retry.attempt + 1). Stop to give up."
         }
         if let activity = session.activity { return activity }
@@ -2777,26 +2781,38 @@ private struct ThinkingMenu: View {
 }
 
 /// The permission question, answered inline above the composer.
+///
+/// The buttons sit on the first line and the command or path under them is cut to a few lines: a long script used to
+/// be laid out in full, so the card grew taller than the window, crushed the transcript above it to nothing and pushed
+/// its own buttons below the bottom edge — the approval ended up far from the work it was about. The whole text is a
+/// click away, in a scroll view of its own with a ceiling.
 private struct GateCard: View {
     @Environment(AppModel.self) private var model
     let gate: GateVM
     let session: SessionVM
+    @State private var expanded = false
 
     var body: some View {
+        let preview = GatePreview(gate.detail)
         Card(fill: Theme.noticeTint.opacity(0.12)) {
             VStack(alignment: .leading, spacing: 8) {
-                Label("The agent needs permission", systemImage: "exclamationmark.shield.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Theme.noticeTint)
-                Text(gate.detail)
-                    .font(Theme.mono(11)).fontDesign(.monospaced)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack {
+                HStack(spacing: 8) {
+                    Label("The agent needs permission", systemImage: "exclamationmark.shield.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.noticeTint)
+                        .lineLimit(1)
                     Text(Theme.toolLabel(gate.name))
                         .font(Theme.metaFont)
                         .foregroundStyle(.secondary)
-                    Spacer()
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button("Full access") {
+                        // Stops the asking for good: every chat, this question included.
+                        model.transport.applyPreset(.fullAccess)
+                    }
+                    .buttonStyle(.link)
+                    .font(Theme.metaFont)
+                    .help("Allow this and never ask again: switches every chat to Full access (the toolbar's shield sets it back).")
                     Button("Deny") {
                         model.transport.answerGate(sessionID: session.id, gateID: gate.id, allow: false)
                     }
@@ -2807,8 +2823,69 @@ private struct GateCard: View {
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: [.command])
                 }
+                if expanded {
+                    ScrollView {
+                        Text(preview.full)
+                            .font(Theme.mono(11)).fontDesign(.monospaced)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: GatePreview.expandedHeight)
+                } else {
+                    Text(preview.shown)
+                        .font(Theme.mono(11)).fontDesign(.monospaced)
+                        .textSelection(.enabled)
+                        .lineLimit(GatePreview.maxLines)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if preview.isCut {
+                    Button(expanded ? "Show less" : preview.moreLabel) { expanded.toggle() }
+                        .buttonStyle(.link)
+                        .font(Theme.metaFont)
+                }
             }
         }
+        .onChange(of: gate.id) { expanded = false }
+    }
+}
+
+/// What a permission card shows of a question's detail: a few short lines, and how much more there is.
+struct GatePreview: Equatable {
+    /// Lines shown before "Show all".
+    static let maxLines = 6
+    /// Characters of one line shown before it is cut.
+    static let maxLineLength = 240
+    /// The tallest the expanded text gets; past it, it scrolls.
+    static let expandedHeight: CGFloat = 260
+    /// The most of a detail ever laid out, even expanded (a pasted multi-megabyte script would stall the window).
+    static let maxFullLength = 60_000
+
+    let shown: String
+    let full: String
+    let isCut: Bool
+    let totalLines: Int
+
+    init(_ detail: String) {
+        let lines = detail.split(separator: "\n", omittingEmptySubsequences: false)
+        totalLines = lines.count
+        var cut = lines.count > Self.maxLines
+        let head = lines.prefix(Self.maxLines).map { line -> String in
+            guard line.count > Self.maxLineLength else { return String(line) }
+            cut = true
+            return String(line.prefix(Self.maxLineLength)) + "…"
+        }
+        shown = head.joined(separator: "\n")
+        isCut = cut
+        if detail.count > Self.maxFullLength {
+            full = String(detail.prefix(Self.maxFullLength))
+                + "\n… \((detail.count - Self.maxFullLength).formatted()) more characters not shown"
+        } else {
+            full = detail
+        }
+    }
+
+    var moreLabel: String {
+        totalLines > Self.maxLines ? "Show all \(totalLines.formatted()) lines" : "Show all"
     }
 }
 

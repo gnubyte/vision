@@ -574,6 +574,24 @@ struct RootView: View {
             PresetMenu()
         }
 
+        // Keep computer awake: click to turn it on or off; the menu keeps the display on too.
+        ToolbarItem {
+            Menu {
+                Toggle("Keep Computer Awake", isOn: Binding(get: { model.config.keepComputerAwake },
+                                                            set: { model.transport.setKeepComputerAwake($0) }))
+                Toggle("Keep the Display On Too", isOn: Binding(get: { model.config.keepDisplayAwake },
+                                                               set: { model.transport.setKeepComputerAwake(model.config.keepComputerAwake || $0, display: $0) }))
+            } label: {
+                Label("Keep Awake", systemImage: model.config.keepComputerAwake ? "cup.and.saucer.fill" : "cup.and.saucer")
+            } primaryAction: {
+                model.transport.setKeepComputerAwake(!model.config.keepComputerAwake)
+            }
+            .tint(model.config.keepComputerAwake ? .orange : nil)
+            .help(model.config.keepComputerAwake
+                  ? "Keep computer awake is on\(model.config.keepDisplayAwake ? ", display included" : "") — click to let the Mac sleep again (/awake off)"
+                  : "Keep computer awake: click so the Mac doesn't sleep until you turn it off (/awake on)")
+        }
+
         // The vault and the layout switch, folded into one menu: both are also in the menus with keys of their own.
         ToolbarItem {
             Menu {

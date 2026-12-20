@@ -90,6 +90,30 @@ private struct GeneralSettings: View {
 
             VoiceSettingsSection()
 
+            Section("Power") {
+                Toggle(isOn: Binding(get: { model.config.keepComputerAwake },
+                                     set: { model.transport.setKeepComputerAwake($0) })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Keep computer awake")
+                        Text("While it's on, the Mac doesn't idle-sleep, whether or not an agent is working (Vision always stays up while agents work). Closing the lid still sleeps a Mac on battery. Also in the toolbar's cup and /awake.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Toggle("Keep the display on too", isOn: Binding(get: { model.config.keepDisplayAwake },
+                                                               set: { model.transport.setKeepComputerAwake(model.config.keepComputerAwake, display: $0) }))
+                    .disabled(!model.config.keepComputerAwake)
+            }
+            Section("Usage limits") {
+                Toggle(isOn: Binding(get: { model.config.waitOutUsageLimits }, set: { model.config.waitOutUsageLimits = $0 })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Wait out usage limits and carry on")
+                        Text("When a provider says its usage window is spent (HTTP 429 — Kimi Code's five-hour limit, for one), the chat waits until the window resets, with a countdown, and then picks up where it stopped by itself.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
             Section("Chats") {
                 Picker("Name chats", selection: Binding(
                     get: { model.config.chatNaming },

@@ -61,3 +61,58 @@ final class ApplyPresetTests: XCTestCase {
         XCTAssertTrue(chat.pendingGates.isEmpty)
     }
 }
+
+/// "Keep computer awake" holds its own activity for as long as the setting is on, separate from the one taken while
+/// agents work, and lets go when it's turned off.
+@MainActor
+final class KeepComputerAwakeTests: XCTestCase {
+    private var dir: URL!
+    private var defaultsSuite: String!
+    private var transport: AppTransport!
+
+    override func setUp() async throws {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("vision-awake-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defaultsSuite = ThrowawayDefaults.suiteName("vision-awake-tests")
+        let config = AppConfig(defaults: UserDefaults(suiteName: defaultsSuite)!, secrets: MemorySecretStore())
+        transport = AppTransport(config: config, log: ConversationLog(dir: dir.appendingPathComponent("log", isDirectory: true)),
+                                 queueFile: dir.appendingPathComponent("task-queue.json"),
+                                 skillLocations: SkillLocations(home: dir, appSupport: dir.appendingPathComponent("support")),
+                                 vault: CredentialVault(directory: dir.appendingPathComponent("vault"), store: MemoryBlobStore()))
+    }
+
+    override func tearDown() async throws {
+        transport.setKeepComputerAwake(false)
+        if let defaultsSuite { ThrowawayDefaults.remove(defaultsSuite) }
+        try? FileManager.default.removeItem(at: dir)
+        transport = nil
+    }
+
+    func testTheSettingTakesAndReleasesItsHold() {
+        XCTAssertFalse(transport.isHoldingComputerAwake)
+        transport.setKeepComputerAwake(true)
+        XCTAssertTrue(transport.isHoldingComputerAwake)
+        XCTAssertTrue(transport.config.keepComputerAwake)
+        // Asking for the display too takes a new hold with it.
+        transport.setKeepComputerAwake(true, display: true)
+        XCTAssertTrue(transport.isHoldingComputerAwake)
+        XCTAssertTrue(transport.config.keepDisplayAwake)
+        transport.setKeepComputerAwake(false)
+        XCTAssertFalse(transport.isHoldingComputerAwake)
+        XCTAssertFalse(transport.config.keepComputerAwake)
+    }
+
+    func testOptions() {
+        let plain = AppTransport.keepAwakeOptions(display: false)
+        XCTAssertTrue(plain.contains(.idleSystemSleepDisabled))
+        XCTAssertFalse(plain.contains(.idleDisplaySleepDisabled))
+        XCTAssertTrue(AppTransport.keepAwakeOptions(display: true).contains(.idleDisplaySleepDisabled))
+    }
+
+    func testSlashCommandParses() {
+        XCTAssertEqual(SlashCommand.parse("/awake on"), .awake("on"))
+        XCTAssertEqual(SlashCommand.parse("/awake"), .awake(nil))
+        XCTAssertEqual(SlashCommand.parse("/caffeinate display"), .awake("display"))
+        XCTAssertEqual(SlashCommand.parse("/periscope export"), .periscope("export"))
+    }
+}

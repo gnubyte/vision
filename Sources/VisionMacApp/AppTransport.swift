@@ -118,6 +118,13 @@ public final class AppTransport {
     public private(set) var runningAutomations: Set<String> = []
     /// How engines retry model calls that fail transiently (tests shorten it).
     @ObservationIgnored var retryPolicy: RetryPolicy = .standard
+    /// `retryPolicy`, with the "Wait out usage limits" setting applied: a used-up plan window (Kimi Code's five-hour
+    /// limit) is waited out and the turn carries on by itself, or ends the turn at once when the setting is off.
+    var usageAwareRetry: RetryPolicy {
+        var policy = retryPolicy
+        policy.waitsOutUsageLimits = config.waitOutUsageLimits
+        return policy
+    }
     /// Pause before re-running a goal round that failed on an error, by how
     /// many rounds in a row have failed (tests shorten it).
     @ObservationIgnored var goalErrorBackoff: @Sendable (Int) -> TimeInterval = { RequestRetry.backoff(attempt: $0 + 1) }
@@ -273,6 +280,8 @@ public final class AppTransport {
         var devices: String? = nil
         /// The integrations whose key is saved: their tools and the prompt's lines about them.
         var integrations: Set<Integration> = []
+        /// "Wait out usage limits" (the engine's retry policy carries it).
+        var waitsOutUsageLimits = true
     }
 
     /// Everything about skills one turn needs: what exists, what's on, and the prompt text.
@@ -1334,6 +1343,7 @@ public final class AppTransport {
     public func watchKeepAwake(safetyInterval: TimeInterval = 60) {
         guard !watchingAwake else { return }
         watchingAwake = true
+        reconcileKeepComputerAwake()
         trackKeepAwake()
         keepAwakeCheck = Task { [weak self] in
             while !Task.isCancelled {
@@ -1344,6 +1354,48 @@ public final class AppTransport {
         }
     }
 
+    // MARK: Keep computer awake (the setting)
+
+    /// The hold "Keep computer awake" takes, separate from the agents-are-working one: it stays for as long as the
+    /// setting is on, work or no work.
+    @ObservationIgnored private var manualAwakeActivity: NSObjectProtocol?
+    /// The display option the current hold was taken with (a change takes a new one).
+    @ObservationIgnored private var manualAwakeKeepsDisplay = false
+
+    /// What the setting holds: system idle sleep off, and the display's too when asked. App Nap and sudden termination
+    /// stay off while it's held, so a long unattended run isn't throttled.
+    nonisolated static func keepAwakeOptions(display: Bool) -> ProcessInfo.ActivityOptions {
+        var options: ProcessInfo.ActivityOptions = [.userInitiated, .idleSystemSleepDisabled, .suddenTerminationDisabled]
+        if display { options.insert(.idleDisplaySleepDisabled) }
+        return options
+    }
+
+    /// Whether the setting's hold is in force right now.
+    var isHoldingComputerAwake: Bool { manualAwakeActivity != nil }
+
+    /// Take or release the setting's hold to match `config.keepComputerAwake` (and `keepDisplayAwake`). Cheap; call
+    /// it whenever either changes, and at launch.
+    public func reconcileKeepComputerAwake() {
+        let wanted = config.keepComputerAwake
+        let display = config.keepDisplayAwake
+        if let activity = manualAwakeActivity, !wanted || display != manualAwakeKeepsDisplay {
+            ProcessInfo.processInfo.endActivity(activity)
+            manualAwakeActivity = nil
+        }
+        guard wanted, manualAwakeActivity == nil else { return }
+        manualAwakeActivity = ProcessInfo.processInfo.beginActivity(
+            options: Self.keepAwakeOptions(display: display),
+            reason: display ? "Keep computer awake (display on)" : "Keep computer awake")
+        manualAwakeKeepsDisplay = display
+    }
+
+    /// Turn "Keep computer awake" on or off (the toolbar's cup, Settings, `/awake`).
+    public func setKeepComputerAwake(_ on: Bool, display: Bool? = nil) {
+        config.keepComputerAwake = on
+        if let display { config.keepDisplayAwake = display }
+        reconcileKeepComputerAwake()
+    }
+
     /// Stop following the work and let the Mac sleep (tests).
     func stopWatchingKeepAwake() {
         watchingAwake = false
@@ -1352,6 +1404,10 @@ public final class AppTransport {
         if let activity = awakeActivity {
             ProcessInfo.processInfo.endActivity(activity)
             awakeActivity = nil
+        }
+        if let activity = manualAwakeActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            manualAwakeActivity = nil
         }
     }
 
@@ -1969,7 +2025,7 @@ public final class AppTransport {
                                         contextWindow: window,
                                         thinking: thinking,
                                         visionEnabled: visionOn(for: (client as? any ProviderClient)?.profile),
-                                        retry: retryPolicy)
+                                        retry: usageAwareRetry)
         // Subagents of a queue task or a /goal keep off servers that are for interactive use only.
         engineConfig.unattended = unattended
         // Background processes started in this chat (and by its subagents) belong to it.
@@ -2750,6 +2806,28 @@ public final class AppTransport {
 
         case .agents:
             agentsCommand(vm)
+
+        case .awake(let arg):
+            switch (arg ?? "").lowercased() {
+            case "off", "false", "no":
+                setKeepComputerAwake(false)
+                vm.note("Keep computer awake is off: the Mac sleeps as usual (it still stays up while agents work).")
+            case "display", "screen":
+                setKeepComputerAwake(true, display: true)
+                vm.note("Keep computer awake is on, display included: neither the Mac nor its screen sleeps until you turn it off (`/awake off`).")
+            case "on", "true", "yes":
+                setKeepComputerAwake(true, display: false)
+                vm.note("Keep computer awake is on: the Mac won't idle-sleep until you turn it off (`/awake off`). The screen can still sleep; `/awake display` keeps it on too.")
+            case "":
+                vm.note(config.keepComputerAwake
+                        ? "Keep computer awake is on\(config.keepDisplayAwake ? ", display included" : ""). `/awake off` turns it off."
+                        : "Keep computer awake is off. `/awake on` keeps the Mac from sleeping; `/awake display` keeps the screen on too.")
+            default:
+                vm.note("Usage: `/awake on|off|display`")
+            }
+
+        case .periscope(let arg):
+            periscopeCommand(arg, vm: vm)
 
         case .goalResume:
             guard vm.goalCheckpoint != nil || vm.lastGoal != nil || Self.lastGoal(in: vm.entries) != nil else {
@@ -3909,7 +3987,8 @@ public final class AppTransport {
                             backups: backups, servers: subagentServerEntries, unattended: unattended,
                             folders: vm.additionalFolders, agentMode: vm.isAgent,
                             agentSkills: config.agentSavesSkills, imageLimit: imageLimit(for: profile),
-                            devices: deviceBlock(for: vm), integrations: config.configuredIntegrations)
+                            devices: deviceBlock(for: vm), integrations: config.configuredIntegrations,
+                            waitsOutUsageLimits: config.waitOutUsageLimits)
         if let previous = engineKeys[sessionID], previous.profile.model != profile.model {
             vm.note("The server is now serving `\(profile.model)` (was `\(previous.profile.model)`) — switched to it, \(window.formatted())-token window.")
         }
@@ -4092,7 +4171,9 @@ public final class AppTransport {
             vm.retry = .init(attempt: attempt, reason: reason, nextAttempt: Date().addingTimeInterval(delay))
             Log.network.info("chat \(sessionID, privacy: .public): model call retrying (attempt \(attempt), in \(Int(delay))s): \(reason, privacy: .private)")
             if attempt == 1 {
-                let text = "⚠️ The model didn't answer (\(reason)). Retrying automatically until it's available — press Stop to give up."
+                let text = RequestRetry.isUsageReason(reason)
+                    ? "⏸ Paused: \(reason). Waiting it out — the chat picks up where it stopped as soon as the limit resets (press Stop to give up)."
+                    : "⚠️ The model didn't answer (\(reason)). Retrying automatically until it's available — press Stop to give up."
                 vm.note(text)
                 log.recordItem(sessionID, kind: "notice", text: text, toolName: nil, argSummary: nil, output: nil, isError: false)
                 if let taskID = queueSessions[sessionID] {
