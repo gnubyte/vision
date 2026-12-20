@@ -1354,6 +1354,116 @@ public final class AppTransport {
         }
     }
 
+    // MARK: Periscope capture
+
+    @ObservationIgnored private var periscopeCaptures: [String: PeriscopeChatCapture] = [:]
+
+    /// Where captures are written: the setting's folder, or the default one inside Vision's data folder (where
+    /// Periscope looks).
+    var periscopeFolder: URL {
+        let custom = config.periscopeFolder.trimmingCharacters(in: .whitespaces)
+        return custom.isEmpty ? PeriscopeCapture.defaultFolder
+            : URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+    }
+
+    func periscopeCapture(for vm: SessionVM) -> PeriscopeChatCapture {
+        let folder = periscopeFolder
+        if let existing = periscopeCaptures[vm.id], existing.file.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL {
+            return existing
+        }
+        let capture = PeriscopeChatCapture(chatID: vm.id, folder: folder)
+        periscopeCaptures[vm.id] = capture
+        return capture
+    }
+
+    /// Whether this chat's turns are recorded for Periscope: the setting is on and the chat runs on an open model.
+    func periscopeRecords(_ vm: SessionVM, profile: ProviderProfile?) -> Bool {
+        guard config.periscopeCapture, let profile else { return false }
+        return PeriscopeCapture.isOpenModel(model: profile.model, privateRoute: profile.isPrivateRoute)
+    }
+
+    /// A turn ended: record it for Periscope (unjudged until the person reacts).
+    func periscopeRecord(_ vm: SessionVM, profile: ProviderProfile, result: RunResult) {
+        guard periscopeRecords(vm, profile: profile) else { return }
+        let capture = periscopeCapture(for: vm)
+        let title = vm.title, model = profile.model, route = profile.displayName
+        let transcript = result.messages, answer = result.finalText
+        capture.queue.async { capture.record(title: title, model: model, route: route, transcript: transcript, response: answer) }
+    }
+
+    /// The person wrote again: their words judge the last answer (accepted, corrected, or moved on).
+    func periscopeHeard(_ text: String, vm: SessionVM) {
+        guard config.periscopeCapture else { return }
+        let capture = periscopeCapture(for: vm)
+        capture.queue.async { capture.heard(text) }
+    }
+
+    /// The person marked an answer themselves (the reply's menu, `/periscope accept|reject`).
+    public func periscopeMark(_ verdict: PeriscopeVerdict, note: String? = nil, response: String? = nil, sessionID: String) {
+        guard let vm = sessions.first(where: { $0.id == sessionID }) else { return }
+        let capture = periscopeCapture(for: vm)
+        capture.queue.async { [weak vm] in
+            let marked = capture.mark(verdict, note: note, response: response)
+            Task { @MainActor in
+                vm?.note(marked ? "Periscope: marked as \(verdict == .accepted ? "right" : "wrong")\(note.map { " — “\($0)”" } ?? "")."
+                         : "Periscope has no recorded answer in this chat to mark yet (turn capture on with `/periscope on`).")
+            }
+        }
+    }
+
+    func periscopeGoalCompleted(_ vm: SessionVM) {
+        guard config.periscopeCapture, let capture = periscopeCaptures[vm.id] else { return }
+        capture.queue.async { capture.goalCompleted() }
+    }
+
+    func periscopeCommand(_ arg: String?, vm: SessionVM) {
+        let raw = (arg ?? "").trimmingCharacters(in: .whitespaces)
+        let word = raw.split(separator: " ", maxSplits: 1).first.map { $0.lowercased() } ?? ""
+        let rest = raw.split(separator: " ", maxSplits: 1).dropFirst().first.map(String.init)
+        switch word {
+        case "on", "true", "start":
+            config.periscopeCapture = true
+            let open = periscopeRecords(vm, profile: config.activeProvider)
+            vm.note("Periscope capture is on: chats with open models are recorded to \(periscopeFolder.path), with the point you accept or correct each answer. Open Periscope ▸ Strands to learn from them."
+                    + (open ? "" : " (This chat's model isn't an open one, so this chat isn't recorded.)"))
+        case "off", "false", "stop":
+            config.periscopeCapture = false
+            vm.note("Periscope capture is off. What was recorded stays in \(periscopeFolder.path).")
+        case "accept", "right", "good", "yes", "+":
+            periscopeMark(.accepted, note: rest, sessionID: vm.id)
+        case "reject", "wrong", "bad", "no", "-":
+            periscopeMark(.corrected, note: rest, sessionID: vm.id)
+        case "folder":
+            if let rest, !rest.isEmpty {
+                config.periscopeFolder = rest
+                vm.note("Periscope captures now go to \(periscopeFolder.path). Add it in Periscope ▸ Strands if it isn't one Periscope already scans.")
+            } else {
+                vm.note("Periscope captures go to \(periscopeFolder.path).")
+            }
+        case "export", "show", "reveal":
+            let capture = periscopeCapture(for: vm)
+            let file = capture.file
+            capture.queue.async { [weak vm] in
+                let count = capture.episodes.count
+                Task { @MainActor in
+                    if FileManager.default.fileExists(atPath: file.path) {
+                        NSWorkspace.shared.activateFileViewerSelecting([file])
+                        vm?.note("This chat's Periscope capture: \(file.path) (\(count) turn\(count == 1 ? "" : "s")). Periscope ▸ Strands lists it.")
+                    } else {
+                        vm?.note("Nothing recorded in this chat yet. With `/periscope on`, turns answered by an open model are recorded.")
+                    }
+                }
+            }
+        case "":
+            let open = periscopeRecords(vm, profile: config.activeProvider) || (!config.periscopeCapture && PeriscopeCapture.isOpenModel(model: config.activeProvider?.model ?? "", privateRoute: config.activeProvider?.isPrivateRoute ?? false))
+            vm.note(config.periscopeCapture
+                    ? "Periscope capture is on (\(periscopeFolder.path))\(open ? "" : "; this chat's model isn't an open one, so it isn't recorded"). `/periscope accept` or `/periscope reject <why>` marks the last answer; `/periscope off` stops."
+                    : "Periscope capture is off. `/periscope on` records chats with open models — each answer and whether you accepted it — for Periscope to learn weights from.")
+        default:
+            vm.note("Usage: `/periscope on|off|accept [note]|reject [why]|export|folder <path>`")
+        }
+    }
+
     // MARK: Keep computer awake (the setting)
 
     /// The hold "Keep computer awake" takes, separate from the agents-are-working one: it stays for as long as the
@@ -2690,6 +2800,8 @@ public final class AppTransport {
             runCommand(command, vm: vm)
             return true
         }
+        // What the person writes after an answer tells Periscope how they took it.
+        periscopeHeard(text, vm: vm)
         // "/deploy staging": a skill or command invoked by name.
         if attachments.isEmpty, let (skill, args) = matchSkillCommand(text, vm: vm),
            let expanded = invocationText(skill, arguments: args) {
@@ -4060,6 +4172,7 @@ public final class AppTransport {
         }
         vm.retry = nil
         if isLive(vm) { transcripts[sessionID] = result.messages }
+        periscopeRecord(vm, profile: profile, result: result)
         vm.lastUsage = result.usage
         // A mask report still waiting for an answer to sit on goes on the turn's last answer.
         if let pending = vm.pendingMask, let answer = vm.currentAnswerID {
@@ -4698,7 +4811,10 @@ public final class AppTransport {
         vm.namingActivity.turns += 1
         let edits = vm.fileEdits.count > editsBefore ? vm.fileEdits[editsBefore...].map { $0.edit.path } : []
         vm.namingActivity.add(files: edits.map { URL(fileURLWithPath: $0).lastPathComponent })
-        if goalCompleted { vm.namingActivity.goalCompleted = true }
+        if goalCompleted {
+            vm.namingActivity.goalCompleted = true
+            periscopeGoalCompleted(vm)
+        }
         if planCompleted { vm.namingActivity.planCompleted = true }
         if let goal { vm.namingActivity.goal = goal }
         let decision = ChatNaming.decide(mode: config.chatNaming, source: titleSource(of: vm),

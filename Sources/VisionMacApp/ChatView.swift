@@ -1478,6 +1478,7 @@ private struct ToolGroupRow: View, Equatable {
 }
 
 private struct MessageRow: View, Equatable {
+    @Environment(AppModel.self) private var model
     let body_: MessageBody
     let at: Date
     /// True while this bubble is receiving streamed deltas (its markdown
@@ -1537,6 +1538,16 @@ private struct MessageRow: View, Equatable {
                         Button("Copy Reply") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(body_.text, forType: .string)
+                        }
+                        // Periscope learns from the answers the person says were right (and the ones they say weren't).
+                        if model.config.periscopeCapture, let sessionID = model.selectedSession?.id {
+                            Divider()
+                            Button("Periscope: This Was Right") {
+                                model.transport.periscopeMark(.accepted, response: body_.text, sessionID: sessionID)
+                            }
+                            Button("Periscope: This Was Wrong") {
+                                model.transport.periscopeMark(.corrected, response: body_.text, sessionID: sessionID)
+                            }
                         }
                     }
                 }

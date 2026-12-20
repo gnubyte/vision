@@ -114,6 +114,25 @@ private struct GeneralSettings: View {
                     }
                 }
             }
+            Section("Periscope") {
+                Toggle(isOn: Binding(get: { model.config.periscopeCapture }, set: { model.config.periscopeCapture = $0 })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Record open-model chats for Periscope")
+                        Text("Each answer from an open model (the Spark, a local server, Qwen, Gemma, Llama, GLM, Kimi, DeepSeek…) is saved with the conversation it answered and the point you accepted or corrected it — your next message, a reply's right-click menu, or /periscope accept|reject. Periscope ▸ Strands turns these into weights. Hosted closed models are never recorded.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                HStack {
+                    TextField("Folder", text: Binding(get: { model.config.periscopeFolder }, set: { model.config.periscopeFolder = $0 }),
+                              prompt: Text(PeriscopeCapture.defaultFolder.path))
+                    Button("Show") {
+                        let folder = model.transport.periscopeFolder
+                        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(folder)
+                    }
+                }
+            }
             Section("Chats") {
                 Picker("Name chats", selection: Binding(
                     get: { model.config.chatNaming },

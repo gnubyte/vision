@@ -118,7 +118,9 @@ public struct PermissionPolicy: Sendable {
     /// prompt in front of them. Other presets ask through `ask`.
     public static func gate(_ ask: @escaping @Sendable (String, String, String) async -> Bool,
                             for preset: PermissionPreset) -> @Sendable (String, String, String) async -> Bool {
-        preset == .fullAccess ? { _, _, _ in true } : ask
+        guard preset == .fullAccess else { return ask }
+        let yes: @Sendable (String, String, String) async -> Bool = { _, _, _ in true }
+        return yes
     }
 
     /// Web fetch: read-only; only `fullAccess` restrictions matter (none).
