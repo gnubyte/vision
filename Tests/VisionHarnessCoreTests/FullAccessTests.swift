@@ -18,11 +18,12 @@ private final class GateLog: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
     var asked: Int { lock.lock(); defer { lock.unlock() }; return count }
+    private func ask() -> Bool {
+        lock.lock(); count += 1; lock.unlock()
+        return false
+    }
     var gate: @Sendable (String, String, String) async -> Bool {
-        { [self] _, _, _ in
-            lock.lock(); count += 1; lock.unlock()
-            return false
-        }
+        { [self] _, _, _ in ask() }
     }
 }
 
