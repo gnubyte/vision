@@ -574,6 +574,24 @@ struct RootView: View {
             PresetMenu()
         }
 
+        // Keep computer awake: click to turn it on or off; the menu keeps the display on too.
+        ToolbarItem {
+            Menu {
+                Toggle("Keep Computer Awake", isOn: Binding(get: { model.config.keepComputerAwake },
+                                                            set: { model.transport.setKeepComputerAwake($0) }))
+                Toggle("Keep the Display On Too", isOn: Binding(get: { model.config.keepDisplayAwake },
+                                                               set: { model.transport.setKeepComputerAwake(model.config.keepComputerAwake || $0, display: $0) }))
+            } label: {
+                Label("Keep Awake", systemImage: model.config.keepComputerAwake ? "cup.and.saucer.fill" : "cup.and.saucer")
+            } primaryAction: {
+                model.transport.setKeepComputerAwake(!model.config.keepComputerAwake)
+            }
+            .tint(model.config.keepComputerAwake ? .orange : nil)
+            .help(model.config.keepComputerAwake
+                  ? "Keep computer awake is on\(model.config.keepDisplayAwake ? ", display included" : "") — click to let the Mac sleep again (/awake off)"
+                  : "Keep computer awake: click so the Mac doesn't sleep until you turn it off (/awake on)")
+        }
+
         // The vault and the layout switch, folded into one menu: both are also in the menus with keys of their own.
         ToolbarItem {
             Menu {
@@ -710,26 +728,22 @@ private struct PresetMenu: View {
 
     var body: some View {
         Menu {
-            Section("New chats start with") {
+            Section("Every chat, open ones included") {
                 ForEach(PermissionPreset.allCases, id: \.self) { preset in
                     Button {
                         if preset == .fullAccess {
                             confirmingFullAccess = true
                         } else {
-                            model.config.preset = preset.rawValue
+                            model.transport.applyPreset(preset)
                         }
                     } label: {
-                        if model.config.asPreset == preset {
+                        if current == preset {
                             Label(preset.label, systemImage: "checkmark")
                         } else {
                             Text(preset.label)
                         }
                     }
                 }
-            }
-            if let session = model.selectedSession {
-                Divider()
-                Text("This chat: \(session.preset.label)")
             }
         } label: {
             Label(current.label, systemImage: current.icon)
@@ -741,12 +755,13 @@ private struct PresetMenu: View {
         .alert("Turn on full access?", isPresented: $confirmingFullAccess) {
             Button("Cancel", role: .cancel) {}
             Button("Enable Full Access", role: .destructive) {
-                model.config.preset = PermissionPreset.fullAccess.rawValue
+                model.transport.applyPreset(.fullAccess)
             }
         } message: {
             Text("""
-            New chats will write files and run shell commands without asking, anywhere your user \
-            account can reach. Existing chats keep the preset they were created with.
+            Every chat — the ones already open included — writes files, runs commands, and uses plugins, \
+            devices, model servers, paid integrations and "ask first" vault credentials without asking, \
+            anywhere your user account can reach. Questions already waiting are answered yes.
             """)
         }
     }

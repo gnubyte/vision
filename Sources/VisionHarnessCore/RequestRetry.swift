@@ -35,13 +35,18 @@ public struct RetryPolicy: Sendable {
     /// takes. A subagent on a multi-server fleet sets this so a dead server
     /// hands its task to another instead of being waited on for ever.
     public var maxFailures: Int?
+    /// Wait out a used-up plan allowance (Kimi Code's five-hour or weekly window, a coding plan's usage limit) and
+    /// carry on by itself once it resets. False: such a refusal ends the turn at once.
+    public var waitsOutUsageLimits: Bool
 
     public init(enabled: Bool = true,
                 delay: @escaping @Sendable (Int) -> TimeInterval = RequestRetry.backoff(attempt:),
-                maxFailures: Int? = nil) {
+                maxFailures: Int? = nil,
+                waitsOutUsageLimits: Bool = true) {
         self.enabled = enabled
         self.delay = delay
         self.maxFailures = maxFailures
+        self.waitsOutUsageLimits = waitsOutUsageLimits
     }
 
     /// Retry transient failures indefinitely with the standard backoff.
@@ -52,6 +57,7 @@ public struct RetryPolicy: Sendable {
     /// Whether to try again after the `attempt`-th consecutive failure (1-based).
     public func shouldRetry(_ error: Error, attempt: Int) -> Bool {
         guard enabled else { return false }
+        if !waitsOutUsageLimits, RequestRetry.usageLimit(for: error) != nil { return false }
         switch RequestRetry.disposition(for: error) {
         case .fail: return false
         case .untilAvailable: return true
@@ -61,6 +67,10 @@ public struct RetryPolicy: Sendable {
 }
 
 public enum RequestRetry {
+    /// Tests: called with the wait instead of sleeping between retries, so a five-hour window's wait can be checked
+    /// without waiting it.
+    @TaskLocal public static var sleepOverride: (@Sendable (TimeInterval) -> Void)?
+
     /// Backoff: 2s, 4s, 8s, 16s, then every 30s for as long as it takes.
     public static func backoff(attempt: Int) -> TimeInterval {
         let n = max(1, attempt)
@@ -96,6 +106,12 @@ public enum RequestRetry {
     /// quota when the server named no time.
     public static func hint(for error: Error) -> TimeInterval? {
         guard let llm = error as? LLMError else { return nil }
+        // A used-up plan window: the wait it calls for (its reset time when the reply names one), past the
+        // hour a plain Retry-After is held to — a five-hour window that resets in three hours is waited out.
+        if let limit = usageLimit(for: error) {
+            if case .throttled(_, let wait?, _) = llm { return min(max(0, max(wait, limit.wait)), longestUsageWait) }
+            return limit.wait
+        }
         switch llm {
         case .throttled(let code, let wait, let body):
             if let wait { return min(max(0, wait), longestHint) }
@@ -105,6 +121,246 @@ public enum RequestRetry {
         default:
             return nil
         }
+    }
+
+    // MARK: Plan usage windows (Kimi Code's five-hour limit and the like)
+
+    /// The longest a used-up plan window is waited out in one go: a weekly limit that resets in six days is
+    /// waited for, and a reply naming a reset a month off is taken as a mistake and checked again in a week.
+    public static let longestUsageWait: TimeInterval = 7 * 24 * 3_600
+    /// How often a five-hour window that named no reset time is checked again. The window rolls from first use,
+    /// so the reset can be minutes away; a refused request costs nothing.
+    public static let fiveHourProbe: TimeInterval = 5 * 60
+    /// The same for a weekly window.
+    public static let weeklyProbe: TimeInterval = 30 * 60
+    /// Added to a named reset time, so the next try lands after the window has turned over rather than on it.
+    public static let resetGrace: TimeInterval = 20
+
+    /// A plan's usage allowance that is used up for now, and when it comes back.
+    public struct UsageLimit: Equatable, Sendable {
+        public enum Window: String, Equatable, Sendable {
+            case fiveHour, weekly, daily, other
+            /// "5-hour", "weekly", "daily" — nil for one the reply didn't name.
+            public var label: String? {
+                switch self {
+                case .fiveHour: "5-hour"
+                case .weekly: "weekly"
+                case .daily: "daily"
+                case .other: nil
+                }
+            }
+        }
+        public var window: Window
+        /// Seconds until the allowance resets, when the reply says.
+        public var resetsIn: TimeInterval?
+
+        public init(window: Window, resetsIn: TimeInterval? = nil) {
+            self.window = window
+            self.resetsIn = resetsIn
+        }
+
+        /// How long to wait before trying again: until the named reset (and a little), else the window's probe.
+        public var wait: TimeInterval {
+            if let resetsIn { return min(max(0, resetsIn) + RequestRetry.resetGrace, RequestRetry.longestUsageWait) }
+            switch window {
+            case .fiveHour: return RequestRetry.fiveHourProbe
+            case .weekly: return RequestRetry.weeklyProbe
+            case .daily: return RequestRetry.quotaWait
+            case .other: return RequestRetry.quotaWait
+            }
+        }
+    }
+
+    /// The used-up plan window an error reports, if it is one: a 429 (or the 402/403 some plans send) whose body
+    /// says the usage allowance is spent — Kimi Code's "You've reached your 5-hour usage limit. Your quota will
+    /// reset when the current 5-hour window ends." and its weekly (7-day) twin, its `APIProviderQuotaExhaustedError`,
+    /// a coding plan's "usage limit reached, resets at …". A per-minute rate limit is not one.
+    public static func usageLimit(for error: Error, now: Date = Date()) -> UsageLimit? {
+        guard let llm = error as? LLMError else { return nil }
+        switch llm {
+        case .throttled(let code, _, let body), .http(let code, let body), .rejected(let code, _, let body, _):
+            guard [402, 403, 429].contains(code) || (code == 400 && mentionsPlanWindow(body.lowercased())) else { return nil }
+            return usageLimit(in: body, now: now)
+        default:
+            return nil
+        }
+    }
+
+    /// The used-up plan window a refusal's body describes, with its reset time when it names one.
+    public static func usageLimit(in body: String, now: Date = Date()) -> UsageLimit? {
+        let text = body.lowercased()
+        let markers = ["apiproviderquotaexhaustederror", "quota_exhausted", "quotaexhausted", "usage_limit_reached",
+                       "usage limit reached", "reached your usage limit", "usage limit has been reached"]
+        guard mentionsPlanWindow(text) || markers.contains(where: text.contains) || isQuotaExhausted(body) else { return nil }
+        let window: UsageLimit.Window
+        if text.contains("5-hour") || text.contains("5 hour") || text.contains("five-hour") || text.contains("five hour")
+            || text.contains("5h window") || text.contains("5-hour window") {
+            window = .fiveHour
+        } else if text.contains("weekly") || text.contains("7-day") || text.contains("7 day") || text.contains("per week") {
+            window = .weekly
+        } else if text.contains("daily") || text.contains("24-hour") || text.contains("per day") {
+            window = .daily
+        } else {
+            window = .other
+        }
+        return UsageLimit(window: window, resetsIn: resetTime(in: body, now: now))
+    }
+
+    /// Whether a body speaks of a plan's usage window ("5-hour usage limit", "weekly usage limit", "quota will reset").
+    static func mentionsPlanWindow(_ text: String) -> Bool {
+        let windowWords = ["5-hour", "5 hour", "five-hour", "five hour", "weekly", "7-day", "daily"]
+        let limitWords = ["usage limit", "quota", "allowance", "limit reached"]
+        if windowWords.contains(where: text.contains) && limitWords.contains(where: text.contains) { return true }
+        return text.contains("quota will reset") || text.contains("usage limit") && text.contains("window")
+    }
+
+    /// The seconds until a reset a refusal's body names, if it names one: a JSON field (`reset_at`, `resets_at`,
+    /// `reset_time`, `resetAt`… as a date, epoch seconds or milliseconds; `retry_after`, `reset_in`… as seconds), a
+    /// date in the prose ("resets at 2026-12-20T18:00:00Z", "at 2026-12-20 18:00:00 UTC"), or a span ("resets in
+    /// 3h 12m", "try again in 2 hours 5 minutes", "after 45 minutes"). Nil when it names none.
+    public static func resetTime(in body: String, now: Date = Date()) -> TimeInterval? {
+        if let fromJSON = resetFromJSON(body, now: now) { return fromJSON }
+        let text = body.lowercased()
+        // A date written out after "reset", "until" or "available" (not a request's own timestamp).
+        for word in ["reset", "until", "available", "again at"] {
+            guard let found = text.range(of: word) else { continue }
+            let offset = text.distance(from: text.startIndex, to: found.lowerBound)
+            let tail = String(body.dropFirst(offset).prefix(120))
+            if let date = firstDate(in: tail) {
+                let wait = date.timeIntervalSince(now)
+                if wait > -60 { return max(0, wait) }
+            }
+        }
+        // A span after "in", "after" or "within".
+        for lead in ["resets in ", "reset in ", "try again in ", "retry in ", "available in ", "again in ", "in about ",
+                     "try again after ", "after ", "within "] {
+            var search = text.startIndex..<text.endIndex
+            while let found = text.range(of: lead, range: search) {
+                let tail = String(text[found.upperBound...].prefix(48))
+                if let span = spokenDuration(tail), span > 0 { return span }
+                search = found.upperBound..<text.endIndex
+            }
+        }
+        return nil
+    }
+
+    /// A reset time from the JSON fields services put it in.
+    static func resetFromJSON(_ body: String, now: Date) -> TimeInterval? {
+        guard let data = body.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        let dateKeys: Set<String> = ["reset_at", "resets_at", "reset_time", "resetat", "resetsat", "resettime", "next_reset",
+                                     "next_reset_at", "nextresetat", "window_reset_at", "quota_reset_at", "reset"]
+        let spanKeys: Set<String> = ["retry_after", "retryafter", "reset_in", "resetin", "reset_after", "resets_in",
+                                     "reset_seconds", "seconds_until_reset", "retry_after_seconds"]
+        var found: TimeInterval?
+        func visit(_ value: Any, depth: Int) {
+            guard depth < 6, found == nil else { return }
+            if let dict = value as? [String: Any] {
+                for (key, inner) in dict {
+                    let name = key.lowercased()
+                    if dateKeys.contains(name), let wait = waitUntil(inner, now: now) { found = wait; return }
+                    if spanKeys.contains(name), let seconds = number(inner), seconds >= 0 {
+                        found = seconds > 10_000_000 ? waitUntil(seconds, now: now) : seconds; return
+                    }
+                }
+                for inner in dict.values { visit(inner, depth: depth + 1) }
+            } else if let list = value as? [Any] {
+                for inner in list { visit(inner, depth: depth + 1) }
+            } else if let text = value as? String, depth > 0, text.contains("{"),
+                      let wait = resetFromJSON(text, now: now) {
+                // A message that carries the provider's own JSON as a string.
+                found = wait
+            }
+        }
+        visit(object, depth: 0)
+        return found
+    }
+
+    /// Seconds from `now` until a date given as text, epoch seconds or epoch milliseconds.
+    static func waitUntil(_ value: Any, now: Date) -> TimeInterval? {
+        if let seconds = number(value) {
+            guard seconds > 0 else { return nil }
+            // Epoch milliseconds, epoch seconds, or (small) a span in seconds.
+            let date: Date
+            if seconds > 100_000_000_000 { date = Date(timeIntervalSince1970: seconds / 1_000) }
+            else if seconds > 1_000_000_000 { date = Date(timeIntervalSince1970: seconds) }
+            else { return seconds }
+            return max(0, date.timeIntervalSince(now))
+        }
+        if let text = value as? String, let date = firstDate(in: text) { return max(0, date.timeIntervalSince(now)) }
+        return nil
+    }
+
+    static func number(_ value: Any) -> Double? {
+        if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return n.doubleValue }
+        if let text = value as? String, let n = Double(text.trimmingCharacters(in: .whitespaces)) { return n }
+        return nil
+    }
+
+    /// The first ISO-8601-ish date in a text: "2026-12-20T18:00:00Z", "2026-12-20T18:00:00+08:00",
+    /// "2026-12-20 18:00:00 UTC", "2026-12-20 18:00" (UTC when no zone is given).
+    static func firstDate(in text: String) -> Date? {
+        let pattern = #"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(:\d{2})?(\.\d+)?\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2})?"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        func group(_ i: Int) -> String? {
+            guard let range = Range(match.range(at: i), in: text) else { return nil }
+            return String(text[range])
+        }
+        guard let day = group(1), let minute = group(2) else { return nil }
+        let seconds = group(3) ?? ":00"
+        var zone = (group(5) ?? "Z").uppercased()
+        if zone == "UTC" || zone == "GMT" { zone = "Z" }
+        if zone.count == 5, !zone.contains(":") { zone.insert(":", at: zone.index(zone.startIndex, offsetBy: 3)) }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: "\(day)T\(minute)\(seconds)\(zone)")
+    }
+
+    /// A span written in words or units at the start of a text: "3h 12m", "2 hours 5 minutes", "45 minutes",
+    /// "1.5 hours", "30s", "2 days". Nil when it doesn't start with one.
+    static func spokenDuration(_ text: String) -> TimeInterval? {
+        let pattern = #"^\s*(?:(\d+(?:\.\d+)?)\s*(d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)\b[\s,]*(?:and\s+)?)+"#
+        guard let whole = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = whole.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range, in: text) else { return nil }
+        let span = String(text[range])
+        guard let part = try? NSRegularExpression(pattern: #"(\d+(?:\.\d+)?)\s*(d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)\b"#,
+                                                  options: [.caseInsensitive]) else { return nil }
+        var total: TimeInterval = 0
+        for piece in part.matches(in: span, range: NSRange(span.startIndex..., in: span)) {
+            guard let numberRange = Range(piece.range(at: 1), in: span), let unitRange = Range(piece.range(at: 2), in: span),
+                  let value = Double(span[numberRange]) else { continue }
+            switch span[unitRange].lowercased().first {
+            case "d": total += value * 86_400
+            case "h": total += value * 3_600
+            case "m": total += value * 60
+            default: total += value
+            }
+        }
+        return total > 0 ? total : nil
+    }
+
+    /// The status line for a used-up plan window: "the 5-hour usage limit is used up — it resets in 3h 12m".
+    public static func usageReason(_ limit: UsageLimit, status: Int) -> String {
+        let name = limit.window.label.map { "the \($0) usage limit" } ?? "the plan's usage limit"
+        if let resetsIn = limit.resetsIn {
+            return "\(name) is used up (HTTP \(status)) — it resets in \(spoken(resetsIn)), and the chat carries on then"
+        }
+        return "\(name) is used up (HTTP \(status)) — waiting for it to reset; the chat carries on by itself"
+    }
+
+    /// Whether a status line from `reason(for:)` is a used-up plan window's (see `usageReason`).
+    public static func isUsageReason(_ reason: String) -> Bool {
+        reason.contains("usage limit is used up")
+    }
+
+    /// "4h 59m", "12m", "40s".
+    public static func spoken(_ seconds: TimeInterval) -> String {
+        let s = Int(max(0, seconds).rounded())
+        if s >= 86_400 { return "\(s / 86_400)d \((s % 86_400) / 3_600)h" }
+        if s >= 3_600 { return "\(s / 3_600)h \((s % 3_600) / 60)m" }
+        if s >= 60 { return "\(s / 60)m" }
+        return "\(s)s"
     }
 
     /// Whether a 429's body says the quota or plan allowance is used up (as opposed to "slow down"): OpenAI's
@@ -196,6 +452,8 @@ public enum RequestRetry {
     /// Classify a model-call failure.
     public static func disposition(for error: Error) -> RetryDisposition {
         if error is CancellationError { return .fail }
+        // A used-up plan window heals by waiting, whatever status it came with (Kimi Code sends some as a 403).
+        if usageLimit(for: error) != nil { return .untilAvailable }
         if let llm = error as? LLMError {
             switch llm {
             case .noModel, .unsupported, .overflow:
@@ -276,6 +534,13 @@ public enum RequestRetry {
     /// A short, plain reason for the status line ("timed out", "server unreachable").
     public static func reason(for error: Error) -> String {
         if let llm = error as? LLMError {
+            if let limit = usageLimit(for: error) {
+                switch llm {
+                case .throttled(let code, _, _), .http(let code, _), .rejected(let code, _, _, _):
+                    return usageReason(limit, status: code)
+                default: break
+                }
+            }
             switch llm {
             case .throttled(let code, _, let body):
                 if isQuotaExhausted(body) { return "the usage quota is used up for now (HTTP \(code))" }

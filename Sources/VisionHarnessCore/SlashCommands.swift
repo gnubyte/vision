@@ -28,6 +28,10 @@ public enum SlashCommand: Equatable, Sendable {
     case gitSync(String?)
     /// The model servers subagents run on, how busy each is, and what is running.
     case agents
+    /// Show or set "Keep computer awake": on, off, or on with the display kept on too.
+    case awake(String?)
+    /// Show or set Periscope capture for this app (open-model chats recorded for training), or export now.
+    case periscope(String?)
     case help
 
     public struct Info: Sendable {
@@ -51,6 +55,8 @@ public enum SlashCommand: Equatable, Sendable {
         .init(usage: "/queue", summary: "Start the task queue — it works queued tasks one at a time, unattended"),
         .init(usage: "/git-sync on|off", summary: "Keep this chat's branch synced with origin before turns (fetch/pull/push, never force)"),
         .init(usage: "/agents", summary: "Show the model servers subagents run on, how busy each is, and what is running now"),
+        .init(usage: "/awake [on|off|display]", summary: "Keep the computer from sleeping while it's on (display: keep the screen on too)"),
+        .init(usage: "/periscope [on|off|export]", summary: "Record open-model chats for Periscope training, or export this chat's capture now"),
         .init(usage: "/help", summary: "List commands"),
     ]
 
@@ -72,6 +78,8 @@ public enum SlashCommand: Equatable, Sendable {
         case "/queue": return .queue
         case "/git-sync", "/gitsync", "/sync": return .gitSync(arg)
         case "/agents", "/fleet", "/servers": return .agents
+        case "/awake", "/caffeinate", "/keep-awake": return .awake(arg)
+        case "/periscope", "/capture": return .periscope(arg)
         case "/help", "/?", "/commands": return .help
         default: return nil
         }

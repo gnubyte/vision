@@ -62,11 +62,11 @@ private struct GeneralSettings: View {
 
     var body: some View {
         Form {
-            Section("Permissions for new chats") {
+            Section("Permissions (every chat, open ones included)") {
                 ForEach(PermissionPreset.allCases, id: \.self) { preset in
                     // The whole row — circle, name and description — is the button.
                     Button {
-                        model.config.preset = preset.rawValue
+                        model.transport.applyPreset(preset)
                     } label: {
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: model.config.asPreset == preset
@@ -90,6 +90,49 @@ private struct GeneralSettings: View {
 
             VoiceSettingsSection()
 
+            Section("Power") {
+                Toggle(isOn: Binding(get: { model.config.keepComputerAwake },
+                                     set: { model.transport.setKeepComputerAwake($0) })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Keep computer awake")
+                        Text("While it's on, the Mac doesn't idle-sleep, whether or not an agent is working (Vision always stays up while agents work). Closing the lid still sleeps a Mac on battery. Also in the toolbar's cup and /awake.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Toggle("Keep the display on too", isOn: Binding(get: { model.config.keepDisplayAwake },
+                                                               set: { model.transport.setKeepComputerAwake(model.config.keepComputerAwake, display: $0) }))
+                    .disabled(!model.config.keepComputerAwake)
+            }
+            Section("Usage limits") {
+                Toggle(isOn: Binding(get: { model.config.waitOutUsageLimits }, set: { model.config.waitOutUsageLimits = $0 })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Wait out usage limits and carry on")
+                        Text("When a provider says its usage window is spent (HTTP 429 — Kimi Code's five-hour limit, for one), the chat waits until the window resets, with a countdown, and then picks up where it stopped by itself.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            Section("Periscope") {
+                Toggle(isOn: Binding(get: { model.config.periscopeCapture }, set: { model.config.periscopeCapture = $0 })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Record open-model chats for Periscope")
+                        Text("Each answer from an open model (the Spark, a local server, Qwen, Gemma, Llama, GLM, Kimi, DeepSeek…) is saved with the conversation it answered and the point you accepted or corrected it — your next message, a reply's right-click menu, or /periscope accept|reject. Periscope ▸ Strands turns these into weights. Hosted closed models are never recorded.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                HStack {
+                    TextField("Folder", text: Binding(get: { model.config.periscopeFolder }, set: { model.config.periscopeFolder = $0 }),
+                              prompt: Text(PeriscopeCapture.defaultFolder.path))
+                    Button("Show") {
+                        let folder = model.transport.periscopeFolder
+                        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(folder)
+                    }
+                }
+            }
             Section("Chats") {
                 Picker("Name chats", selection: Binding(
                     get: { model.config.chatNaming },

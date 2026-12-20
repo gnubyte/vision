@@ -284,7 +284,11 @@ public struct Engine: Sendable {
         self.config = config
         self.workspace = workspace
         self.policy = policy
-        self.permissionGate = permissionGate
+        // Full access means nothing asks: not the shell, not a plugin, not a device, not an "ask first" vault
+        // credential, not a paid integration. Every tool's question goes through this gate, and so does every
+        // subagent's (they inherit it), so answering here covers them all. Plan mode's refusals are denials, not
+        // questions, and still apply under the plan preset.
+        self.permissionGate = PermissionPolicy.gate(permissionGate, for: policy.preset)
         self.onTodos = onTodos
         self.compaction = compaction
         self.computerGrants = computerGrants
@@ -558,8 +562,17 @@ public struct Engine: Sendable {
                     // chats that failed together don't retry together.
                     let delay = RequestRetry.wait(backoff: config.retry.delay(failures), after: error)
                     sink(.retrying(attempt: failures, delay: delay, reason: RequestRetry.reason(for: error)))
-                    if delay > 0 {
-                        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    if let override = RequestRetry.sleepOverride {
+                        override(delay)
+                    } else if delay > 0 {
+                        // By the wall clock, a minute at a time: a usage window's wait runs for hours, and a Mac that
+                        // slept through part of it should try again when the reset has passed, not hours late.
+                        let deadline = Date().addingTimeInterval(delay)
+                        var left = deadline.timeIntervalSinceNow
+                        while left > 0 {
+                            try await Task.sleep(nanoseconds: UInt64(min(left, 60) * 1_000_000_000))
+                            left = deadline.timeIntervalSinceNow
+                        }
                     }
                     if Task.isCancelled { throw CancellationError() }
                     if let reroute, let route = await reroute() {

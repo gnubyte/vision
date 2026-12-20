@@ -56,6 +56,11 @@ public final class AppConfig {
         static let maxImages = "images.perRequest.v1"
         static let learnedImageLimits = "images.learnedLimits.v1"
         static let additionalFolders = "additionalFolders.v1"
+        static let keepAwake = "power.keepAwake.v1"
+        static let keepDisplayAwake = "power.keepDisplayAwake.v1"
+        static let periscopeCapture = "periscope.capture.v1"
+        static let periscopeFolder = "periscope.folder.v1"
+        static let waitOutUsageLimits = "limits.waitOut.v1"
     }
 
     private let defaults: UserDefaults
@@ -131,6 +136,25 @@ public final class AppConfig {
     public var computerToolsEnabled: Bool = true { didSet { save(computerToolsEnabled, Keys.computerTools) } }
     /// The browser_* tools offered to the agent, through the user's own browser (Ludworks Browser).
     public var browserToolsEnabled: Bool = true { didSet { save(browserToolsEnabled, Keys.browserTools) } }
+
+    // Power.
+    /// "Keep computer awake": while on, the Mac doesn't idle-sleep at all, whether or not an agent is working (on top
+    /// of the hold Vision always takes while agents work). See `AppTransport.reconcileKeepComputerAwake`.
+    public var keepComputerAwake = false { didSet { save(keepComputerAwake, Keys.keepAwake) } }
+    /// With `keepComputerAwake`: the display stays on too.
+    public var keepDisplayAwake = false { didSet { save(keepDisplayAwake, Keys.keepDisplayAwake) } }
+
+    // Periscope (training capture for open models).
+    /// Record open-model chats for Periscope: each turn's transcript and the point the user accepted the answer
+    /// (see `PeriscopeCapture`).
+    public var periscopeCapture = false { didSet { save(periscopeCapture, Keys.periscopeCapture) } }
+    /// Where captures are written; empty means the default (`PeriscopeCapture.defaultFolder`).
+    public var periscopeFolder = "" { didSet { save(periscopeFolder, Keys.periscopeFolder) } }
+
+    // Usage limits.
+    /// When a provider answers 429 with a usage window (Kimi Code's five-hour limit and the like), wait until it
+    /// resets and carry on by itself, instead of failing the turn.
+    public var waitOutUsageLimits = true { didSet { save(waitOutUsageLimits, Keys.waitOutUsageLimits) } }
 
     // The plan panel.
     /// Whether the plan panel is showing (it follows whichever chat is selected).
@@ -596,6 +620,11 @@ public final class AppConfig {
         chatNaming = ChatNamingMode(rawValue: defaults.string(forKey: Keys.chatNaming) ?? "") ?? .keepUp
         maxImagesPerRequest = defaults.object(forKey: Keys.maxImages) as? Int ?? ImageBudget.defaultMaxImages
         learnedImageLimits = defaults.dictionary(forKey: Keys.learnedImageLimits) as? [String: Int] ?? [:]
+        keepComputerAwake = defaults.bool(forKey: Keys.keepAwake)
+        keepDisplayAwake = defaults.bool(forKey: Keys.keepDisplayAwake)
+        periscopeCapture = defaults.bool(forKey: Keys.periscopeCapture)
+        periscopeFolder = defaults.string(forKey: Keys.periscopeFolder) ?? ""
+        waitOutUsageLimits = defaults.object(forKey: Keys.waitOutUsageLimits) as? Bool ?? true
     }
 
     // Each setting writes only its own key when it changes. Rewriting the whole configuration on every set (all

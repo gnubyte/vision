@@ -118,6 +118,13 @@ public final class AppTransport {
     public private(set) var runningAutomations: Set<String> = []
     /// How engines retry model calls that fail transiently (tests shorten it).
     @ObservationIgnored var retryPolicy: RetryPolicy = .standard
+    /// `retryPolicy`, with the "Wait out usage limits" setting applied: a used-up plan window (Kimi Code's five-hour
+    /// limit) is waited out and the turn carries on by itself, or ends the turn at once when the setting is off.
+    var usageAwareRetry: RetryPolicy {
+        var policy = retryPolicy
+        policy.waitsOutUsageLimits = config.waitOutUsageLimits
+        return policy
+    }
     /// Pause before re-running a goal round that failed on an error, by how
     /// many rounds in a row have failed (tests shorten it).
     @ObservationIgnored var goalErrorBackoff: @Sendable (Int) -> TimeInterval = { RequestRetry.backoff(attempt: $0 + 1) }
@@ -273,6 +280,8 @@ public final class AppTransport {
         var devices: String? = nil
         /// The integrations whose key is saved: their tools and the prompt's lines about them.
         var integrations: Set<Integration> = []
+        /// "Wait out usage limits" (the engine's retry policy carries it).
+        var waitsOutUsageLimits = true
     }
 
     /// Everything about skills one turn needs: what exists, what's on, and the prompt text.
@@ -1334,6 +1343,7 @@ public final class AppTransport {
     public func watchKeepAwake(safetyInterval: TimeInterval = 60) {
         guard !watchingAwake else { return }
         watchingAwake = true
+        reconcileKeepComputerAwake()
         trackKeepAwake()
         keepAwakeCheck = Task { [weak self] in
             while !Task.isCancelled {
@@ -1344,6 +1354,158 @@ public final class AppTransport {
         }
     }
 
+    // MARK: Periscope capture
+
+    @ObservationIgnored private var periscopeCaptures: [String: PeriscopeChatCapture] = [:]
+
+    /// Where captures are written: the setting's folder, or the default one inside Vision's data folder (where
+    /// Periscope looks).
+    var periscopeFolder: URL {
+        let custom = config.periscopeFolder.trimmingCharacters(in: .whitespaces)
+        return custom.isEmpty ? PeriscopeCapture.defaultFolder
+            : URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+    }
+
+    func periscopeCapture(for vm: SessionVM) -> PeriscopeChatCapture {
+        let folder = periscopeFolder
+        if let existing = periscopeCaptures[vm.id], existing.file.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL {
+            return existing
+        }
+        let capture = PeriscopeChatCapture(chatID: vm.id, folder: folder)
+        periscopeCaptures[vm.id] = capture
+        return capture
+    }
+
+    /// Whether this chat's turns are recorded for Periscope: the setting is on and the chat runs on an open model.
+    func periscopeRecords(_ vm: SessionVM, profile: ProviderProfile?) -> Bool {
+        guard config.periscopeCapture, let profile else { return false }
+        return PeriscopeCapture.isOpenModel(model: profile.model, privateRoute: profile.isPrivateRoute)
+    }
+
+    /// A turn ended: record it for Periscope (unjudged until the person reacts).
+    func periscopeRecord(_ vm: SessionVM, profile: ProviderProfile, result: RunResult) {
+        guard periscopeRecords(vm, profile: profile) else { return }
+        let capture = periscopeCapture(for: vm)
+        let title = vm.title, model = profile.model, route = profile.displayName
+        let transcript = result.messages, answer = result.finalText
+        capture.queue.async { capture.record(title: title, model: model, route: route, transcript: transcript, response: answer) }
+    }
+
+    /// The person wrote again: their words judge the last answer (accepted, corrected, or moved on).
+    func periscopeHeard(_ text: String, vm: SessionVM) {
+        guard config.periscopeCapture else { return }
+        let capture = periscopeCapture(for: vm)
+        capture.queue.async { capture.heard(text) }
+    }
+
+    /// The person marked an answer themselves (the reply's menu, `/periscope accept|reject`).
+    public func periscopeMark(_ verdict: PeriscopeVerdict, note: String? = nil, response: String? = nil, sessionID: String) {
+        guard let vm = sessions.first(where: { $0.id == sessionID }) else { return }
+        let capture = periscopeCapture(for: vm)
+        capture.queue.async { [weak vm] in
+            let marked = capture.mark(verdict, note: note, response: response)
+            Task { @MainActor in
+                vm?.note(marked ? "Periscope: marked as \(verdict == .accepted ? "right" : "wrong")\(note.map { " — “\($0)”" } ?? "")."
+                         : "Periscope has no recorded answer in this chat to mark yet (turn capture on with `/periscope on`).")
+            }
+        }
+    }
+
+    func periscopeGoalCompleted(_ vm: SessionVM) {
+        guard config.periscopeCapture, let capture = periscopeCaptures[vm.id] else { return }
+        capture.queue.async { capture.goalCompleted() }
+    }
+
+    func periscopeCommand(_ arg: String?, vm: SessionVM) {
+        let raw = (arg ?? "").trimmingCharacters(in: .whitespaces)
+        let word = raw.split(separator: " ", maxSplits: 1).first.map { $0.lowercased() } ?? ""
+        let rest = raw.split(separator: " ", maxSplits: 1).dropFirst().first.map(String.init)
+        switch word {
+        case "on", "true", "start":
+            config.periscopeCapture = true
+            let open = periscopeRecords(vm, profile: config.activeProvider)
+            vm.note("Periscope capture is on: chats with open models are recorded to \(periscopeFolder.path), with the point you accept or correct each answer. Open Periscope ▸ Strands to learn from them."
+                    + (open ? "" : " (This chat's model isn't an open one, so this chat isn't recorded.)"))
+        case "off", "false", "stop":
+            config.periscopeCapture = false
+            vm.note("Periscope capture is off. What was recorded stays in \(periscopeFolder.path).")
+        case "accept", "right", "good", "yes", "+":
+            periscopeMark(.accepted, note: rest, sessionID: vm.id)
+        case "reject", "wrong", "bad", "no", "-":
+            periscopeMark(.corrected, note: rest, sessionID: vm.id)
+        case "folder":
+            if let rest, !rest.isEmpty {
+                config.periscopeFolder = rest
+                vm.note("Periscope captures now go to \(periscopeFolder.path). Add it in Periscope ▸ Strands if it isn't one Periscope already scans.")
+            } else {
+                vm.note("Periscope captures go to \(periscopeFolder.path).")
+            }
+        case "export", "show", "reveal":
+            let capture = periscopeCapture(for: vm)
+            let file = capture.file
+            capture.queue.async { [weak vm] in
+                let count = capture.episodes.count
+                Task { @MainActor in
+                    if FileManager.default.fileExists(atPath: file.path) {
+                        NSWorkspace.shared.activateFileViewerSelecting([file])
+                        vm?.note("This chat's Periscope capture: \(file.path) (\(count) turn\(count == 1 ? "" : "s")). Periscope ▸ Strands lists it.")
+                    } else {
+                        vm?.note("Nothing recorded in this chat yet. With `/periscope on`, turns answered by an open model are recorded.")
+                    }
+                }
+            }
+        case "":
+            let open = periscopeRecords(vm, profile: config.activeProvider) || (!config.periscopeCapture && PeriscopeCapture.isOpenModel(model: config.activeProvider?.model ?? "", privateRoute: config.activeProvider?.isPrivateRoute ?? false))
+            vm.note(config.periscopeCapture
+                    ? "Periscope capture is on (\(periscopeFolder.path))\(open ? "" : "; this chat's model isn't an open one, so it isn't recorded"). `/periscope accept` or `/periscope reject <why>` marks the last answer; `/periscope off` stops."
+                    : "Periscope capture is off. `/periscope on` records chats with open models — each answer and whether you accepted it — for Periscope to learn weights from.")
+        default:
+            vm.note("Usage: `/periscope on|off|accept [note]|reject [why]|export|folder <path>`")
+        }
+    }
+
+    // MARK: Keep computer awake (the setting)
+
+    /// The hold "Keep computer awake" takes, separate from the agents-are-working one: it stays for as long as the
+    /// setting is on, work or no work.
+    @ObservationIgnored private var manualAwakeActivity: NSObjectProtocol?
+    /// The display option the current hold was taken with (a change takes a new one).
+    @ObservationIgnored private var manualAwakeKeepsDisplay = false
+
+    /// What the setting holds: system idle sleep off, and the display's too when asked. App Nap and sudden termination
+    /// stay off while it's held, so a long unattended run isn't throttled.
+    nonisolated static func keepAwakeOptions(display: Bool) -> ProcessInfo.ActivityOptions {
+        var options: ProcessInfo.ActivityOptions = [.userInitiated, .idleSystemSleepDisabled, .suddenTerminationDisabled]
+        if display { options.insert(.idleDisplaySleepDisabled) }
+        return options
+    }
+
+    /// Whether the setting's hold is in force right now.
+    var isHoldingComputerAwake: Bool { manualAwakeActivity != nil }
+
+    /// Take or release the setting's hold to match `config.keepComputerAwake` (and `keepDisplayAwake`). Cheap; call
+    /// it whenever either changes, and at launch.
+    public func reconcileKeepComputerAwake() {
+        let wanted = config.keepComputerAwake
+        let display = config.keepDisplayAwake
+        if let activity = manualAwakeActivity, !wanted || display != manualAwakeKeepsDisplay {
+            ProcessInfo.processInfo.endActivity(activity)
+            manualAwakeActivity = nil
+        }
+        guard wanted, manualAwakeActivity == nil else { return }
+        manualAwakeActivity = ProcessInfo.processInfo.beginActivity(
+            options: Self.keepAwakeOptions(display: display),
+            reason: display ? "Keep computer awake (display on)" : "Keep computer awake")
+        manualAwakeKeepsDisplay = display
+    }
+
+    /// Turn "Keep computer awake" on or off (the toolbar's cup, Settings, `/awake`).
+    public func setKeepComputerAwake(_ on: Bool, display: Bool? = nil) {
+        config.keepComputerAwake = on
+        if let display { config.keepDisplayAwake = display }
+        reconcileKeepComputerAwake()
+    }
+
     /// Stop following the work and let the Mac sleep (tests).
     func stopWatchingKeepAwake() {
         watchingAwake = false
@@ -1352,6 +1514,10 @@ public final class AppTransport {
         if let activity = awakeActivity {
             ProcessInfo.processInfo.endActivity(activity)
             awakeActivity = nil
+        }
+        if let activity = manualAwakeActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            manualAwakeActivity = nil
         }
     }
 
@@ -1969,7 +2135,7 @@ public final class AppTransport {
                                         contextWindow: window,
                                         thinking: thinking,
                                         visionEnabled: visionOn(for: (client as? any ProviderClient)?.profile),
-                                        retry: retryPolicy)
+                                        retry: usageAwareRetry)
         // Subagents of a queue task or a /goal keep off servers that are for interactive use only.
         engineConfig.unattended = unattended
         // Background processes started in this chat (and by its subagents) belong to it.
@@ -2531,6 +2697,9 @@ public final class AppTransport {
     private func askGate(sessionID: String, gateID callID: String, name: String, detail: String) async -> Bool {
         guard let vm = sessions.first(where: { $0.id == sessionID }) else { return false }
         if Task.isCancelled { return false }
+        // Full access never asks — read live, so switching a running chat to full access mid-turn takes effect at the
+        // next question rather than the next turn (the engine it runs on was built under the old preset).
+        if vm.preset == .fullAccess { return true }
         // Tool-call ids repeat ("call-0" every turn, in every chat): key the
         // question by a token of its own, so two chats can't overwrite each
         // other's continuation and an old timer can't answer a newer question.
@@ -2563,6 +2732,23 @@ public final class AppTransport {
         gates[gateID] = nil
         vm.pendingGates.removeAll { $0.id == gateID }
         return decision
+    }
+
+    /// Set the permission preset everywhere: the default for new chats and every chat already open, saved with each.
+    /// A chat once kept the preset it was created with, so turning on full access left every existing chat asking —
+    /// the preset in the toolbar now means what it says. Switching to full access also answers yes to any question
+    /// already waiting, so a turn stalled on one carries on.
+    public func applyPreset(_ preset: PermissionPreset) {
+        config.preset = preset.rawValue
+        for vm in sessions where vm.preset != preset {
+            vm.preset = preset
+            log.upsert(id: vm.id, cwd: vm.cwd, title: vm.title, preset: preset.rawValue)
+        }
+        guard preset == .fullAccess else { return }
+        for vm in sessions where !vm.pendingGates.isEmpty {
+            resolveAllGates(for: vm.id, with: true)
+            vm.pendingGates.removeAll()
+        }
     }
 
     /// Answer a pending gate from the UI.
@@ -2614,6 +2800,8 @@ public final class AppTransport {
             runCommand(command, vm: vm)
             return true
         }
+        // What the person writes after an answer tells Periscope how they took it.
+        periscopeHeard(text, vm: vm)
         // "/deploy staging": a skill or command invoked by name.
         if attachments.isEmpty, let (skill, args) = matchSkillCommand(text, vm: vm),
            let expanded = invocationText(skill, arguments: args) {
@@ -2730,6 +2918,28 @@ public final class AppTransport {
 
         case .agents:
             agentsCommand(vm)
+
+        case .awake(let arg):
+            switch (arg ?? "").lowercased() {
+            case "off", "false", "no":
+                setKeepComputerAwake(false)
+                vm.note("Keep computer awake is off: the Mac sleeps as usual (it still stays up while agents work).")
+            case "display", "screen":
+                setKeepComputerAwake(true, display: true)
+                vm.note("Keep computer awake is on, display included: neither the Mac nor its screen sleeps until you turn it off (`/awake off`).")
+            case "on", "true", "yes":
+                setKeepComputerAwake(true, display: false)
+                vm.note("Keep computer awake is on: the Mac won't idle-sleep until you turn it off (`/awake off`). The screen can still sleep; `/awake display` keeps it on too.")
+            case "":
+                vm.note(config.keepComputerAwake
+                        ? "Keep computer awake is on\(config.keepDisplayAwake ? ", display included" : ""). `/awake off` turns it off."
+                        : "Keep computer awake is off. `/awake on` keeps the Mac from sleeping; `/awake display` keeps the screen on too.")
+            default:
+                vm.note("Usage: `/awake on|off|display`")
+            }
+
+        case .periscope(let arg):
+            periscopeCommand(arg, vm: vm)
 
         case .goalResume:
             guard vm.goalCheckpoint != nil || vm.lastGoal != nil || Self.lastGoal(in: vm.entries) != nil else {
@@ -3889,7 +4099,8 @@ public final class AppTransport {
                             backups: backups, servers: subagentServerEntries, unattended: unattended,
                             folders: vm.additionalFolders, agentMode: vm.isAgent,
                             agentSkills: config.agentSavesSkills, imageLimit: imageLimit(for: profile),
-                            devices: deviceBlock(for: vm), integrations: config.configuredIntegrations)
+                            devices: deviceBlock(for: vm), integrations: config.configuredIntegrations,
+                            waitsOutUsageLimits: config.waitOutUsageLimits)
         if let previous = engineKeys[sessionID], previous.profile.model != profile.model {
             vm.note("The server is now serving `\(profile.model)` (was `\(previous.profile.model)`) — switched to it, \(window.formatted())-token window.")
         }
@@ -3961,6 +4172,7 @@ public final class AppTransport {
         }
         vm.retry = nil
         if isLive(vm) { transcripts[sessionID] = result.messages }
+        periscopeRecord(vm, profile: profile, result: result)
         vm.lastUsage = result.usage
         // A mask report still waiting for an answer to sit on goes on the turn's last answer.
         if let pending = vm.pendingMask, let answer = vm.currentAnswerID {
@@ -4072,7 +4284,9 @@ public final class AppTransport {
             vm.retry = .init(attempt: attempt, reason: reason, nextAttempt: Date().addingTimeInterval(delay))
             Log.network.info("chat \(sessionID, privacy: .public): model call retrying (attempt \(attempt), in \(Int(delay))s): \(reason, privacy: .private)")
             if attempt == 1 {
-                let text = "⚠️ The model didn't answer (\(reason)). Retrying automatically until it's available — press Stop to give up."
+                let text = RequestRetry.isUsageReason(reason)
+                    ? "⏸ Paused: \(reason). Waiting it out — the chat picks up where it stopped as soon as the limit resets (press Stop to give up)."
+                    : "⚠️ The model didn't answer (\(reason)). Retrying automatically until it's available — press Stop to give up."
                 vm.note(text)
                 log.recordItem(sessionID, kind: "notice", text: text, toolName: nil, argSummary: nil, output: nil, isError: false)
                 if let taskID = queueSessions[sessionID] {
@@ -4597,7 +4811,10 @@ public final class AppTransport {
         vm.namingActivity.turns += 1
         let edits = vm.fileEdits.count > editsBefore ? vm.fileEdits[editsBefore...].map { $0.edit.path } : []
         vm.namingActivity.add(files: edits.map { URL(fileURLWithPath: $0).lastPathComponent })
-        if goalCompleted { vm.namingActivity.goalCompleted = true }
+        if goalCompleted {
+            vm.namingActivity.goalCompleted = true
+            periscopeGoalCompleted(vm)
+        }
         if planCompleted { vm.namingActivity.planCompleted = true }
         if let goal { vm.namingActivity.goal = goal }
         let decision = ChatNaming.decide(mode: config.chatNaming, source: titleSource(of: vm),

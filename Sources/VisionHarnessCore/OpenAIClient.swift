@@ -561,6 +561,13 @@ public struct OpenAIClient: LLMClient {
     /// the server named a longer one). Nil for anything else, which stays an ordinary HTTP error.
     static func throttle(status: Int, headers: [AnyHashable: Any], body: String, now: Date = Date()) -> LLMError? {
         guard status == 429 || status == 503 else { return nil }
+        // A used-up plan window (Kimi Code's five-hour or weekly limit): wait until it resets — the time the reply or
+        // its headers name, else the window's own probe interval — past the hour a plain Retry-After is held to.
+        if status == 429, let limit = RequestRetry.usageLimit(in: body, now: now) {
+            let named = RequestRetry.retryAfter(headers: headers, now: now)
+            let wait = min(max(named ?? 0, limit.wait), RequestRetry.longestUsageWait)
+            return .throttled(status: status, retryAfter: wait, body: body)
+        }
         let named = RequestRetry.retryAfter(headers: headers, now: now).map { min($0, RequestRetry.longestHint) }
         if status == 429, RequestRetry.isQuotaExhausted(body) {
             return .throttled(status: status, retryAfter: max(named ?? 0, RequestRetry.quotaWait), body: body)

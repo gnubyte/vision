@@ -659,7 +659,7 @@ struct SetupWizard: View {
     private var permissionStep: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("How much can the agent do?").font(.title2.weight(.semibold))
-            Text("This is the preset new chats start with. Each chat keeps the preset it was created with.")
+            Text("This applies to every chat, the ones already open included. You can change it any time from the toolbar.")
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -815,7 +815,7 @@ struct SetupWizard: View {
             saveProvider()
             step = .permissions
         case .permissions:
-            model.config.preset = preset.rawValue
+            model.transport.applyPreset(preset)
             step = .project
         case .done:
             finish()
@@ -826,7 +826,7 @@ struct SetupWizard: View {
 
     private func finish() {
         saveProvider()
-        model.config.preset = preset.rawValue
+        model.transport.applyPreset(preset)
         model.config.wizardCompleted = true
         if model.transport.sessions.isEmpty { model.newChat() }
         dismiss()

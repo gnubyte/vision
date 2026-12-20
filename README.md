@@ -1172,18 +1172,68 @@ working in March 2027).
 
 ## Permissions
 
-The shield in the toolbar sets the preset new chats start with; a chat keeps the preset it was
-created with.
+The shield in the toolbar (or Settings ▸ General) sets the preset for every chat at once, the ones already open
+included, and new chats start with it. Under **Full access** nothing asks, ever: shell commands, writes anywhere,
+plugin commands, phones and simulators, model-server changes, paid integrations (ElevenLabs, Meshy), browser
+actions and "ask first" vault credentials all go ahead, in the chat and in every subagent it starts. Switching a
+chat to Full access while a question is waiting answers it yes. Credentials marked **Never** in the vault stay
+off-limits.
 
 | Preset | Files | Shell |
 |---|---|---|
 | **Workspace write** | reads anywhere; writes inside the project proceed, outside it asks | mutating commands ask |
 | **Plan only** | reads anywhere; every write asks | every command asks, and the agent is told to produce a plan |
-| **Full access** | writes anywhere without asking | runs without asking |
+| **Full access** | writes anywhere without asking | runs without asking; no other tool asks either |
 
-A gate appears inline above the composer with the exact path or command. Denying it writes the
+A gate appears inline above the composer with the exact path or command. Its buttons stay on the first line and
+a long command or script shows its first few lines, with **Show all** opening the rest in a scroll view of its own,
+so a long script never pushes the question off the bottom of the window. **Full access** on the card switches every
+chat to Full access and answers the question yes. Denying it writes the
 refusal into the transcript as the tool's *result*, along with an instruction not to retry — without
 that, models generally attempt the same write three more times.
+
+## Usage limits (Kimi Code's five-hour window)
+
+A provider that says its usage allowance is spent — Kimi Code's *“You've reached your 5-hour usage limit. Your quota
+will reset when the current 5-hour window ends.”*, its weekly (7-day) limit, a coding plan's *“usage limit reached,
+resets at …”* — doesn't end the turn. The chat pauses with a countdown (“Paused: the 5-hour usage limit is used up —
+checking again in 4m 59s”), waits, and picks up exactly where it stopped once the window resets, also in a `/goal` or
+a queue task. When the reply names a reset time (a `reset_at` field, a date, “resets in 3h 12m”) the wait runs to it,
+even hours out; Kimi names none, so a five-hour window is checked every five minutes (a weekly one every thirty),
+and a refused check costs nothing. Kimi sends some of these as a 403, which counts too. The wait runs by the wall
+clock, so a Mac that slept through part of it tries again as soon as the reset has passed. **Settings ▸ General ▸
+Usage limits** turns it off (the turn then ends at the first refusal).
+
+## Keep computer awake
+
+Vision always keeps the Mac from idle-sleeping while an agent works. **Keep computer awake** (the cup in the toolbar,
+**Settings ▸ General ▸ Power**, or `/awake on`) keeps it up whether or not anything is running, until you turn it off
+(`/awake off`); **Keep the display on too** (`/awake display`) stops the screen sleeping as well. It is a power
+assertion, like `caffeinate`: closing the lid of a Mac on battery still sleeps it.
+
+## Periscope (learning weights from what you accept)
+
+[Periscope](https://github.com/gnubyte/periscope) opens a local model up: map it, trace it, edit its weights. With
+**Settings ▸ General ▸ Periscope ▸ Record open-model chats** on (or `/periscope on`), every answer an open model gives
+in Vision — the Spark, a local or LAN server, or a hosted open family (Qwen, Gemma, Llama, GLM, Kimi, DeepSeek,
+MiniMax, gpt-oss…) — is saved with the conversation it answered and the point you accepted or corrected it. Closed
+hosted models are never recorded.
+
+How it reads you:
+
+- **Your next message.** “thanks”, “perfect”, “lgtm”, 👍 accepts; “no…”, “that's not…”, “still broken” corrects (and
+  the answer you then accept is linked to the one you corrected: a preference pair); going on to something else is
+  a weak accept.
+- **Explicitly.** Right-click a reply ▸ **Periscope: This Was Right / This Was Wrong**, or `/periscope accept [note]`
+  and `/periscope reject <why>` for the last answer. A `/goal` that ends complete accepts its last answer.
+
+Each chat is one file, `periscope-captures/<chat>.jsonl` in Vision's data folder (`/periscope export` shows it;
+`/periscope folder <path>` moves them), one `periscope.trace/1` JSON object per turn: `messages` (what the model
+saw), `steps` (its tool calls and results), `response`, `verdict` (accepted, corrected, unrated), `signal` (explicit,
+followup, moved_on, goal_complete), `feedback` (your words), `accepted_at` and `correction_of`. Periscope's
+**Strands** screen lists them, replays the accepted moments through the model with its hooks on to find where that
+behaviour lives, and learns a weight change there that you can switch on, merge into the model, carry to another
+model, or export to Ollama.
 
 ## Stopping
 
