@@ -430,7 +430,12 @@ public struct KnowledgeIndex: Sendable {
             s += (idf[t] ?? 0) * Double(tf) * (k1 + 1) / (Double(tf) + norm)
         }
         if boost > 0, s > 0 {
-            let best = d.names.filter { Self.containsRun(q, $0) }.map { $0.reduce(0) { $0 + (idf[$1] ?? 0) } }.max() ?? 0
+            var best = 0.0
+            for name in d.names where Self.containsRun(q, name) {
+                var sum = 0.0
+                for word in name { sum += idf[word] ?? 0 }
+                best = max(best, sum)
+            }
             s += boost * best
         }
         return s
@@ -440,9 +445,17 @@ public struct KnowledgeIndex: Sendable {
     public func search(_ query: String, k: Int = 5, minScore: Double = 0.0) -> [(score: Double, statement: String, source: String)] {
         let q = Self.tokens(query)
         guard k > 0, !q.isEmpty, !docs.isEmpty else { return [] }
-        let scored = docs.indices.map { (score(q, docs[$0]), $0) }.filter { $0.0 > minScore }
-            .sorted { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1 < $1.1 }
-        return scored.prefix(k).map { (score: $0.0, statement: docs[$0.1].statement, source: docs[$0.1].source) }
+        var scored: [(score: Double, index: Int)] = []
+        for i in docs.indices {
+            let s = score(q, docs[i])
+            if s > minScore { scored.append((score: s, index: i)) }
+        }
+        scored.sort { a, b in a.score != b.score ? a.score > b.score : a.index < b.index }
+        var out: [(score: Double, statement: String, source: String)] = []
+        for hit in scored.prefix(k) {
+            out.append((score: hit.score, statement: docs[hit.index].statement, source: docs[hit.index].source))
+        }
+        return out
     }
 
     /// The block put in front of a question — exactly Periscope's `facts_block`:
