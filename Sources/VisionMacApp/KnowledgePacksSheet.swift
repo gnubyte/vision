@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import VisionHarnessCore
 
 /// The knowledge packs: what the user's private models should know (facts) and how they should answer (behaviours).
@@ -22,6 +23,8 @@ struct KnowledgePacksSheet: View {
             HStack {
                 Text("Knowledge Packs").font(.title3.weight(.semibold))
                 Spacer()
+                Button("Make My Own Model…", action: startWorkshop)
+                    .help("Pick a model file (.gguf); the chat's model walks you through making your own version of it with these packs, using Periscope")
                 Button("Open Folder") {
                     let root = model.config.knowledgeRoots.first!
                     try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -129,6 +132,29 @@ struct KnowledgePacksSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(24)
         }
+    }
+
+    /// Pick a model file and start the model-workshop skill in the open chat, with the selected pack.
+    private func startWorkshop() {
+        guard let session = model.selectedSession else { error = "Open a chat first: the Workshop runs in a chat."; return }
+        guard !session.running else { error = "This chat is busy. Wait for it to finish, or open another chat."; return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if let gguf = UTType(filenameExtension: "gguf") { panel.allowedContentTypes = [gguf] }
+        panel.prompt = "Use This Model"
+        panel.message = "Choose the model file (.gguf) you want your own version of."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let packName = pack?.name ?? model.config.knowledgeDefaultPack
+        let text = "/workshop \(Self.quoted(url.path)) using the pack “\(packName)”"
+        if model.send(text, in: session) { dismiss() } else { error = "The chat didn't take it. Try again in a moment." }
+    }
+
+    /// A path as one shell-style argument: quoted when it has spaces or quotes.
+    static func quoted(_ path: String) -> String {
+        guard path.contains(where: { $0 == " " || $0 == "\"" || $0 == "'" }) else { return path }
+        return "\"" + path.replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
     private func reload() {
