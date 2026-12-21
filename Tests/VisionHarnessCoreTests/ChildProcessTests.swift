@@ -26,6 +26,22 @@ final class ChildProcessTests: XCTestCase {
         return !running(marker)
     }
 
+    /// What still runs with `marker` in its command line (pid, parent, group, state, command): a failure says what
+    /// was left and whose group it was in.
+    private func leftovers(_ marker: String) -> String {
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-axww", "-o", "pid=,ppid=,pgid=,stat=,command="]
+        let pipe = Pipe()
+        ps.standardOutput = pipe
+        ps.standardError = FileHandle.nullDevice
+        guard (try? ps.run()) != nil else { return "" }
+        let listing = pipe.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        return String(decoding: listing, as: UTF8.self).split(separator: "\n")
+            .filter { $0.contains(marker) }.joined(separator: "\n")
+    }
+
     /// Kills anything a failed test left behind.
     private func reap(_ marker: String) {
         let pkill = Process()
@@ -60,7 +76,7 @@ final class ChildProcessTests: XCTestCase {
         XCTAssertEqual(result.out.count, 300_000, "what it printed before the deadline is kept")
         XCTAssertTrue(String(decoding: result.err, as: UTF8.self).contains("didn't finish within"))
         let stopped = await gone(marker)
-        XCTAssertTrue(stopped, "the helper is killed")
+        XCTAssertTrue(stopped, "the helper is killed; left: \(leftovers(marker))")
     }
 
     func testOutputBeyondTheCapIsReadAndDropped() async {
@@ -87,13 +103,13 @@ final class ChildProcessTests: XCTestCase {
         XCTAssertTrue(result.cancelled)
         XCTAssertFalse(result.ok)
         let stopped = await gone(marker)
-        XCTAssertTrue(stopped, "the whole process group is stopped")
+        XCTAssertTrue(stopped, "the whole process group is stopped; left: \(leftovers(marker))")
     }
 
     func testAStopReachesWhatTheProgramStartedAsItWent() async {
         // The program dies of the SIGTERM, but only after starting a child the signal never reached (git forking a
-        // hook or an alias's shell as the stop lands), and that child ignores SIGTERM besides. The program being gone
-        // doesn't end the stop: the child, still in its group, gets the SIGKILL.
+        // hook or an alias's shell as the stop lands). This child ignores SIGTERM besides, so only the SIGKILL ends
+        // it: the program being gone must not cancel that SIGKILL, which goes to the group the child is still in.
         let marker = "vision-late-\(UUID().uuidString.prefix(8))"
         let ready = FileManager.default.temporaryDirectory.appendingPathComponent("\(marker).ready")
         defer {
@@ -101,7 +117,7 @@ final class ChildProcessTests: XCTestCase {
             try? FileManager.default.removeItem(at: ready)
         }
         let script = """
-            trap 'sh -c "trap \\"\\" TERM; sleep 30; : \(marker)" & exit 0' TERM
+            trap 'trap "" TERM; sh -c "sleep 30; : \(marker)" & exit 0' TERM
             touch '\(ready.path)'
             while :; do sleep 1; done
             """
@@ -117,7 +133,7 @@ final class ChildProcessTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 1.5, "cancelling answers at once")
         XCTAssertTrue(result.cancelled)
         let stopped = await gone(marker)
-        XCTAssertTrue(stopped, "what it started as it went is stopped too")
+        XCTAssertTrue(stopped, "what it started as it went is stopped too; left: \(leftovers(marker))")
     }
 
     func testAQuickHelperAnswersAsSoonAsItExits() async {
@@ -230,7 +246,7 @@ final class ChildProcessTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
         XCTAssertEqual(result.code, 130)
         let stopped = await gone(marker)
-        XCTAssertTrue(stopped, "git and what it started are stopped")
+        XCTAssertTrue(stopped, "git and what it started are stopped; left: \(leftovers(marker))")
     }
 }
 
