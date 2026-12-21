@@ -281,9 +281,9 @@ public enum PeriscopeEngine {
         let books = planned.map { saysYes($0["private_data"]) } ?? saysYes(consent["private_data_ok"])
         if books {
             let titles = (planned?["private_books"] as? [Any] ?? []).compactMap { $0 as? String }.filter { !$0.isEmpty }
-            let which = titles.isEmpty ? "" : " (\(titles.joined(separator: "; ")))"
+            let which = titles.isEmpty ? "" : ": \(titles.joined(separator: "; "))"
             leaving.bookTextQuestion = "Periscope: POST /lora/cloud/submit — the training data includes text from books "
-                + "you own\(which) (personal copies, for your private use). Send that text to \(destination) too? This "
+                + "you own (personal copies, for your private use)\(which). Send that text to \(destination) too? This "
                 + "is a second, separate yes."
             leaving.bookTextDeclined = "Error: the user agreed to the upload but not to sending text from books they own "
                 + "to \(destination). Nothing was sent. Don't set consent.private_data_ok; offer a recipe made without "
@@ -410,20 +410,20 @@ public enum PeriscopeEngine {
         if saysYes(body?["delete_adapter"]) { what.append("the adapter's repository (delete_adapter)") }
         if saysYes(body?["forget_model"]) { what.append("the trained model (forget_model)") }
         if saysYes(body?["forget_job"]) { what.append("the job itself (forget_job)") }
-        let fetchFirst = "Fetch the adapter first (POST /lora/cloud/jobs/\(id)/fetch), or the paid training run is lost; "
-            + "this can't be undone."
+        let fetch = "POST /lora/cloud/jobs/\(id)/fetch"
         let declined = "Error: the user declined deleting the trained results at the provider. Nothing was deleted. Fetch "
             + "the adapter first, or forget with delete_adapter, forget_model and forget_job set to false, which deletes "
             + "only the uploaded data."
         if !what.isEmpty {
             return ("Periscope: POST \(route) — besides the uploaded data, this deletes at the provider what the paid "
-                    + "training run made: \(what.joined(separator: ", ")). " + fetchFirst, declined)
+                    + "training run made: \(what.joined(separator: ", ")). This can't be undone: fetch the adapter first "
+                    + "(\(fetch)), or the run is lost.", declined)
         }
         let unset = body?["delete_adapter"] == nil || body?["delete_adapter"] is NSNull
         guard id.hasPrefix("hf-jobs-"), unset else { return nil }
         return ("Periscope: POST \(route) — deletes the uploaded data at Hugging Face, and, if this job was submitted "
-                + "with delete_adapter, the trained adapter's repository too (send delete_adapter: false to keep it). "
-                + fetchFirst, declined)
+                + "with delete_adapter, the trained adapter's repository too (send delete_adapter: false to keep it). If "
+                + "so, fetch the adapter first (\(fetch)), or the paid run is lost: this can't be undone.", declined)
     }
 
     /// The hosts of the endpoints a body names (keys ending in "url", at the top level or one level down), for the
