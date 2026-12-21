@@ -1002,10 +1002,13 @@ it off globally and `/git-sync off` per chat; a prompt that says "don't sync" / 
 
 ## The local API server
 
-**Settings ▸ General ▸ Local API server** exposes the default model on `127.0.0.1` (default port
+**Settings ▸ General ▸ Local API server** exposes your models on `127.0.0.1` (default port
 8337) for other programs on the same Mac — an OpenAI-shaped `POST /v1/chat/completions`,
-`GET /v1/models`, and `GET /health`. It always serves whatever the main model currently is: change
-the model in the app and the next request follows. The socket is bound to loopback only.
+`GET /v1/models`, and `GET /health`. A request with no `model` (or one Vision doesn't know) gets whatever the
+main model currently is: change the model in the app and the next request follows. A request whose `model` names a
+route you've set up — by route name, model id or route id — gets that route, and `GET /v1/models` lists them all,
+main model first. User messages may carry images as `image_url` parts with `data:` URLs. The socket is bound to
+loopback only.
 
 ## Daemon mode
 
@@ -1210,6 +1213,31 @@ Vision always keeps the Mac from idle-sleeping while an agent works. **Keep comp
 **Settings ▸ General ▸ Power**, or `/awake on`) keeps it up whether or not anything is running, until you turn it off
 (`/awake off`); **Keep the display on too** (`/awake display`) stops the screen sleeping as well. It is a power
 assertion, like `caffeinate`: closing the lid of a Mac on battery still sleeps it.
+
+## Knowledge packs (teaching your private models)
+
+A **knowledge pack** is what you want your own models to know (facts) and how you want them to answer
+(behaviours), kept as plain JSON files in `~/KnowledgePacks/<pack>/` — the same folder
+[Periscope](https://github.com/gnubyte/periscope) reads, tests models against, and trains into their weights. The
+pack is the asset; a model's weights are a cache of it, so when a model ages or a better one comes out the pack
+carries over and is compiled into the new one.
+
+- **Teach This Answer to My Models** (right-click a reply) adds the answer, with the conversation it answered, to the
+  default pack as a behaviour. Marking an answer right for Periscope does the same (Settings can turn that off).
+- `/teach <fact>` adds a confirmed fact. A bare `/teach` has the chat's model — use your biggest one — go back over
+  the conversation and propose the facts and accepted answers worth keeping (`knowledge_add`, unconfirmed).
+- **Knowledge Packs (⇧⌘J)** lists the packs; proposed facts wait there until you confirm or reject them. `/packs`
+  lists them in the chat, `/packs new <name>` makes one, `/packs use <name>` picks the default.
+- **Every chat knows them now:** each message gets the confirmed facts that match it ("From your knowledge packs…"),
+  whatever the model, before anything is trained.
+- **The model can do the work:** `knowledge_search` and `knowledge_add` read and grow packs; when Periscope is
+  running (it announces itself in `~/.periscope/engine.json`) the `periscope` tool lets the model build tests, score
+  a model against a pack, train and try strands, freeze parts and export a model — asking first before changing
+  weights, unless the chat has Full access.
+- **Your big model as Periscope's teacher:** the Local API server (Settings ▸ General) now serves every route you've
+  set up, by route name or model id (`GET /v1/models` lists them; images go through as `image_url` data URLs), so
+  Periscope can call e.g. a frontier model through Vision to read PDFs, extract facts and write tests while the pack
+  is compiled into a small private model.
 
 ## Periscope (learning weights from what you accept)
 

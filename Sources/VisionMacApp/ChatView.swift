@@ -1539,6 +1539,13 @@ private struct MessageRow: View, Equatable {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(body_.text, forType: .string)
                         }
+                        // The answer, with the question it answered, goes into the default knowledge pack: what the
+                        // user's private models should learn to do.
+                        if let sessionID = model.selectedSession?.id {
+                            Button("Teach This Answer to My Models") {
+                                model.transport.teachAnswer(body_.text, sessionID: sessionID)
+                            }
+                        }
                         // Periscope learns from the answers the person says were right (and the ones they say weren't).
                         if model.config.periscopeCapture, let sessionID = model.selectedSession?.id {
                             Divider()

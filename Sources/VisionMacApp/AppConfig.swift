@@ -61,6 +61,10 @@ public final class AppConfig {
         static let periscopeCapture = "periscope.capture.v1"
         static let periscopeFolder = "periscope.folder.v1"
         static let waitOutUsageLimits = "limits.waitOut.v1"
+        static let knowledgeFolder = "knowledge.folder.v1"
+        static let knowledgeDefaultPack = "knowledge.defaultPack.v1"
+        static let knowledgeInChats = "knowledge.inChats.v1"
+        static let knowledgeFromAccepts = "knowledge.fromAccepts.v1"
     }
 
     private let defaults: UserDefaults
@@ -151,6 +155,24 @@ public final class AppConfig {
     /// Where captures are written; empty means the default (`PeriscopeCapture.defaultFolder`).
     public var periscopeFolder = "" { didSet { save(periscopeFolder, Keys.periscopeFolder) } }
 
+    // Knowledge packs (see `KnowledgePacks`): what the user's private models should know, shared with Periscope.
+    /// Where packs live; empty means the default (`~/KnowledgePacks`, or `$KNOWLEDGE_PACKS`).
+    public var knowledgeFolder = "" { didSet { save(knowledgeFolder, Keys.knowledgeFolder) } }
+    /// The pack "Teach This…", `/teach` and the agent add to when no pack is named.
+    public var knowledgeDefaultPack = "My Knowledge" { didSet { save(knowledgeDefaultPack, Keys.knowledgeDefaultPack) } }
+    /// Each turn, the confirmed facts that match the message are put in front of it (retrieval: the model knows
+    /// them now, before any training).
+    public var knowledgeInChats = true { didSet { save(knowledgeInChats, Keys.knowledgeInChats) } }
+    /// An answer marked right (a reply's menu, `/periscope accept`) is also added to the default pack as a behaviour.
+    public var knowledgeFromAccepts = true { didSet { save(knowledgeFromAccepts, Keys.knowledgeFromAccepts) } }
+
+    /// The pack folders in force.
+    public var knowledgeRoots: [URL] {
+        let custom = knowledgeFolder.trimmingCharacters(in: .whitespaces)
+        return custom.isEmpty ? KnowledgePacks.defaultRoots()
+            : [URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)]
+    }
+
     // Usage limits.
     /// When a provider answers 429 with a usage window (Kimi Code's five-hour limit and the like), wait until it
     /// resets and carry on by itself, instead of failing the turn.
@@ -235,6 +257,16 @@ public final class AppConfig {
     }
 
     public var isConfigured: Bool { activeProvider != nil }
+
+    /// Every route set up here, each with its key from the Keychain — what the local API server serves by name.
+    public var keyedRoutes: [ProviderProfile] {
+        providers.map { stored in
+            var resolved = stored
+            let key = apiKey(for: stored)
+            resolved.apiKey = key.isEmpty ? nil : key
+            return resolved
+        }
+    }
 
     /// Make this provider the active route.
     public func activate(_ provider: ProviderProfile) {
@@ -625,6 +657,10 @@ public final class AppConfig {
         periscopeCapture = defaults.bool(forKey: Keys.periscopeCapture)
         periscopeFolder = defaults.string(forKey: Keys.periscopeFolder) ?? ""
         waitOutUsageLimits = defaults.object(forKey: Keys.waitOutUsageLimits) as? Bool ?? true
+        knowledgeFolder = defaults.string(forKey: Keys.knowledgeFolder) ?? ""
+        knowledgeDefaultPack = defaults.string(forKey: Keys.knowledgeDefaultPack) ?? "My Knowledge"
+        knowledgeInChats = defaults.object(forKey: Keys.knowledgeInChats) as? Bool ?? true
+        knowledgeFromAccepts = defaults.object(forKey: Keys.knowledgeFromAccepts) as? Bool ?? true
     }
 
     // Each setting writes only its own key when it changes. Rewriting the whole configuration on every set (all

@@ -32,6 +32,11 @@ public enum SlashCommand: Equatable, Sendable {
     case awake(String?)
     /// Show or set Periscope capture for this app (open-model chats recorded for training), or export now.
     case periscope(String?)
+    /// Teach the user's private models: "/teach <fact>" adds a confirmed fact to the default pack; a bare "/teach"
+    /// has the chat's model pull facts and behaviours out of this conversation and propose them.
+    case teach(String?)
+    /// The knowledge packs: list them, open the sheet, make one, or choose the default ("/packs use <name>").
+    case packs(String?)
     case help
 
     public struct Info: Sendable {
@@ -57,6 +62,8 @@ public enum SlashCommand: Equatable, Sendable {
         .init(usage: "/agents", summary: "Show the model servers subagents run on, how busy each is, and what is running now"),
         .init(usage: "/awake [on|off|display]", summary: "Keep the computer from sleeping while it's on (display: keep the screen on too)"),
         .init(usage: "/periscope [on|off|export]", summary: "Record open-model chats for Periscope training, or export this chat's capture now"),
+        .init(usage: "/teach [fact]", summary: "Teach your private models: add a fact to your knowledge pack, or (bare) have the model propose facts from this chat"),
+        .init(usage: "/packs [new <name>|use <name>]", summary: "Your knowledge packs: list them, make one, or choose the one /teach adds to"),
         .init(usage: "/help", summary: "List commands"),
     ]
 
@@ -80,6 +87,8 @@ public enum SlashCommand: Equatable, Sendable {
         case "/agents", "/fleet", "/servers": return .agents
         case "/awake", "/caffeinate", "/keep-awake": return .awake(arg)
         case "/periscope", "/capture": return .periscope(arg)
+        case "/teach", "/remember-for-model", "/learn": return .teach(arg)
+        case "/packs", "/pack", "/knowledge": return .packs(arg)
         case "/help", "/?", "/commands": return .help
         default: return nil
         }

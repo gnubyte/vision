@@ -243,6 +243,8 @@ struct AppCommands: Commands {
                 .disabled(model.selectedSession == nil || !model.guardian.isSignedIn)
             Button("Credentials Vault…") { model.showVault = true }
                 .keyboardShortcut("k", modifiers: [.command, .shift])
+            Button("Knowledge Packs…") { model.showKnowledge = true }
+                .keyboardShortcut("j", modifiers: [.command, .shift])
             Button("Prompt History…") { model.openPromptHistory(chatID: nil) }
                 .keyboardShortcut("p", modifiers: [.command, .control])
             Button("This Chat's Prompts…") { model.openPromptHistory(chatID: model.selectedSession?.id) }
@@ -411,6 +413,9 @@ struct RootView: View {
         }
         .sheet(isPresented: $model.showVault) {
             VaultView().environment(model)
+        }
+        .sheet(isPresented: $model.showKnowledge) {
+            KnowledgePacksSheet().environment(model)
         }
         .sheet(isPresented: $model.showArchive) {
             ChatArchiveView().environment(model)
@@ -600,6 +605,12 @@ struct RootView: View {
                 } label: {
                     Label("Credentials Vault…", systemImage: "key.horizontal")
                 }
+                Button {
+                    model.showKnowledge = true
+                } label: {
+                    Label("Knowledge Packs…", systemImage: "books.vertical")
+                }
+                .help("What your private models should know and do, shared with Periscope (⇧⌘J)")
                 .help("API keys and passwords the agent can use without seeing them (⇧⌘K)")
                 Button {
                     model.toggleVSCodeLayout()

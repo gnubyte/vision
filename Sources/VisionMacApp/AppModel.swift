@@ -64,6 +64,14 @@ final class ProfileBox: @unchecked Sendable {
     func get() -> ProviderProfile? { lock.lock(); defer { lock.unlock() }; return value }
 }
 
+/// Every route the app has set up (with its key), for the local API server's per-request routing.
+final class RoutesBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: [ProviderProfile] = []
+    func set(_ newValue: [ProviderProfile]) { lock.lock(); value = newValue; lock.unlock() }
+    func get() -> [ProviderProfile] { lock.lock(); defer { lock.unlock() }; return value }
+}
+
 /// Root-level state: the config, the transport that drives sessions, the
 /// current project folder, and the code-mode workspace.
 @MainActor
@@ -113,6 +121,8 @@ final class AppModel {
     var showChangedFiles = false
     /// The credential vault window.
     var showVault = false
+    /// The Knowledge Packs sheet (⇧⌘J).
+    var showKnowledge = false
     /// The durable prompt-history viewer (all modes).
     var showPromptHistory = false
     /// The VS Code-style colour theme picker (⌃⌘T).
@@ -166,6 +176,7 @@ final class AppModel {
     /// Thread-safe snapshot of the default-model profile the API server serves
     /// (refreshed whenever routes change).
     private let apiProfileBox = ProfileBox()
+    private let apiRoutesBox = RoutesBox()
 
     init() {
         // Bedrock routes sign their requests with credentials the AWS CLI exports for their profile.
@@ -286,12 +297,15 @@ final class AppModel {
 
         // The API server serves the live default model (route changes apply).
         apiProfileBox.set(config.activeProvider)
+        apiRoutesBox.set(config.keyedRoutes)
+        transport.openKnowledgePacks = { [weak self] in self?.showKnowledge = true }
         // Replace the transport's routes-changed hook with one that ALSO
         // refreshes the API snapshot (the original call is preserved here).
         config.onRoutesChanged = { [weak self] in
             guard let self else { return }
             self.transport.refreshFleet()
             self.apiProfileBox.set(self.config.activeProvider)
+            self.apiRoutesBox.set(self.config.keyedRoutes)
         }
         if config.apiServerEnabled { startAPIServer() }
 
@@ -606,7 +620,8 @@ final class AppModel {
         guard apiServer == nil else { return }
         let port = UInt16(clamping: config.apiServerPort)
         let box = apiProfileBox
-        let server = LocalAPIServer(port: port == 0 ? 8337 : port) { box.get() }
+        let routesBox = apiRoutesBox
+        let server = LocalAPIServer(port: port == 0 ? 8337 : port, provider: { box.get() }, routes: { routesBox.get() })
         do {
             try server.start()
             apiServer = server
