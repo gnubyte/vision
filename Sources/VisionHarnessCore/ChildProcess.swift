@@ -70,6 +70,10 @@ public enum ChildProcess {
         private var outOpen = true
         private var errOpen: Bool
         private var launched = false
+        /// The process group the program leads (its pid; 0 until it has started). See `stop()`.
+        private var group: pid_t = 0
+        /// A stop (cancellation or deadline) has begun.
+        private var stopping = false
         private var exited = false
         private var answered = false
         private var cancelled = false
@@ -138,6 +142,7 @@ public enum ChildProcess {
             }
             lock.lock()
             launched = true
+            group = process.processIdentifier
             // Cancelled while it was being started: it answered already, so only the stopping is left.
             let stopNow = answered && cancelled
             lock.unlock()
@@ -195,7 +200,11 @@ public enum ChildProcess {
             lock.lock()
             exited = true
             let drained = !outOpen && !errOpen
+            let lateGroup = stopping ? group : 0
             lock.unlock()
+            // Stopped, and the program has gone: SIGTERM its group once more for a child it was starting as the
+            // first one landed (see `stop()`), so that child too gets to end cleanly before the SIGKILL.
+            if lateGroup > 0 { _ = killpg(lateGroup, SIGTERM) }
             if drained {
                 answer()
             } else {
@@ -206,9 +215,20 @@ public enum ChildProcess {
             }
         }
 
-        /// SIGTERM to the program and the process group it leads (Foundation starts each child in a group of its
-        /// own, so hooks, ssh and the like go too), then SIGKILL if it is still there.
+        /// SIGTERM to the program and the process group it leads (Foundation starts each child as the leader of a
+        /// group of its own, and what the program starts stays in it, so hooks, ssh and the like go too), then
+        /// SIGKILL to whatever of the group is still there.
+        ///
+        /// The group, not the program, is what decides that a stop is done. The program can be gone while what it
+        /// started is not: git, for one, blocks signals while it forks a child (a hook, ssh, an alias's shell), so a
+        /// SIGTERM that lands then reaches git just after the fork, and git dies at once, before it has noted the
+        /// child as one to stop. The child came into being after the group was signalled, so it never got the
+        /// signal, and it runs on as an orphan, still in the group. Hence the second SIGTERM when the program exits
+        /// (`didExit`) and the SIGKILL to the group even when the program has gone by then.
         private func stop() {
+            lock.lock()
+            stopping = true
+            lock.unlock()
             send(SIGTERM)
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + ChildProcess.killGrace) { [self] in
                 send(SIGKILL)
@@ -217,12 +237,15 @@ public enum ChildProcess {
 
         private func send(_ sig: Int32) {
             lock.lock()
-            // Once it has exited and been reaped its pid may belong to someone else.
+            let group = self.group
+            // Once it has exited and been reaped its pid may belong to someone else. Not so the group's id: no new
+            // process is given an id a group still uses, so the group can be signalled after its leader has gone for
+            // as long as anything is left in it (and when nothing is, killpg finds no group; a new process leading a
+            // group under that id would take the pids wrapping around, not the two seconds a stop lasts).
             let pid = launched && !exited ? process.processIdentifier : 0
             lock.unlock()
-            guard pid > 0 else { return }
-            _ = killpg(pid, sig)
-            _ = kill(pid, sig)
+            if group > 0 { _ = killpg(group, sig) }
+            if pid > 0 { _ = kill(pid, sig) }
         }
 
         private func clearReaders() {

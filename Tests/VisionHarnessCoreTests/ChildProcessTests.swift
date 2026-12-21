@@ -90,6 +90,36 @@ final class ChildProcessTests: XCTestCase {
         XCTAssertTrue(stopped, "the whole process group is stopped")
     }
 
+    func testAStopReachesWhatTheProgramStartedAsItWent() async {
+        // The program dies of the SIGTERM, but only after starting a child the signal never reached (git forking a
+        // hook or an alias's shell as the stop lands), and that child ignores SIGTERM besides. The program being gone
+        // doesn't end the stop: the child, still in its group, gets the SIGKILL.
+        let marker = "vision-late-\(UUID().uuidString.prefix(8))"
+        let ready = FileManager.default.temporaryDirectory.appendingPathComponent("\(marker).ready")
+        defer {
+            reap(marker)
+            try? FileManager.default.removeItem(at: ready)
+        }
+        let script = """
+            trap 'sh -c "trap \\"\\" TERM; sleep 30; : \(marker)" & exit 0' TERM
+            touch '\(ready.path)'
+            while :; do sleep 1; done
+            """
+        let call = Task { await ChildProcess.run("/bin/sh", ["-c", script], timeout: 60) }
+        let deadline = Date().addingTimeInterval(5)
+        while !FileManager.default.fileExists(atPath: ready.path) && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ready.path), "the program started")
+        let started = Date()
+        call.cancel()
+        let result = await call.value
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5, "cancelling answers at once")
+        XCTAssertTrue(result.cancelled)
+        let stopped = await gone(marker)
+        XCTAssertTrue(stopped, "what it started as it went is stopped too")
+    }
+
     func testAQuickHelperAnswersAsSoonAsItExits() async {
         // The answer comes on end-of-output, not after the grace period for children that keep the pipe open.
         let started = Date()
@@ -175,13 +205,25 @@ final class ChildProcessTests: XCTestCase {
     }
 
     func testTheGitRunnerStopsWhenCancelled() async {
-        // `git -c alias` running a shell command that never ends stands in for a hung fetch or hook.
+        // `git -c alias` running a shell command that never ends stands in for a hung fetch or hook. The cancel waits
+        // for the shell to be running: git's own command line carries the marker too, so waiting for the marker alone
+        // cancelled git at some point in its start-up, a different case each run. (Cancelling git just as it forks is
+        // testAStopReachesWhatTheProgramStartedAsItWent.)
         let marker = "vision-git-cancel-\(UUID().uuidString.prefix(8))"
-        defer { reap(marker) }
+        let ready = FileManager.default.temporaryDirectory.appendingPathComponent("\(marker).ready")
+        defer {
+            reap(marker)
+            try? FileManager.default.removeItem(at: ready)
+        }
         let run = GitSync.processRunner()
-        let call = Task { await run(NSTemporaryDirectory(), ["-c", "alias.hang=!sleep 30; : \(marker)", "hang"], 60) }
+        let call = Task {
+            await run(NSTemporaryDirectory(), ["-c", "alias.hang=!touch '\(ready.path)'; sleep 30; : \(marker)", "hang"], 60)
+        }
         let deadline = Date().addingTimeInterval(5)
-        while !running(marker) && Date() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
+        while !FileManager.default.fileExists(atPath: ready.path) && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ready.path), "git started the alias's shell")
         let started = Date()
         call.cancel()
         let result = await call.value
