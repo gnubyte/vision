@@ -43,14 +43,17 @@ final class WorkshopSkillsTests: XCTestCase {
         let godot = try XCTUnwrap(found.first { $0.name == "godot-4-gameplay" })
         let files = godot.resources()
         for name in ["third_person.gd", "first_person.gd", "topdown2d.gd", "platformer2d.gd", "input_setup.gd",
-                     "movement_check.gd", "godot3-to-4.md", "art-and-style.md"] {
+                     "movement_check.gd", "godot3-to-4.md", "art-and-style.md",
+                     "platformer2d_feel.gd", "follow_camera_3d.gd", "screen_shake_2d.gd", "save_game.gd",
+                     "framerate_check.gd", "godot-habits.md"] {
             XCTAssertTrue(files.contains(name), name)
         }
     }
 
     func testTheGodotFilesAreGodot4AndCameraRelative() throws {
         let dir = try installed()
-        let scripts = ["third_person.gd", "first_person.gd", "topdown2d.gd", "platformer2d.gd", "input_setup.gd", "movement_check.gd"]
+        let scripts = ["third_person.gd", "first_person.gd", "topdown2d.gd", "platformer2d.gd", "input_setup.gd", "movement_check.gd",
+                       "platformer2d_feel.gd", "follow_camera_3d.gd", "screen_shake_2d.gd", "save_game.gd", "framerate_check.gd"]
         // The Godot 3 habits the skill exists to stamp out never appear in its own code.
         let godot3 = ["yield(", "KinematicBody", "move_and_slide(velocity", "setget",
                       "deg2rad", "rand_range(", ".instance()", "connect(\"", "Spatial"]
@@ -87,6 +90,69 @@ final class WorkshopSkillsTests: XCTestCase {
         XCTAssertTrue(skill.contains("Vector3.MODEL_FRONT"))
     }
 
+    func testTheGodotHabitsAndTheFrameRateCheck() throws {
+        let dir = try installed()
+        let skill = try read(dir, "godot-4-gameplay/SKILL.md")
+        XCTAssertLessThan(skill.utf8.count, 9_216, "SKILL.md stays short; detail goes in godot-habits.md")
+        for needle in ["# Habits that make Godot code right", "godot-habits.md", "1.0 - exp(-k * delta)",
+                       "add_excluded_object(get_rid())", "1 << (N - 1)", "set_collision_mask_value(3, true)",
+                       "FileAccess.store_var", "framerate_check.gd -- res://player.tscn"] {
+            XCTAssertTrue(skill.contains(needle), needle)
+        }
+
+        // Each habit is wrong code, right code and why.
+        let habits = try read(dir, "godot-4-gameplay/godot-habits.md")
+        XCTAssertGreaterThanOrEqual(habits.components(separatedBy: "\n### ").count - 1, 20)
+        XCTAssertGreaterThanOrEqual(habits.components(separatedBy: "Wrong:").count - 1, 15)
+        XCTAssertGreaterThanOrEqual(habits.components(separatedBy: "Why:").count - 1, 20)
+        for needle in ["1.0 - exp(-smoothing * delta)", "move_toward(velocity.x, axis * MAX_SPEED, rate * delta)",
+                       "COYOTE_TIME", "JUMP_BUFFER_TIME", "add_excluded_object(get_rid())", "floor_snap_length",
+                       "one_way_collision", "set_collision_mask_value", "health_changed.emit(health)",
+                       "duplicate()", "store_var", "JSON.parse_string", "enum State", "cooldown.is_stopped()",
+                       "Dictionary[String, int]"] {
+            XCTAssertTrue(habits.contains(needle), needle)
+        }
+        let godot3 = ["yield(", "KinematicBody", "move_and_slide(velocity", "setget", "deg2rad", "rand_range(", ".instance()", "connect(\""]
+        for bad in godot3 { XCTAssertFalse(habits.contains(bad), "godot-habits.md contains Godot 3 code: \(bad)") }
+
+        // The starting points never smooth with a constant weight.
+        for name in ["third_person.gd", "follow_camera_3d.gd", "platformer2d_feel.gd", "screen_shake_2d.gd"] {
+            let code = try read(dir, "godot-4-gameplay/\(name)")
+            for line in code.split(separator: "\n") where line.contains("lerp") {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("#") { continue }
+                XCTAssertTrue(t.contains("exp(-"), "\(name): frame-rate dependent lerp in “\(t)”")
+            }
+        }
+        let third = try read(dir, "godot-4-gameplay/third_person.gd")
+        XCTAssertTrue(third.contains("spring_arm.add_excluded_object(get_rid())"))
+        let feel = try read(dir, "godot-4-gameplay/platformer2d_feel.gd")
+        for needle in ["coyote_time", "jump_buffer_time", "Input.is_action_just_released(\"jump\")", "fall_gravity_scale",
+                       "move_toward(velocity.x, axis * max_speed, rate * delta)", "## Scene:"] {
+            XCTAssertTrue(feel.contains(needle), needle)
+        }
+        let camera = try read(dir, "godot-4-gameplay/follow_camera_3d.gd")
+        XCTAssertTrue(camera.contains("1.0 - exp(-smoothing * delta)"))
+        XCTAssertTrue(camera.contains("## Scene:"))
+        let shake = try read(dir, "godot-4-gameplay/screen_shake_2d.gd")
+        XCTAssertTrue(shake.contains("trauma * trauma"))
+        XCTAssertTrue(shake.contains("offset = _rest_offset"), "the shake ends exactly at rest")
+        XCTAssertTrue(shake.contains("## Scene:"))
+        let save = try read(dir, "godot-4-gameplay/save_game.gd")
+        XCTAssertTrue(save.contains("file.store_var("))
+        XCTAssertTrue(save.contains("file.get_var()"))
+        XCTAssertTrue(save.contains("ConfigFile"))
+        XCTAssertTrue(save.contains("## Scene:"))
+
+        let check = try read(dir, "godot-4-gameplay/framerate_check.gd")
+        XCTAssertTrue(check.hasPrefix("extends SceneTree"))
+        XCTAssertTrue(check.contains("OS.get_cmdline_user_args()"))
+        XCTAssertTrue(check.contains("print(\"RESULT \" + JSON.stringify("))
+        XCTAssertTrue(check.contains("const RATES := [30, 60, 144]"))
+        XCTAssertTrue(check.contains("Engine.physics_ticks_per_second = rate"))
+        XCTAssertTrue(check.contains("const TOLERANCE := 0.05"))
+    }
+
     func testTheWorkshopSkillCoversTheFlowAndTheRules() throws {
         let dir = try installed()
         let skill = try read(dir, "model-workshop/SKILL.md")
@@ -101,6 +167,42 @@ final class WorkshopSkillsTests: XCTestCase {
         let reference = try read(dir, "model-workshop/reference.md")
         XCTAssertTrue(reference.contains("python -m periscope.packs variant build NAME --model MODEL.gguf --packs a,b"))
         XCTAssertTrue(reference.contains("model-variant/1"))
+    }
+
+    func testTheWorkshopSkillKnowsTheGodotKnowledgeAndTheBenchmark() throws {
+        let dir = try installed()
+        let skill = try read(dir, "model-workshop/SKILL.md")
+        for route in ["/packs/seed/godot-manual", "/packs/seed/godot-demos", "/packs/seed/game-feel",
+                      "/packs/{pack}/godot/references", "/godot/lint", "/godot/bench", "/godot/bench/{id}",
+                      #"strict: "typed""#, #""rules+retrieval""#] {
+            XCTAssertTrue(skill.contains(route), route)
+        }
+        XCTAssertTrue(skill.contains("The Godot benchmark"))
+        let reference = try read(dir, "model-workshop/reference.md")
+        let cli = [
+            "python -m periscope.packs seed-godot-manual [--version 4.8-stable] [--pages PATH,...]",
+            #"python -m periscope.packs import-godot-demos [--pack "Godot 4.8 (official demos)"] [--demos curated|all|a,b] [--version 4.8-stable]"#,
+            "python -m periscope.packs seed-game-feel [--confirm] [--no-references]",
+            "python -m periscope.packs seed-godot-references PACK [--tasks a,b]",
+            "python -m periscope.packs godot check FILE.gd [--strict typed|all]",
+            "python -m periscope.packs godot lint FILE.gd [--json]",
+            "python -m periscope.packs godot bench --target-url URL --model NAME [--tasks a,b] [--n 3] [--conditions closed,rules,retrieval,rules+retrieval] [--packs a,b] [--thinking]",
+            "python -m periscope.packs godot bench-compare A.json B.json",
+            "python -m periscope.packs godot bench-list",
+        ]
+        for line in cli { XCTAssertTrue(reference.contains(line), line) }
+        for route in ["POST `/packs/seed/godot-manual {version, pages}`", "POST `/packs/seed/godot-demos {version, demos, pack}`",
+                      "POST `/packs/seed/game-feel {confirm, with_references}`", "POST `/packs/{pack}/godot/references {tasks}`",
+                      "POST `/godot/check {code, strict}`", "POST `/godot/lint {code}`",
+                      "POST `/godot/bench {target_url, model, tasks, n, conditions, packs, thinking}`",
+                      "GET `/godot/bench`", "GET `/godot/bench/{id}`", "godot-bench/1", #""Game feel & 3Cs""#] {
+            XCTAssertTrue(reference.contains(route), route)
+        }
+        // Seeding and benchmarking read and score; they never change a model's weights.
+        for path in ["/godot/bench", "/packs/seed/game-feel", "/packs/seed/godot-manual", "/packs/seed/godot-demos",
+                     "/packs/godot/godot/references", "/godot/lint", "/godot/check"] {
+            XCTAssertFalse(PeriscopeEngine.changesWeights(method: "POST", path: path, body: [:]), path)
+        }
     }
 
     func testWorkshopIsAShortNameForTheSkill() {
@@ -137,8 +239,12 @@ final class WorkshopSkillsTests: XCTestCase {
 
     func testThePeriscopeToolDescribesTheNewRoutes() {
         let text = PeriscopeTool.spec.description
-        for route in ["/variants/inspect", "/variants/build", "/godot/check", "/packs/seed/godot-docs", "/import/book"] {
+        for route in ["/variants/inspect", "/variants/build", "/godot/check", "/packs/seed/godot-docs", "/import/book",
+                      "/packs/seed/godot-manual", "/packs/seed/godot-demos", "/packs/seed/game-feel",
+                      "/packs/{pack}/godot/references", "/godot/lint", "/godot/bench", "/godot/bench/{id}"] {
             XCTAssertTrue(text.contains(route), route)
         }
+        XCTAssertTrue(text.contains(#"strict:"typed"|"all""#))
+        XCTAssertTrue(text.contains(#"conditions:["closed","rules","retrieval","rules+retrieval"]"#))
     }
 }

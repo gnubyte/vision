@@ -3,9 +3,12 @@ import Foundation
 // MARK: - Builtin skills: Godot gameplay and the Model Workshop
 //
 // Generated from the skill folders (SKILL.md plus bundled files). Every GDScript
-// file here was run on Godot 4.8 headless: the parse check passes, and
+// file here was run on Godot 4.8 headless: the parse check passes,
 // movement_check.gd passes the good scripts and fails the classic mistakes
-// (body-relative movement, 2D up as +Y, Godot 3 code). Edit the text here directly.
+// (body-relative movement, 2D up as +Y, Godot 3 code), and framerate_check.gd
+// passes them at 30/60/144 physics ticks and fails a missing delta or a
+// constant lerp weight. Every snippet in godot-habits.md passes the parse check.
+// Edit the text here directly.
 
 extension SkillBuiltin {
     // MARK: - godot-4-gameplay
@@ -16,10 +19,10 @@ extension SkillBuiltin {
             ---
             name: godot-4-gameplay
             description: >-
-              Use whenever you write or fix Godot 4 GDScript for player movement, WASD or
-              Input Map, cameras (third/first-person, top-down, side view), facing, mouse
-              look, or a 2D/3D game's look. Godot's axes (-Z forward, 2D +Y down), Godot 3
-              to 4 renames, and a headless check that proves the controls work.
+              Use whenever you write or fix Godot 4 GDScript: player movement, jumps and game
+              feel, Input Map, cameras (follow, shake, first/third-person), collision layers,
+              slopes, signals, save files, a game's look. Godot's axes, Godot 3 to 4 renames,
+              frame-rate habits, headless checks that prove it works.
             ---
 
             # Goal
@@ -59,6 +62,42 @@ extension SkillBuiltin {
             - **`move_and_slide()` takes no arguments in Godot 4.** Set the `velocity`
               property first. `up_direction` defaults to `Vector3.UP`.
 
+            # Habits that make Godot code right
+
+            `read_file` the bundled `godot-habits.md` for each one as wrong code, right code
+            and why (with measured numbers). In short:
+            - **Frame rate.** Rates are per second, times `delta`. `velocity` is units per
+              second and `move_and_slide()` applies delta itself: never `velocity * delta`
+              before it. Smooth toward a target with `lerp(a, b, 1.0 - exp(-k * delta))`,
+              never a constant weight like `0.1` per frame (same for `lerp_angle`). Timers,
+              cooldowns and coyote time count seconds (`t -= delta`), not frames. Bodies move
+              in `_physics_process`. Mouse motion is already a distance: no delta.
+            - **Game feel.** Coyote time ~0.1 s, jump buffer ~0.1 s, variable jump (release
+              while rising: `velocity.y *= 0.45`), fall gravity x1.5-2.5, and
+              `move_toward(velocity.x, axis * max_speed, accel * delta)` for acceleration
+              and friction. A jump sets velocity once: no delta.
+            - **Cameras.** Follow with the exp weight; the camera is not a child of the player
+              (or set `top_level = true`). `spring_arm.add_excluded_object(get_rid())` (or a
+              mask without the player's layer), else the camera snaps into the player.
+              Camera2D `limit_*` are pixels (cells x `tile_set.tile_size`). Shake = trauma²,
+              trauma decays per second, and the offset returns exactly to rest.
+            - **Physics.** Slopes: `floor_max_angle`, `floor_snap_length` (2D px, 3D m; the
+              1 px default leaves the ground running downhill), `floor_stop_on_slope`.
+              Godot 4 skips snapping during a jump: don't zero it. One-way platforms:
+              `one_way_collision` on a CollisionShape2D (2D only), on their own layer; drop
+              through with `set_collision_mask_value(layer, false)` for ~0.25 s. Layer N is
+              the bit `1 << (N - 1)`: `collision_mask = 3` means layers 1 AND 2, so use
+              `set_collision_mask_value(3, true)`.
+            - **Architecture.** Call down, signal up (`signal died`, `died.emit()`, the parent
+              connects). A `.tres` is shared by every node that loads it: keep per-instance
+              state on the node, or `duplicate()` it. Save with `FileAccess.store_var`,
+              `var_to_str` or `ConfigFile`: JSON turns ints into floats and Vector2 into a
+              string. State machines: `enum` + `match`, two thresholds so they don't
+              flicker. Cooldowns: a one-shot `Timer` or seconds.
+            - **Typed GDScript.** Type variables, parameters and returns
+              (`func hit(amount: int) -> void`), `:=` when the value's type is known, `200.0`
+              for floats (`var speed := 200` is an int).
+
             # Input
 
             Use named Input Map actions (`move_forward`, `move_back`, `move_left`,
@@ -74,6 +113,11 @@ extension SkillBuiltin {
             - `first_person.gd`: the body yaws, the head pitches with a clamp.
             - `topdown2d.gd`: 8-way 2D movement, with up as -Y.
             - `platformer2d.gd`: side view, gravity, jump, sprite flip.
+            - `platformer2d_feel.gd`: coyote time, jump buffer, variable jump, faster fall,
+              acceleration and friction (verified: coyote, buffer, tap vs held jump).
+            - `follow_camera_3d.gd`: smooth follow, the same at 30/60/144 Hz.
+            - `screen_shake_2d.gd`: Camera2D trauma shake that settles exactly.
+            - `save_game.gd`: save/load that keeps Vector2 and int (an autoload).
             - `input_setup.gd`: WASD + Space actions created in code.
             Each starts with a comment showing the scene tree it expects. Adapt node names
             to the user's scene rather than renaming their nodes.
@@ -97,8 +141,15 @@ extension SkillBuiltin {
                four action names (`up,down,left,right`) if the project uses other names.
                It prints PASS/FAIL per key and a final `RESULT {json}`. Exit 0 means every check
                passed. A bare `.gd` also works: it builds the child nodes the script names.
-            3. Only claim the controls work after the movement check passes. Show the
-               user the FAIL lines if it doesn't, then fix the cause (usually the basis).
+            3. Frame-rate check: holds a key at 30, 60 and 144 physics ticks for the same
+               time and compares how far the player got (catches a missing delta, constant
+               lerp weights, frame counters):
+               `<godot> --headless --path <project> --script <this skill's folder>/framerate_check.gd -- res://player.tscn [action] [seconds]`
+               Default action `move_right` (2D) or `move_forward` (3D); an action named
+               `jump` compares jump height. PASS within 5% (jumps 10%), `RESULT {json}`, exit 0.
+            4. Only claim the controls work after these checks pass. Show the user the
+               FAIL lines if they don't, then fix the cause (usually the basis or a
+               missing delta).
 
             Find the Godot binary: `godot`, `godot4`,
             `/Applications/Godot.app/Contents/MacOS/Godot`. For running the game
@@ -123,11 +174,14 @@ extension SkillBuiltin {
             const MOUSE_SENSITIVITY := 0.003
 
             @onready var pivot: Node3D = $CameraPivot
+            @onready var spring_arm: SpringArm3D = $CameraPivot/SpringArm3D
             @onready var model: Node3D = $Model
 
             var gravity: float = ProjectSettings.get_setting("physics/3d/default_gravity")
 
             func _ready() -> void:
+            	# Without this the arm hits the player's own capsule and the camera snaps into its head.
+            	spring_arm.add_excluded_object(get_rid())
             	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
             func _unhandled_input(event: InputEvent) -> void:
@@ -152,7 +206,8 @@ extension SkillBuiltin {
             		velocity.z = direction.z * SPEED
             		# Godot's forward is -Z: rotate the model so its -Z points along the movement.
             		var target_yaw := atan2(-direction.x, -direction.z)
-            		model.rotation.y = lerp_angle(model.rotation.y, target_yaw, TURN_SPEED * delta)
+            		# 1 - exp(-k * delta): the same turn per second at any frame rate.
+            		model.rotation.y = lerp_angle(model.rotation.y, target_yaw, 1.0 - exp(-TURN_SPEED * delta))
             	else:
             		velocity.x = move_toward(velocity.x, 0.0, SPEED)
             		velocity.z = move_toward(velocity.z, 0.0, SPEED)
@@ -205,9 +260,12 @@ extension SkillBuiltin {
             "platformer2d.gd": #"""
             extends CharacterBody2D
             ## Side-view platformer: gravity pulls toward +Y (down); a jump is a NEGATIVE y velocity.
+            ## Scene: CharacterBody2D (this) > CollisionShape2D, Sprite2D
 
             const SPEED := 220.0
             const JUMP_VELOCITY := -420.0
+
+            @onready var sprite: Sprite2D = $Sprite2D
 
             var gravity: float = ProjectSettings.get_setting("physics/2d/default_gravity")
 
@@ -223,7 +281,7 @@ extension SkillBuiltin {
             		velocity.x = move_toward(velocity.x, 0.0, SPEED)
             	move_and_slide()
             	if axis:
-            		$Sprite2D.flip_h = axis < 0.0
+            		sprite.flip_h = axis < 0.0
             """#,
             "input_setup.gd": #"""
             extends Node
@@ -243,6 +301,221 @@ extension SkillBuiltin {
             	var ev := InputEventKey.new()
             	ev.physical_keycode = key   # physical = same place on AZERTY/QWERTZ keyboards
             	InputMap.action_add_event(action, ev)
+            """#,
+            "platformer2d_feel.gd": #"""
+            extends CharacterBody2D
+            ## Side-view platformer with game feel: coyote time, jump buffer, variable jump height,
+            ## faster fall, acceleration and friction. Every rate is per SECOND and every timer counts
+            ## seconds, so it plays the same at 30, 60 or 144 physics ticks.
+            ## Scene: CharacterBody2D (this) > CollisionShape2D, Sprite2D
+            ## Input Map: move_left, move_right, jump. 2D +Y is DOWN: a jump is a NEGATIVE y velocity.
+
+            @export var max_speed: float = 220.0        # px/s
+            @export var acceleration: float = 1800.0    # px/s² while a key is held (on the floor)
+            @export var friction: float = 2400.0        # px/s² when no key is held (on the floor)
+            @export var air_control: float = 0.6        # fraction of acceleration/friction in the air
+            @export var jump_velocity: float = -420.0   # px/s; negative = up
+            @export var coyote_time: float = 0.1        # s after running off a ledge when jump still works
+            @export var jump_buffer_time: float = 0.1   # s a jump pressed just before landing is remembered
+            @export var jump_cut: float = 0.45          # letting go of jump while rising keeps this much of the speed
+            @export var fall_gravity_scale: float = 1.7 # falling pulls harder than rising: a snappier arc
+            @export var max_fall_speed: float = 900.0   # px/s
+
+            @onready var sprite: Sprite2D = $Sprite2D
+
+            var gravity: float = ProjectSettings.get_setting("physics/2d/default_gravity")
+            var coyote_left: float = 0.0   # seconds, never frames
+            var buffer_left: float = 0.0
+
+            func _physics_process(delta: float) -> void:
+            	_update_timers(delta)
+            	_apply_gravity(delta)
+            	_try_jump()
+            	_move_horizontally(delta)
+            	move_and_slide()
+
+            func _update_timers(delta: float) -> void:
+            	if is_on_floor():
+            		coyote_left = coyote_time
+            	else:
+            		coyote_left = maxf(coyote_left - delta, 0.0)
+            	if Input.is_action_just_pressed("jump"):
+            		buffer_left = jump_buffer_time
+            	else:
+            		buffer_left = maxf(buffer_left - delta, 0.0)
+
+            func _apply_gravity(delta: float) -> void:
+            	if is_on_floor():
+            		return
+            	var g := gravity
+            	if velocity.y > 0.0:   # +Y is down: falling
+            		g *= fall_gravity_scale
+            	velocity.y = minf(velocity.y + g * delta, max_fall_speed)
+
+            func _try_jump() -> void:
+            	# A buffered press fires as soon as the body is on the floor or still inside coyote time.
+            	if buffer_left > 0.0 and coyote_left > 0.0:
+            		velocity.y = jump_velocity   # an instant change: no delta here
+            		buffer_left = 0.0
+            		coyote_left = 0.0
+            		if not Input.is_action_pressed("jump"):
+            			velocity.y *= jump_cut   # a buffered tap that was already let go: a short hop
+            	# Variable height: releasing jump early cuts the rise short.
+            	if Input.is_action_just_released("jump") and velocity.y < 0.0:
+            		velocity.y *= jump_cut
+
+            func _move_horizontally(delta: float) -> void:
+            	var axis := Input.get_axis("move_left", "move_right")
+            	var rate := acceleration if axis != 0.0 else friction
+            	if not is_on_floor():
+            		rate *= air_control
+            	# move_toward with rate * delta: the same speed-up in one second at any frame rate.
+            	velocity.x = move_toward(velocity.x, axis * max_speed, rate * delta)
+            	if axis != 0.0:
+            		sprite.flip_h = axis < 0.0
+            """#,
+            "follow_camera_3d.gd": #"""
+            extends Camera3D
+            ## Smooth follow camera: eases toward the target with an exponential weight, so it closes the
+            ## same share of the gap per SECOND at 30, 60 or 144 Hz. (A constant weight such as
+            ## lerp(a, b, 0.1) every frame moves faster at higher frame rates.)
+            ## Scene: Level (Node3D) > Player (CharacterBody3D), FollowCamera (Camera3D, this)
+            ##   The camera is NOT a child of the player (a child follows rigidly, with no smoothing).
+            ##   To keep it inside the player scene instead, set top_level = true on it.
+            ##   Assign `target` in the Inspector (the player, or a Marker3D on it).
+
+            @export var target: Node3D
+            @export var offset: Vector3 = Vector3(0.0, 4.0, 7.0)   # world space: above and behind (+Z)
+            @export var smoothing: float = 5.0   # 1/s; higher is snappier (63% of the gap closes in 1/smoothing s)
+            @export var look_smoothing: float = 10.0
+            @export var look_at_target: bool = true
+
+            var _look_point: Vector3
+
+            func _ready() -> void:
+            	if target != null:
+            		global_position = target.global_position + offset
+            		_look_point = target.global_position
+
+            # The target moves in _physics_process, so follow it there too (no jitter).
+            # With physics interpolation on (Project Settings > Physics > Common), use _process instead.
+            func _physics_process(delta: float) -> void:
+            	if target == null:
+            		return
+            	var goal := target.global_position + offset
+            	global_position = global_position.lerp(goal, 1.0 - exp(-smoothing * delta))
+            	if look_at_target:
+            		_look_point = _look_point.lerp(target.global_position, 1.0 - exp(-look_smoothing * delta))
+            		var to_target := _look_point - global_position
+            		# look_at fails when the direction is zero or parallel to UP.
+            		if to_target.length_squared() > 0.0001 and absf(to_target.normalized().dot(Vector3.UP)) < 0.999:
+            			look_at(_look_point, Vector3.UP)
+            """#,
+            "screen_shake_2d.gd": #"""
+            extends Camera2D
+            ## Screen shake with "trauma": each hit adds trauma (0..1), the shake is trauma² (small hits
+            ## barely shake, big ones really do), and trauma decays per SECOND, so the camera always comes
+            ## back to exactly where it rests.
+            ## Scene: Player (CharacterBody2D) > Camera2D (this). Call add_trauma(0.4) on a hit, 0.8 on an explosion.
+            ## Rotation shake needs ignore_rotation = false on this camera; leave max_roll at 0 otherwise.
+
+            @export var decay: float = 1.6                       # trauma lost per second: a full shake lasts ~0.6 s
+            @export var max_offset: Vector2 = Vector2(18.0, 14.0)   # px at trauma 1
+            @export var max_roll: float = 0.0                    # radians at trauma 1 (try 0.05)
+            @export var frequency: float = 18.0                  # how fast the shake wobbles
+
+            var trauma: float = 0.0
+            var _rest_offset: Vector2
+            var _rest_rotation: float
+            var _time: float = 0.0
+            var _noise := FastNoiseLite.new()
+
+            func _ready() -> void:
+            	_rest_offset = offset
+            	_rest_rotation = rotation
+            	_noise.seed = randi()
+            	_noise.frequency = 1.0
+
+            func add_trauma(amount: float) -> void:
+            	trauma = clampf(trauma + amount, 0.0, 1.0)
+
+            func _process(delta: float) -> void:
+            	if trauma <= 0.0:
+            		return
+            	trauma = maxf(trauma - decay * delta, 0.0)
+            	if trauma == 0.0:
+            		# Back to the exact rest pose: no drift left behind.
+            		offset = _rest_offset
+            		rotation = _rest_rotation
+            		return
+            	_time += delta
+            	var shake := trauma * trauma
+            	var t := _time * frequency
+            	var wobble := Vector2(_noise.get_noise_2d(t, 0.0), _noise.get_noise_2d(0.0, t))
+            	offset = _rest_offset + max_offset * shake * wobble
+            	rotation = _rest_rotation + max_roll * shake * _noise.get_noise_2d(t, t)
+            """#,
+            "save_game.gd": #"""
+            extends Node
+            ## Save and load game state without losing types: Vector2 stays Vector2, int stays int.
+            ## Scene: none. Add this script as an autoload named SaveGame (Project Settings > Globals > Autoload),
+            ##   then call SaveGame.save_game({...}) and SaveGame.load_game() from anywhere.
+            ## FileAccess.store_var/get_var keep every built-in type (Vector2/3, Color, int vs float, nested
+            ## Arrays and Dictionaries). JSON does not: it turns ints into floats and Vector2(3, 4) into the
+            ## string "(3, 4)". Use ConfigFile for settings, var_to_str/str_to_var for a readable text save.
+
+            const SAVE_PATH := "user://savegame.dat"
+            const SETTINGS_PATH := "user://settings.cfg"
+            const SAVE_VERSION := 1
+
+            func save_game(data: Dictionary) -> Error:
+            	var file := FileAccess.open(SAVE_PATH, FileAccess.WRITE)
+            	if file == null:
+            		return FileAccess.get_open_error()
+            	file.store_var({"version": SAVE_VERSION, "data": data})
+            	return OK
+
+            ## Returns {} when there's no save or it's from another version. Read values with a typed default:
+            ##   var pos: Vector2 = data.get("position", Vector2.ZERO)
+            func load_game() -> Dictionary:
+            	if not FileAccess.file_exists(SAVE_PATH):
+            		return {}
+            	var file := FileAccess.open(SAVE_PATH, FileAccess.READ)
+            	if file == null:
+            		return {}
+            	var stored: Variant = file.get_var()   # never get_var(true): that would decode objects (code)
+            	if not (stored is Dictionary):
+            		return {}
+            	var save: Dictionary = stored
+            	if save.get("version", 0) != SAVE_VERSION:
+            		return {}
+            	return save.get("data", {})
+
+            func save_settings(volume_db: float, fullscreen: bool) -> Error:
+            	var config := ConfigFile.new()
+            	config.set_value("audio", "volume_db", volume_db)
+            	config.set_value("video", "fullscreen", fullscreen)
+            	return config.save(SETTINGS_PATH)
+
+            func load_settings() -> ConfigFile:
+            	var config := ConfigFile.new()
+            	config.load(SETTINGS_PATH)   # a missing file leaves it empty; get_value then returns the default
+            	return config
+
+            ## Example: what a player save holds, and reading it back with types.
+            func save_player(player: Node2D, coins: int, inventory: Array[String]) -> Error:
+            	return save_game({
+            		"position": player.global_position,
+            		"coins": coins,
+            		"inventory": inventory,
+            		"level": get_tree().current_scene.scene_file_path if get_tree().current_scene else "",
+            	})
+
+            func restore_player(player: Node2D) -> int:
+            	var data := load_game()
+            	player.global_position = data.get("position", player.global_position)
+            	var coins: int = data.get("coins", 0)
+            	return coins
             """#,
             "movement_check.gd": #"""
             extends SceneTree
@@ -409,7 +682,7 @@ extension SkillBuiltin {
             	floor.add_child(cs); floor.position = Vector3(0, -0.5, 0)
             	root.add_child(floor)
             	root.add_child(body)
-            	body.global_position = Vector3(0, 1, 0)
+            	body.position = Vector3(0, 1, 0)   # a direct child of root: the same as global, and safe before the tree runs
             	var cams := body.find_children("*", "Camera3D", true, false)
             	if cams.is_empty():
             		print("NOTE no Camera3D inside the player scene: checking against world axes (Godot forward is -Z)")
@@ -435,8 +708,10 @@ extension SkillBuiltin {
             	floor.add_child(cs); floor.position = Vector2(0, 120)
             	if mode == "platformer2d" or mode == "2d?":
             		root.add_child(floor)
+            	else:
+            		floor.free()
             	root.add_child(body)
-            	body.global_position = Vector2(0, 0)
+            	body.position = Vector2(0, 0)
             	if mode == "2d?":
             		queue.append({"detect": true})
             	else:
@@ -581,6 +856,228 @@ extension SkillBuiltin {
             		ok = ok and c.ok
             	print("RESULT " + JSON.stringify({"ok": ok, "mode": mode, "target": target, "checks": checks}))
             	quit(0 if ok else 1)
+            """#,
+            "framerate_check.gd": #"""
+            extends SceneTree
+            ## Checks that a player moves the same at 30, 60 and 144 physics ticks per second.
+            ## Code that forgets delta (velocity.x += 20), smooths with a constant lerp weight
+            ## (lerp(v, target, 0.1)) or counts frames instead of seconds moves a different distance
+            ## at each rate, so the game plays differently on a faster or slower machine.
+            ## Run it with Godot itself (headless, no window):
+            ##   godot --headless --path <project> --script <this file> -- res://player.tscn [action] [seconds]
+            ## action: the Input Map action held down. Default move_right (2D) or move_forward (3D).
+            ##   An action with "jump" in its name measures the jump height instead of the distance.
+            ## seconds: how long it's held (default 1.0), the same simulated time at every rate.
+            ## A .gd file works too: it is attached to a default body with the child nodes it names.
+            ## Prints one line per rate, PASS/FAIL, then "RESULT {json}". Exit 0 = within 5% at every rate
+            ## (10% for a jump's height).
+
+            const RATES := [30, 60, 144]
+            const SETTLE_SECONDS := 1.0
+            const TOLERANCE := 0.05
+            const JUMP_TOLERANCE := 0.1   # a jump's peak is a few % higher at 30 Hz even in correct code (Euler steps)
+
+            var target := ""
+            var action := ""
+            var seconds := 1.0
+            var is3d := false
+            var runs: Array = []
+
+            func _initialize() -> void:
+            	var args := OS.get_cmdline_user_args()
+            	if args.is_empty():
+            		_finish_error("usage: --script framerate_check.gd -- res://player.tscn [action] [seconds]")
+            		return
+            	target = args[0]
+            	if args.size() > 1: action = args[1]
+            	if args.size() > 2: seconds = maxf(args[2].to_float(), 0.1)
+            	if not ResourceLoader.exists(target):
+            		_finish_error("can't find %s in this project (use a res:// path)" % target)
+            		return
+            	_run()
+
+            func _run() -> void:
+            	await physics_frame
+            	var probe := _instance()
+            	if probe == null:
+            		return
+            	is3d = probe is Node3D
+            	probe.free()
+            	if action == "":
+            		action = "move_forward" if is3d else "move_right"
+            	for a: String in ["move_forward", "move_back", "move_left", "move_right", "move_up", "move_down", "jump", action]:
+            		_ensure_action(a)
+            	var original: int = Engine.physics_ticks_per_second
+            	for rate: int in RATES:
+            		var run: Dictionary = await _measure(rate)
+            		if run.is_empty():
+            			return
+            		runs.append(run)
+            	Engine.physics_ticks_per_second = original
+            	_finish()
+
+            ## One run: a fresh player on a floor, settled for SETTLE_SECONDS, then the action held for `seconds`.
+            func _measure(rate: int) -> Dictionary:
+            	Engine.physics_ticks_per_second = rate
+            	# Steps already queued in this frame keep the old delta: wait until the new one is in use.
+            	await process_frame
+            	var delta := 0.0
+            	for i in 30:
+            		await physics_frame
+            		delta = root.get_physics_process_delta_time()
+            		if absf(delta - 1.0 / rate) < 0.0001:
+            			break
+            	var world: Node = Node3D.new() if is3d else Node2D.new()
+            	root.add_child(world)
+            	_add_floor(world)
+            	var body := _instance()
+            	if body == null:
+            		return {}
+            	world.add_child(body)
+            	if is3d:
+            		body.global_position = Vector3(0, 1, 0)
+            	else:
+            		body.global_position = Vector2(0, 0)
+            	for a: StringName in InputMap.get_actions():
+            		Input.action_release(a)
+            	for i: int in int(round(SETTLE_SECONDS * rate)):
+            		await physics_frame
+            	var start: Variant = body.global_position
+            	var peak := 0.0
+            	var steps := int(round(seconds * rate))
+            	Input.action_press(action)
+            	for i in steps:
+            		await physics_frame
+            		peak = maxf(peak, _rise(start, body.global_position))
+            	Input.action_release(action)
+            	var moved: Variant = body.global_position - start
+            	var amount := peak if "jump" in action else _distance(moved)
+            	var unit := "m" if is3d else "px"
+            	print("%d Hz (physics delta %.5f s): %s %.3f %s in %d steps = %.2f s" % [rate, delta, "rose" if "jump" in action else "moved", amount, unit, steps, steps * delta])
+            	root.remove_child(world)
+            	world.free()
+            	return {"rate": rate, "delta": delta, "steps": steps, "amount": amount}
+
+            func _distance(moved: Variant) -> float:
+            	if moved is Vector3:
+            		var m3: Vector3 = moved
+            		return Vector2(m3.x, m3.z).length()   # along the ground
+            	var m2: Vector2 = moved
+            	return m2.length()
+
+            func _rise(start: Variant, now: Variant) -> float:
+            	if now is Vector3:
+            		return (now as Vector3).y - (start as Vector3).y
+            	return (start as Vector2).y - (now as Vector2).y   # 2D: up is -Y
+
+            func _add_floor(world: Node) -> void:
+            	if is3d:
+            		var floor3 := StaticBody3D.new()
+            		var cs3 := CollisionShape3D.new(); var box := BoxShape3D.new(); box.size = Vector3(4000, 1, 4000); cs3.shape = box
+            		floor3.add_child(cs3); floor3.position = Vector3(0, -0.5, 0)
+            		world.add_child(floor3)
+            	else:
+            		var floor2 := StaticBody2D.new()
+            		var cs2 := CollisionShape2D.new(); var rect := RectangleShape2D.new(); rect.size = Vector2(100000, 20); cs2.shape = rect
+            		floor2.add_child(cs2); floor2.position = Vector2(0, 120)
+            		world.add_child(floor2)
+
+            func _instance() -> Node:
+            	var res: Resource = load(target)
+            	if res == null:
+            		_finish_error("couldn't load %s (parse error? run it with --check-only first)" % target)
+            		return null
+            	if res is PackedScene:
+            		return (res as PackedScene).instantiate()
+            	if not (res is GDScript):
+            		_finish_error("%s is neither a scene nor a script" % target)
+            		return null
+            	if not (res as GDScript).can_instantiate():
+            		_finish_error("%s doesn't compile (parse error). Check it with: godot --headless --path <project> --check-only --script %s" % [target, target])
+            		return null
+            	var script := res as GDScript
+            	var base: String = script.get_instance_base_type()
+            	var n: Node
+            	if base in ["CharacterBody3D", "RigidBody3D", "Node3D"]:
+            		n = CharacterBody3D.new() if base == "CharacterBody3D" else Node3D.new()
+            		var cs3 := CollisionShape3D.new(); cs3.shape = CapsuleShape3D.new(); cs3.name = "CollisionShape3D"; n.add_child(cs3)
+            	elif base in ["CharacterBody2D", "RigidBody2D", "Node2D"]:
+            		n = CharacterBody2D.new() if base == "CharacterBody2D" else Node2D.new()
+            		var cs2 := CollisionShape2D.new(); var rect := RectangleShape2D.new(); rect.size = Vector2(16, 16)
+            		cs2.shape = rect; cs2.name = "CollisionShape2D"; n.add_child(cs2)
+            	else:
+            		_finish_error("%s extends %s; expected CharacterBody3D or CharacterBody2D" % [target, base])
+            		return null
+            	_build_children(n, script.source_code, n is Node3D)
+            	n.set_script(script)
+            	return n
+
+            ## For a bare .gd: create the child nodes it refers to ($Head/Camera3D, get_node("Pivot")).
+            func _build_children(n: Node, src: String, three: bool) -> void:
+            	var re := RegEx.new()
+            	re.compile("\\$\"?([A-Za-z0-9_/]+)\"?|get_node(?:_or_null)?\\(\"([A-Za-z0-9_/]+)\"\\)")
+            	for m: RegExMatch in re.search_all(src):
+            		var p: String = m.get_string(1) if m.get_string(1) != "" else m.get_string(2)
+            		if p == "" or p.begins_with("/"):
+            			continue
+            		var parent: Node = n
+            		for part: String in p.split("/"):
+            			var existing := parent.get_node_or_null(NodePath(part))
+            			if existing == null:
+            				existing = _guess_node(part, three)
+            				existing.name = part
+            				parent.add_child(existing)
+            			parent = existing
+
+            func _guess_node(name: String, three: bool) -> Node:
+            	var l := name.to_lower()
+            	if "springarm" in l: return SpringArm3D.new()
+            	if l.ends_with("camera") or l.ends_with("camera3d") or l.ends_with("camera2d") or l.ends_with("cam"):
+            		return Camera3D.new() if three else Camera2D.new()
+            	if "anim" in l and "sprite" in l: return AnimatedSprite3D.new() if three else AnimatedSprite2D.new()
+            	if "animation" in l or l == "anim": return AnimationPlayer.new()
+            	if "sprite" in l: return Sprite3D.new() if three else Sprite2D.new()
+            	if "ray" in l: return RayCast3D.new() if three else RayCast2D.new()
+            	if "timer" in l: return Timer.new()
+            	if "label" in l: return Label.new()
+            	return Node3D.new() if three else Node2D.new()
+
+            func _ensure_action(a: String) -> void:
+            	if InputMap.has_action(a):
+            		return
+            	InputMap.add_action(a)
+            	if a == action:
+            		print("NOTE action '%s' wasn't in the Input Map; added it for this check" % a)
+
+            func _finish() -> void:
+            	var lo := INF
+            	var hi := 0.0
+            	var rates_ok := true
+            	for r: Dictionary in runs:
+            		lo = minf(lo, r["amount"])
+            		hi = maxf(hi, r["amount"])
+            		rates_ok = rates_ok and absf(float(r["delta"]) - 1.0 / float(r["rate"])) < 0.0001
+            	var spread := (hi - lo) / hi if hi > 0.0 else 0.0
+            	var moved := hi > 0.001
+            	var allowed := JUMP_TOLERANCE if "jump" in action else TOLERANCE
+            	var ok := moved and rates_ok and spread <= allowed
+            	var names := PackedStringArray()
+            	for r: int in RATES:
+            		names.append(str(r))
+            	var detail := "spread %.1f%% across %s Hz (allowed %d%%)" % [spread * 100.0, "/".join(names), int(allowed * 100.0)]
+            	if not moved:
+            		detail = "the player didn't move while '%s' was held (is that the right action?)" % action
+            	elif not rates_ok:
+            		detail = "the physics rate didn't change (Engine.physics_ticks_per_second is locked?)"
+            	elif not ok:
+            		detail += ": something is per frame, not per second. Multiply rates by delta, use lerp weight 1.0 - exp(-k * delta), count seconds not frames"
+            	print("%s same %s at every physics rate: %s" % ["PASS" if ok else "FAIL", "jump height" if "jump" in action else "distance", detail])
+            	print("RESULT " + JSON.stringify({"ok": ok, "target": target, "action": action, "seconds": seconds, "spread": spread, "runs": runs}))
+            	quit(0 if ok else 1)
+
+            func _finish_error(msg: String) -> void:
+            	print("RESULT " + JSON.stringify({"ok": false, "error": msg, "runs": []}))
+            	quit(2)
             """#,
             "godot3-to-4.md": #"""
             # Godot 3 → Godot 4: what changed
@@ -760,6 +1257,719 @@ extension SkillBuiltin {
               side view with look-ahead in the movement direction.
             - Take a screenshot of the RUNNING game (see `godot-debugging`) and describe it
               back before claiming a visual change worked.
+            """#,
+            "godot-habits.md": #"""
+            # Godot 4 habits: wrong code, right code, why
+
+            Each habit shows code that models write, the fix, and the reason. Every snippet
+            was parse-checked on Godot 4.8 (`--check-only`), and the numbers were measured
+            headless on Godot 4.8. Prove your own code with the bundled `framerate_check.gd`
+            (the same distance at 30, 60 and 144 physics ticks) and `movement_check.gd`.
+
+            ## Frame-rate independence
+
+            ### 1. Rates are per second, times delta
+
+            Wrong:
+            ```gdscript
+            extends Node2D
+
+            func _process(_delta: float) -> void:
+            	position.x += 5   # 5 px per FRAME: 300 px/s at 60 FPS, 720 px/s at 144 FPS
+            ```
+            Right:
+            ```gdscript
+            extends Node2D
+
+            const SPEED := 300.0   # px per SECOND
+
+            func _process(delta: float) -> void:
+            	position.x += SPEED * delta
+            ```
+            Why: frames come at different rates on different machines (and the same machine
+            under load). Speeds, accelerations and turn rates are per second; multiply them
+            by `delta` (seconds since the last call). A jump is an instant change of
+            velocity, so `velocity.y = JUMP_VELOCITY` takes no delta.
+
+            ### 2. Acceleration and friction: move_toward with rate * delta
+
+            Wrong:
+            ```gdscript
+            extends CharacterBody2D
+
+            const MAX_SPEED := 220.0
+
+            func _physics_process(_delta: float) -> void:
+            	if Input.is_action_pressed("move_right"):
+            		velocity.x += 20          # per frame
+            	else:
+            		velocity.x *= 0.8         # per frame
+            	velocity.x = clampf(velocity.x, -MAX_SPEED, MAX_SPEED)
+            	move_and_slide()
+            ```
+            Right:
+            ```gdscript
+            extends CharacterBody2D
+
+            const MAX_SPEED := 220.0      # px/s
+            const ACCELERATION := 1800.0  # px/s²: full speed in about 0.12 s
+            const FRICTION := 2400.0      # px/s²
+
+            func _physics_process(delta: float) -> void:
+            	var axis := Input.get_axis("move_left", "move_right")
+            	var rate := ACCELERATION if axis != 0.0 else FRICTION
+            	velocity.x = move_toward(velocity.x, axis * MAX_SPEED, rate * delta)
+            	move_and_slide()
+            ```
+            Why: measured with `framerate_check.gd`, the wrong version moved 183, 202 and
+            212 px in one second at 30, 60 and 144 Hz (14% apart); the right one moves
+            the same distance at every rate. For a decay (drag), use `velocity *= exp(-drag * delta)`
+            instead of `velocity *= 0.9`.
+
+            ### 3. Smoothing: lerp weight 1.0 - exp(-k * delta)
+
+            Wrong:
+            ```gdscript
+            extends Camera3D
+
+            @export var target: Node3D
+
+            func _physics_process(_delta: float) -> void:
+            	global_position = global_position.lerp(target.global_position + Vector3(0, 4, 7), 0.1)
+            ```
+            Right:
+            ```gdscript
+            extends Camera3D
+
+            @export var target: Node3D
+            @export var smoothing := 5.0   # 1/s: 63% of the gap closes in 1/smoothing seconds
+
+            func _physics_process(delta: float) -> void:
+            	var goal := target.global_position + Vector3(0, 4, 7)
+            	global_position = global_position.lerp(goal, 1.0 - exp(-smoothing * delta))
+            ```
+            Why: a constant weight closes 10% of the gap per FRAME, so the camera is faster
+            at a higher frame rate. Measured over 0.5 s: 7.94 m at 30 Hz, 9.58 m at 60 Hz,
+            9.99 m at 144 Hz (21% apart) for the wrong one; 9.18 m at all three for the
+            right one. The same rule applies to `lerp_angle`, `slerp`, `Color.lerp` and to
+            a constant-weight `lerp(velocity.x, target, 0.1)`.
+
+            ### 4. move_and_slide() already uses delta
+
+            Wrong:
+            ```gdscript
+            extends CharacterBody3D
+
+            const SPEED := 5.0
+
+            func _physics_process(delta: float) -> void:
+            	var input := Input.get_vector("move_left", "move_right", "move_forward", "move_back")
+            	velocity = Vector3(input.x, 0.0, input.y) * SPEED * delta   # tiny, and frame-rate dependent
+            	move_and_slide()
+            ```
+            Right:
+            ```gdscript
+            extends CharacterBody3D
+
+            const SPEED := 5.0   # m/s
+
+            func _physics_process(_delta: float) -> void:
+            	var input := Input.get_vector("move_left", "move_right", "move_forward", "move_back")
+            	velocity = Vector3(input.x, 0.0, input.y) * SPEED
+            	move_and_slide()
+            ```
+            Why: `velocity` is in units per second and `move_and_slide()` multiplies by the
+            physics delta itself. Multiplying again made a 5 m/s player crawl 0.17, 0.08
+            and 0.03 m in one second at 30, 60 and 144 Hz (the right one: 5 m at each). `move_and_collide(velocity * delta)` is the
+            one that needs delta, because it takes a motion, not a velocity.
+
+            ### 5. Count seconds, not frames
+
+            Wrong:
+            ```gdscript
+            extends CharacterBody2D
+
+            var frames_in_air := 0
+
+            func _physics_process(_delta: float) -> void:
+            	frames_in_air = 0 if is_on_floor() else frames_in_air + 1
+            	if Input.is_action_just_pressed("jump") and frames_in_air < 6:   # 0.2 s at 30 Hz, 0.04 s at 144 Hz
+            		velocity.y = -420.0
+            	move_and_slide()
+            ```
+            Right:
+            ```gdscript
+            extends CharacterBody2D
+
+            const COYOTE_TIME := 0.1   # s
+            var time_in_air := 0.0
+
+            func _physics_process(delta: float) -> void:
+            	time_in_air = 0.0 if is_on_floor() else time_in_air + delta
+            	if Input.is_action_just_pressed("jump") and time_in_air < COYOTE_TIME:
+            		velocity.y = -420.0
+            	move_and_slide()
+            ```
+            Why: the physics rate is a project setting (`Engine.physics_ticks_per_second`,
+            60 by default) and games raise it to 120 or 144. Timers, cooldowns, coyote
+            time, invincibility and animation holds are all in seconds.
+
+            ### 6. The right callback for the job
+
+            Wrong:
+            ```gdscript
+            extends CharacterBody3D
+
+            const MOUSE_SENSITIVITY := 0.003
+
+            func _process(delta: float) -> void:
+            	velocity.x = Input.get_axis("move_left", "move_right") * 5.0
+            	move_and_slide()   # a physics body moved from the render loop
+
+            func _input(event: InputEvent) -> void:
+            	if event is InputEventMouseMotion:
+            		rotate_y(-event.relative.x * MOUSE_SENSITIVITY * get_process_delta_time())   # mouse x delta: wrong
+            ```
+            Right:
+            ```gdscript
+            extends CharacterBody3D
+
+            const MOUSE_SENSITIVITY := 0.003   # radians per pixel of mouse motion
+
+            func _physics_process(_delta: float) -> void:
+            	velocity.x = Input.get_axis("move_left", "move_right") * 5.0
+            	move_and_slide()
+
+            func _unhandled_input(event: InputEvent) -> void:
+            	if event is InputEventMouseMotion:
+            		rotate_y(-event.relative.x * MOUSE_SENSITIVITY)
+            ```
+            Why: bodies move in `_physics_process` (fixed steps, in sync with collisions);
+            visuals that aren't bodies can use `_process`. Mouse motion is already a
+            distance (pixels since the last event), so multiplying it by delta makes the
+            look speed depend on the frame rate. A gamepad stick IS a rate: stick look uses
+            `stick * TURN_SPEED * delta`. Use `_unhandled_input` so UI clicks don't turn the camera.
+
+            ## Game feel (platformers)
+
+            ### 7. Coyote time, jump buffer, variable jump, faster fall
+
+            Wrong:
+            ```gdscript
+            extends CharacterBody2D
+
+            var gravity: float = ProjectSettings.get_setting("physics/2d/default_gravity")
+
+            func _physics_process(delta: float) -> void:
+            	if not is_on_floor():
+            		velocity.y += gravity * delta
+            	if Input.is_action_just_pressed("jump") and is_on_floor():
+            		velocity.y = -420.0
+            	move_and_slide()
+            ```
+            Right:
+            ```gdscript
+            extends CharacterBody2D
+
+            const JUMP_VELOCITY := -420.0     # px/s; up is -Y in 2D
+            const COYOTE_TIME := 0.1          # s: jump still works just after running off a ledge
+            const JUMP_BUFFER_TIME := 0.1     # s: a press just before landing still jumps
+            const JUMP_CUT := 0.45            # release while rising: keep 45% of the upward speed
+            const FALL_GRAVITY_SCALE := 1.7   # fall faster than you rise
+
+            var gravity: float = ProjectSettings.get_setting("physics/2d/default_gravity")
+            var coyote_left := 0.0
+            var buffer_left := 0.0
+
+            func _physics_process(delta: float) -> void:
+            	coyote_left = COYOTE_TIME if is_on_floor() else maxf(coyote_left - delta, 0.0)
+            	if Input.is_action_just_pressed("jump"):
+            		buffer_left = JUMP_BUFFER_TIME
+            	else:
+            		buffer_left = maxf(buffer_left - delta, 0.0)
+            	if not is_on_floor():
+            		var mult := FALL_GRAVITY_SCALE if velocity.y > 0.0 else 1.0
+            		velocity.y += gravity * mult * delta
+            	if buffer_left > 0.0 and coyote_left > 0.0:
+            		velocity.y = JUMP_VELOCITY
+            		buffer_left = 0.0
+            		coyote_left = 0.0
+            	if Input.is_action_just_released("jump") and velocity.y < 0.0:
+            		velocity.y *= JUMP_CUT
+            	move_and_slide()
+            ```
+            Why: the wrong version ignores a jump pressed one frame after leaving a ledge
+            or a few frames before landing; players feel that as "the controls ate my
+            jump". Measured at 60 Hz (this code with horizontal movement added, and
+            `platformer2d_feel.gd`): a jump 5 frames after the ledge works and 20 frames
+            after doesn't; a press 5 frames before landing jumps on landing and one 20
+            frames before is forgotten; a tap peaks at 30.8 px and a held jump at 93.6 px
+            (0.33). The wrong version fails the coyote, buffer and tap checks. Typical values: coyote 0.08-0.15 s, buffer
+            0.1-0.15 s, fall gravity x1.5-2.5, jump cut 0.4-0.5, full ground speed in about
+            0.1 s with less control in the air. `platformer2d_feel.gd` is the full version.
+
+            ## Cameras
+
+            ### 8. Smooth follow
+
+            Wrong: a `Camera3D` child of the player (it follows rigidly, every bump shakes
+            the view), or a constant lerp weight (habit 3).
+
+            Right: `follow_camera_3d.gd`: a camera outside the player (or a child with
+            `top_level = true`) that moves with `lerp(goal, 1.0 - exp(-k * delta))`. In 2D,
+            Camera2D has smoothing built in:
+            ```gdscript
+            extends Camera2D
+
+            func _ready() -> void:
+            	position_smoothing_enabled = true   # Godot 3 called it smoothing_enabled
+            	position_smoothing_speed = 6.0
+            ```
+            Why: the exp weight covers the same distance per second at any rate (habit 3).
+
+            ### 9. SpringArm3D must not hit the player
+
+            Wrong:
+            ```gdscript
+            extends CharacterBody3D
+
+            @onready var spring_arm: SpringArm3D = $CameraPivot/SpringArm3D
+
+            func _ready() -> void:
+            	spring_arm.spring_length = 4.0   # and nothing else: the arm also collides with this body
+            ```
+            Right:
+            ```gdscript
+            extends CharacterBody3D
+
+            const PLAYER_LAYER := 2
+
+            @onready var spring_arm: SpringArm3D = $CameraPivot/SpringArm3D
+
+            func _ready() -> void:
+            	spring_arm.spring_length = 4.0
+            	spring_arm.add_excluded_object(get_rid())
+            	# or: put the player on its own layer and leave it out of the arm's mask
+            	collision_layer = 1 << (PLAYER_LAYER - 1)
+            	spring_arm.set_collision_mask_value(PLAYER_LAYER, false)
+            ```
+            Why: a SpringArm3D's mask is layer 1 by default, the same as every body. When
+            its sweep crosses the player's own capsule (pivot above the head, camera pitched
+            up), the camera snaps in: measured 0.32-0.84 m of a 4 m arm; 4.00 m with either fix.
+
+            ### 10. Camera2D limits are pixels
+
+            Wrong:
+            ```gdscript
+            extends Camera2D
+
+            @export var level: TileMapLayer
+
+            func _ready() -> void:
+            	limit_right = level.get_used_rect().end.x   # that's in CELLS: stops after 50 px, not 50 tiles
+            ```
+            Right:
+            ```gdscript
+            extends Camera2D
+
+            @export var level: TileMapLayer
+
+            func _ready() -> void:
+            	var used: Rect2i = level.get_used_rect()        # cells
+            	var cell: Vector2i = level.tile_set.tile_size   # px per cell
+            	limit_left = used.position.x * cell.x
+            	limit_top = used.position.y * cell.y
+            	limit_right = used.end.x * cell.x
+            	limit_bottom = used.end.y * cell.y
+            ```
+            Why: `limit_left/top/right/bottom` are integer pixels in world space (this
+            assumes the TileMapLayer sits at the origin with scale 1; otherwise add its
+            position and multiply by its scale). `limit_smoothed = true` eases into them.
+
+            ### 11. Screen shake: trauma squared, decaying per second
+
+            Wrong:
+            ```gdscript
+            extends Camera2D
+
+            var shaking := false
+
+            func _process(_delta: float) -> void:
+            	if shaking:
+            		offset += Vector2(randf_range(-4.0, 4.0), randf_range(-4.0, 4.0))   # a random walk: drifts away, never returns
+            ```
+            Right:
+            ```gdscript
+            extends Camera2D
+
+            @export var decay := 1.6                       # trauma lost per second
+            @export var max_offset := Vector2(18.0, 14.0)  # px at trauma 1
+            var trauma := 0.0
+
+            func add_trauma(amount: float) -> void:
+            	trauma = clampf(trauma + amount, 0.0, 1.0)
+
+            func _process(delta: float) -> void:
+            	trauma = maxf(trauma - decay * delta, 0.0)
+            	var shake := trauma * trauma
+            	offset = max_offset * shake * Vector2(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0))
+            ```
+            Why: shake = trauma² makes small hits subtle and big ones strong; decaying in
+            seconds makes it last the same at any frame rate; and at trauma 0 the offset is
+            exactly the rest value. `screen_shake_2d.gd` (smooth noise, optional roll, keeps
+            your own rest offset) returned to exactly (0, 0) after 0.63 s from trauma 1.
+
+            ## Physics setup
+
+            ### 12. Slopes and floor snapping
+
+            Wrong:
+            ```gdscript
+            extends CharacterBody2D
+
+            func _physics_process(_delta: float) -> void:
+            	if Input.is_action_just_pressed("jump") and is_on_floor():
+            		floor_snap_length = 0.0   # Godot 3 habit (snap = Vector2.ZERO when jumping); never restored
+            		velocity.y = -420.0
+            	move_and_slide()
+            ```
+            Right:
+            ```gdscript
+            extends CharacterBody2D
+
+            func _ready() -> void:
+            	floor_max_angle = deg_to_rad(50.0)   # steeper than this is a wall (default 45°)
+            	floor_snap_length = 12.0             # px (3D: metres, e.g. 0.3): stay on the ground going downhill
+            	floor_stop_on_slope = true           # the default: don't slide down while standing still
+            	floor_constant_speed = true          # same speed up and down slopes
+            ```
+            Why: with the default 1 px snap, a body running down a 30° slope at 220 px/s was
+            in the air for 124 of 147 frames (so `is_on_floor()` and jumps fail); with 12 px,
+            0 frames. Godot 4 skips snapping by itself while the velocity points away from
+            the floor, so never zero it to jump. With `floor_stop_on_slope = false` and
+            gravity applied every frame, an idle body slid 11.7 px down a 30° slope in
+            100 frames; with `true`, 0 px.
+
+            ### 13. One-way platforms
+
+            Wrong:
+            ```gdscript
+            extends CharacterBody2D
+
+            func _physics_process(_delta: float) -> void:
+            	if Input.is_action_pressed("move_down") and Input.is_action_just_pressed("jump"):
+            		collision_mask = 0   # drops through the platform AND the solid floor below it
+            	move_and_slide()
+            ```
+            Right:
+            ```gdscript
+            extends CharacterBody2D
+
+            const PLATFORM_LAYER := 3   # one-way platforms only; solid ground stays on layer 1
+            const DROP_TIME := 0.25     # s
+            var drop_left := 0.0
+
+            func _physics_process(delta: float) -> void:
+            	if Input.is_action_pressed("move_down") and Input.is_action_just_pressed("jump") and is_on_floor():
+            		drop_left = DROP_TIME
+            	drop_left = maxf(drop_left - delta, 0.0)
+            	set_collision_mask_value(PLATFORM_LAYER, drop_left == 0.0)
+            	move_and_slide()
+            ```
+            Why: a platform is a StaticBody2D on its own layer whose CollisionShape2D has
+            `one_way_collision = true`: bodies pass up through it and land on top (the
+            side the shape's local up points to). Verified: a jump went up through a
+            platform and landed on it; turning off mask layer 3 for 15 frames dropped the
+            body onto the ground below. `one_way_collision` exists only in 2D; in 3D, turn
+            the platform's collision off while the player is below it. Raise
+            `one_way_collision_margin` (default 1 px) if fast falls pass through.
+
+            ### 14. Collision layer numbers vs bit values
+
+            Wrong:
+            ```gdscript
+            extends Area2D
+
+            func _ready() -> void:
+            	collision_mask = 3   # meant "layer 3"; this is layers 1 AND 2
+            ```
+            Right:
+            ```gdscript
+            extends Area2D
+
+            const WORLD := 1
+            const PLAYER := 2
+            const ENEMIES := 3
+
+            func _ready() -> void:
+            	collision_layer = 0
+            	set_collision_layer_value(ENEMIES, true)   # what this object IS
+            	collision_mask = 0
+            	set_collision_mask_value(PLAYER, true)     # what it detects or bumps into
+            	set_collision_mask_value(WORLD, true)
+            	# the same with bit values: layer N is the bit 1 << (N - 1)
+            	collision_mask = (1 << (PLAYER - 1)) | (1 << (WORLD - 1))   # = 2 | 1 = 3
+            ```
+            Why: `collision_layer` and `collision_mask` are bit fields: layer 1 is 1, layer
+            2 is 2, layer 3 is 4, layer N is `1 << (N - 1)`. Verified: `collision_layer = 3`
+            turns on layers 1 and 2, and `set_collision_mask_value(3, true)` on a default
+            body gives mask 5. An Area2D's `body_entered` fires only when its mask includes
+            the body's layer. Name the layers in Project Settings > Layer Names.
+
+            ## Architecture
+
+            ### 15. Call down, signal up
+
+            Wrong:
+            ```gdscript
+            extends CharacterBody2D
+
+            var health := 10
+
+            func take_damage(amount: int) -> void:
+            	health -= amount
+            	get_node("/root/Main/HUD/HealthLabel").text = str(health)   # breaks when the scene tree changes
+            ```
+            Right (the player only announces):
+            ```gdscript
+            extends CharacterBody2D
+
+            signal health_changed(new_health: int)
+
+            var health := 10
+
+            func take_damage(amount: int) -> void:
+            	health = maxi(health - amount, 0)
+            	health_changed.emit(health)
+            ```
+            Right (the parent that owns both wires them):
+            ```gdscript
+            extends Node
+
+            @onready var player: CharacterBody2D = $Player
+            @onready var health_label: Label = $HUD/HealthLabel
+
+            func _ready() -> void:
+            	player.health_changed.connect(_on_player_health_changed)
+
+            func _on_player_health_changed(new_health: int) -> void:
+            	health_label.text = str(new_health)
+            ```
+            Why: a node may call methods on its children (down) and emits signals for its
+            parent (up); it never reaches up or sideways with `get_parent()` chains or
+            absolute paths. Then a scene runs on its own and can move in the tree. For
+            truly global events use an autoload "event bus" with signals.
+
+            ### 16. A Resource is shared by everything that loads it
+
+            ```gdscript
+            class_name EnemyStats
+            extends Resource
+
+            @export var max_health: int = 10
+            @export var speed: float = 80.0
+            ```
+            Wrong:
+            ```gdscript
+            extends CharacterBody2D
+
+            @export var stats: EnemyStats   # the same enemy_stats.tres on every enemy
+
+            func take_damage(amount: int) -> void:
+            	stats.max_health -= amount   # every enemy using that file loses health
+            ```
+            Right:
+            ```gdscript
+            extends CharacterBody2D
+
+            @export var stats: EnemyStats
+            var health: int   # per-instance state lives on the node
+
+            func _ready() -> void:
+            	health = stats.max_health
+            	# If the resource itself must change per enemy, give this one its own copy:
+            	# stats = stats.duplicate() as EnemyStats   (duplicate(true) also copies sub-resources)
+
+            func take_damage(amount: int) -> void:
+            	health = maxi(health - amount, 0)
+            ```
+            Why: Godot caches resources: two `load("res://enemy_stats.tres")` calls return
+            the same object (verified), and every scene that references the file shares it.
+            Keep the resource as read-only data, call `duplicate()`, or tick "Local to
+            Scene" (`resource_local_to_scene`) so each instanced scene gets its own copy.
+
+            ### 17. Saving keeps types (JSON doesn't)
+
+            Wrong:
+            ```gdscript
+            extends Node
+
+            func save(player: Node2D, coins: int) -> void:
+            	var file := FileAccess.open("user://save.json", FileAccess.WRITE)
+            	file.store_string(JSON.stringify({"position": player.position, "coins": coins}))
+
+            func load_save(player: Node2D) -> int:
+            	var data: Dictionary = JSON.parse_string(FileAccess.get_file_as_string("user://save.json"))
+            	player.position = data["position"]   # the String "(3.5, -2.0)" now: error
+            	return data["coins"]                 # 12.0, a float
+            ```
+            Right:
+            ```gdscript
+            extends Node
+
+            const SAVE_PATH := "user://save.dat"
+
+            func save(player: Node2D, coins: int) -> void:
+            	var file := FileAccess.open(SAVE_PATH, FileAccess.WRITE)
+            	file.store_var({"position": player.position, "coins": coins})
+
+            func load_save(player: Node2D) -> int:
+            	if not FileAccess.file_exists(SAVE_PATH):
+            		return 0
+            	var file := FileAccess.open(SAVE_PATH, FileAccess.READ)
+            	var data: Dictionary = file.get_var()   # never get_var(true): that decodes objects
+            	player.position = data.get("position", Vector2.ZERO)
+            	return data.get("coins", 0)
+            ```
+            Why: verified: a JSON round trip turned `Vector2(3.5, -2)` into the String
+            "(3.5, -2.0)" and `12` into `12.0`. `store_var`/`get_var` kept Vector2, int,
+            float, Color, `Array[String]` and Vector2i keys. Other type-safe options:
+            `var_to_str`/`str_to_var` (readable text), `ConfigFile` (settings:
+            `set_value(section, key, value)`, `save(path)`), or `JSON.from_native(data)`
+            with `JSON.to_native(...)` if it must be JSON. Save to `user://`, never
+            `res://` (read-only in an exported game). `save_game.gd` is a full autoload.
+
+            ### 18. State machines: enum + match, with hysteresis
+
+            Wrong:
+            ```gdscript
+            extends CharacterBody2D
+
+            @export var player: Node2D
+            var chasing := false
+
+            func _physics_process(_delta: float) -> void:
+            	chasing = global_position.distance_to(player.global_position) < 150.0   # flickers at 150
+            ```
+            Right:
+            ```gdscript
+            extends CharacterBody2D
+
+            enum State { IDLE, CHASE }
+
+            const CHASE_START := 150.0   # px: start chasing inside this
+            const CHASE_STOP := 220.0    # px: give up only beyond this
+            const SPEED := 90.0
+
+            @export var player: Node2D
+            var state: State = State.IDLE
+
+            func _physics_process(_delta: float) -> void:
+            	var dist := global_position.distance_to(player.global_position)
+            	match state:
+            		State.IDLE:
+            			velocity = Vector2.ZERO
+            			if dist < CHASE_START:
+            				state = State.CHASE
+            		State.CHASE:
+            			velocity = global_position.direction_to(player.global_position) * SPEED
+            			if dist > CHASE_STOP:
+            				state = State.IDLE
+            	move_and_slide()
+            ```
+            Why: with one threshold, an enemy at the edge switches state every frame
+            (animations restart, sounds stutter). Two thresholds (or a minimum time in a
+            state, counted in seconds) give it hysteresis. An `enum` plus `match` keeps
+            every state's code in one place; for big machines use one node per state.
+
+            ### 19. Cooldowns: a Timer or seconds
+
+            Wrong:
+            ```gdscript
+            extends Node2D
+
+            var cooldown := 0
+
+            func _physics_process(_delta: float) -> void:
+            	if cooldown > 0:
+            		cooldown -= 1   # frames: 0.25 s at 60 Hz, 0.1 s at 144 Hz
+            	if Input.is_action_pressed("fire") and cooldown == 0:
+            		shoot()
+            		cooldown = 15
+
+            func shoot() -> void:
+            	pass
+            ```
+            Right (seconds):
+            ```gdscript
+            extends Node2D
+
+            const FIRE_COOLDOWN := 0.25   # s
+            var cooldown_left := 0.0
+
+            func _physics_process(delta: float) -> void:
+            	cooldown_left = maxf(cooldown_left - delta, 0.0)
+            	if Input.is_action_pressed("fire") and cooldown_left == 0.0:
+            		shoot()
+            		cooldown_left = FIRE_COOLDOWN
+
+            func shoot() -> void:
+            	pass
+            ```
+            Right (a Timer child with `one_shot = true`):
+            ```gdscript
+            extends Node2D
+
+            @onready var cooldown: Timer = $Cooldown
+
+            func _physics_process(_delta: float) -> void:
+            	if Input.is_action_pressed("fire") and cooldown.is_stopped():
+            		shoot()
+            		cooldown.start(0.25)
+
+            func shoot() -> void:
+            	pass
+            ```
+            Why: frame counters change length with the frame rate (habit 5). Avoid
+            `await get_tree().create_timer(0.25).timeout` inside `_physics_process` for
+            cooldowns: every frame starts another waiting coroutine.
+
+            ## Typed GDScript
+
+            ### 20. Types on variables, parameters and returns
+
+            Wrong:
+            ```gdscript
+            extends CharacterBody2D
+
+            var speed = 200
+            var target
+
+            func take_damage(amount):
+            	speed -= amount
+            ```
+            Right:
+            ```gdscript
+            extends CharacterBody2D
+
+            var speed: float = 200.0
+            var target: Node2D
+            var direction := Vector2.ZERO          # := infers Vector2
+            var enemies: Array[Node2D] = []
+            var scores: Dictionary[String, int] = {}
+
+            func take_damage(amount: int) -> void:
+            	speed -= amount
+
+            func get_speed() -> float:
+            	return speed
+            ```
+            Why: types catch mistakes when the script loads instead of mid-game, make the
+            editor's completion work, and run faster. Pitfalls: `var speed := 200` is an
+            int, so `speed = 150.5` stores 150 (write `200.0`); `var hp := data["hp"]` doesn't
+            parse because a Dictionary value has no known type (write `var hp: int = data["hp"]`);
+            `5 / 2` is 2 (write `5 / 2.0`). To enforce types, set Project Settings > Debug >
+            GDScript > Untyped Declaration to Error.
             """#
         ]
     )
@@ -816,7 +2026,16 @@ extension SkillBuiltin {
                  approved the item.
                - Godot's official docs: POST `/packs/seed/godot-docs {version: "4.8-stable"}`
                  (a job). It creates "Godot 4.8 (official docs)" with confirmed facts and
-                 ready-made test questions.
+                 ready-made test questions. Then POST `/packs/seed/godot-manual {version:
+                 "4.8-stable"}` (a job) adds the manual's best-practice pages to that pack
+                 (`pages: [...]` picks pages).
+               - Godot's official demo projects: POST `/packs/seed/godot-demos {version:
+                 "4.8-stable", demos: "curated"}` (a job; `"all"` or a list of names) imports
+                 working code into "Godot 4.8 (official demos)" (`pack` names another).
+               - Game feel: POST `/packs/seed/game-feel {confirm: false, with_references: true}`
+                 (a job) creates "Game feel & 3Cs" (coyote time, jump buffer, camera
+                 smoothing and shake, frame-rate independence). Pass `confirm: true` only
+                 after the user has read the facts and approved them.
                - Books they own: POST `/packs/{pack}/import/book {paths: [...]}` (a job).
                  EPUB, PDF, or photos/scans (JPG/PNG) of print pages. See **Books** below.
                - PDFs: POST `/packs/{pack}/import/pdf {paths: [...]}`.
@@ -832,23 +2051,38 @@ extension SkillBuiltin {
                  movement or camera task, Godot runs each one headless, and the passing ones
                  become confirmed behaviours (failing ones become "don't do this" pairs).
                  `GET /godot/tasks` lists the tasks (camera-relative WASD, 2D top-down,
-                 platformer, mouse-look clamp, facing).
-            6. **Tests.** A pack needs held-out test questions before anything is trained
+                 platformer, mouse-look clamp, facing, and the game-feel and frame-rate tasks).
+               - POST `/packs/{pack}/godot/references {tasks}` (a job): the suite's own
+                 reference answers, which pass Godot's checks, become confirmed behaviours.
+               - Check one script: POST `/godot/check {code, strict: "typed"}` adds Godot's
+                 warnings for untyped code (`"all"`: every warning). POST `/godot/lint {code}`
+                 returns findings (`line, rule, severity, message, hint`) for Godot 3 code,
+                 missing delta, constant lerp weights and other habits.
+            6. **The Godot benchmark: how good is the model at Godot, and does context
+               fix it?** POST
+               `/godot/bench {target_url, model, conditions: ["closed", "rules", "retrieval",
+               "rules+retrieval"], packs, n: 3}` (a job; `tasks` and `thinking` optional).
+               Each task is judged by Godot itself. *closed* is the model alone, *rules* adds
+               the skill's rules to the prompt, *retrieval* adds the packs' facts. Report the
+               pass rate per condition (`GET /godot/bench/{id}`; `GET /godot/bench` lists
+               earlier runs). If rules or retrieval fix the failures, that's the answer: Vision
+               already serves them in every chat, with any model, and nothing needs training.
+            7. **Tests.** A pack needs held-out test questions before anything is trained
                or scored: POST `/packs/{pack}/tests` (needs a teacher model), or use the
                probes the docs pack ships with.
-            7. **Plan.** POST `/variants/plan {model_path, packs: [...]}`. Show the `summary`,
+            8. **Plan.** POST `/variants/plan {model_path, packs: [...]}`. Show the `summary`,
                the steps with their commands, and anything `missing`. If the user wants it
                friendlier, POST `/variants/explain {plan}` (AI help through the teacher model).
-            8. **Build.** POST `/variants/build {name, model_path, packs, register}` with
+            9. **Build.** POST `/variants/build {name, model_path, packs, register}` with
                `wait` (it trains, then scores base vs compiled, and promotes only if the
                verdict says it helped). For retrieval-only models it records the recipe and
                trains nothing. That's expected, so say so.
-            9. **Report honestly.** Give the verdict and its reasons, the scorecard numbers
+            10. **Report honestly.** Give the verdict and its reasons, the scorecard numbers
                (closed-book / with retrieval / compiled / compiled + retrieval), and the
                output paths (GGUF, Ollama name, Modelfile). If the verdict says "don't
                keep", say the pack still works through retrieval, and suggest more or better
                behaviours or more steps.
-            10. **A newer base model came out:** POST `/variants/{slug}/rebuild {model_path}`.
+            11. **A newer base model came out:** POST `/variants/{slug}/rebuild {model_path}`.
                 The same packs are re-applied at their current versions, and both bases are
                 recorded. Nothing trained for one checkpoint carries over to another, which
                 is why the packs are the permanent copy.
@@ -938,6 +2172,46 @@ extension SkillBuiltin {
             | Check all code in a pack (job) | POST `/packs/{pack}/godot/verify` | `python -m periscope.packs verify-code PACK` |
             | Generate, judge and keep (job) | POST `/packs/{pack}/godot/loop {task, n, generator}` | `python -m periscope.packs teach-godot PACK TASK --n 4` |
             | Seed the official docs pack (job) | POST `/packs/seed/godot-docs {version}` | `python -m periscope.packs seed-godot-docs --version 4.8-stable` |
+            | Add the manual's best practices (job) | POST `/packs/seed/godot-manual {version, pages}` | `seed-godot-manual` |
+            | Import the official demo projects (job) | POST `/packs/seed/godot-demos {version, demos, pack}` | `import-godot-demos` |
+            | The game-feel pack, "Game feel & 3Cs" (job) | POST `/packs/seed/game-feel {confirm, with_references}` | `seed-game-feel` |
+            | The suite's reference answers as confirmed behaviours (job) | POST `/packs/{pack}/godot/references {tasks}` | `seed-godot-references` |
+            | Strict check: Godot's warnings too (`strict`: null, "typed" or "all") | POST `/godot/check {code, strict}` | `godot check FILE.gd --strict typed` |
+            | Lint: delta, lerp weights, Godot 3 code and other habits | POST `/godot/lint {code}` → `{findings: [{line, rule, severity, message, hint}]}` | `godot lint` |
+
+            The CLI forms, with every flag:
+            ```
+            python -m periscope.packs seed-godot-manual [--version 4.8-stable] [--pages PATH,...]
+            python -m periscope.packs import-godot-demos [--pack "Godot 4.8 (official demos)"] [--demos curated|all|a,b] [--version 4.8-stable]
+            python -m periscope.packs seed-game-feel [--confirm] [--no-references]
+            python -m periscope.packs seed-godot-references PACK [--tasks a,b]
+            python -m periscope.packs godot check FILE.gd [--strict typed|all]
+            python -m periscope.packs godot lint FILE.gd [--json]
+            ```
+            `seed-godot-manual` adds to "Godot 4.8 (official docs)". `seed-game-feel` leaves
+            its facts proposed unless `--confirm` (only after the user approved them).
+
+            ## The Godot benchmark: how good is my model at Godot, and does context fix it?
+
+            | What | Route | CLI |
+            |---|---|---|
+            | Run it (job; a `godot-bench/1` report) | POST `/godot/bench {target_url, model, tasks, n, conditions, packs, thinking}` | `godot bench` |
+            | Earlier runs | GET `/godot/bench` → `{reports: [{id, model, created, overall}]}` | `godot bench-list` |
+            | One report | GET `/godot/bench/{id}` | |
+            | Compare two runs | | `godot bench-compare A.json B.json` |
+
+            ```
+            python -m periscope.packs godot bench --target-url URL --model NAME [--tasks a,b] [--n 3] [--conditions closed,rules,retrieval,rules+retrieval] [--packs a,b] [--thinking]
+            python -m periscope.packs godot bench-compare A.json B.json
+            python -m periscope.packs godot bench-list
+            ```
+            Conditions: `closed` is the model alone; `rules` puts the skill's Godot rules in
+            the prompt; `retrieval` adds the facts of `packs`; `rules+retrieval` both. Every
+            answer is judged by Godot (parse, then the task's headless check), `n` times per
+            task. `GET /godot/tasks` lists the tasks, including 16 game-feel, camera,
+            physics and architecture ones. Read the report as: what the model gets wrong on
+            its own, and how much of that the context Vision already serves fixes. Compile
+            only for what context can't fix.
 
             ## What's in a pack folder
 
