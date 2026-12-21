@@ -52,12 +52,20 @@ Artifacts ▸ `Vision-macOS-dmg`). The
 Vision was previously called DSH: its first launch brings over your chats, settings, keys and vault, and a
 project's `.dsh` folder and `DSH.md` keep working.
 
-> Releases are ad-hoc-signed for Apple Silicon (arm64), macOS 14+. Gatekeeper will prompt on first
-> launch — right-click the app and choose **Open**, or run:
+> Releases are ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS 14+. macOS blocks the first
+> launch. To open it:
+>
+> - **macOS 15 or later:** click **Done**. Open **System Settings ▸ Privacy & Security**, scroll down to
+>   **Security**, click **Open Anyway** next to the line about Vision, and confirm.
+> - **macOS 14:** right-click Vision in **Applications** and choose **Open**.
+> - **Any version:** run this in Terminal, then open Vision as usual:
 >
 > ```bash
 > xattr -d com.apple.quarantine /Applications/Vision.app
 > ```
+>
+> Each release also attaches `Vision.ipa`, the iPhone and iPad app, unsigned: see
+> [Vision for iPhone](#vision-for-iphone) for how to install it.
 
 ## Build
 
@@ -70,6 +78,8 @@ Every push also keeps a ready-made build: **Actions ▸ CI ▸ the latest run �
 
 Requires Swift 6 / Xcode 26 and macOS 14+. The iPhone app builds from the same sources — see
 [Vision for iPhone](#vision-for-iphone).
+
+Making a release (version bump, notes, tag, or doing it all by hand on a Mac): see [RELEASING.md](RELEASING.md).
 
 ## First run
 

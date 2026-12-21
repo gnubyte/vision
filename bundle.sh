@@ -8,7 +8,12 @@ APP="$ROOT/build/Vision.app"
 BIN_NAME="Vision"
 
 echo "==> building ($CONFIG)"
-swift build -c "$CONFIG" --package-path "$ROOT" >/dev/null
+# swift build writes its compiler errors to stdout: keep it quiet, but print all of it when the build fails.
+if ! BUILD_OUTPUT="$(swift build -c "$CONFIG" --package-path "$ROOT")"; then
+  printf '%s\n' "$BUILD_OUTPUT" >&2
+  echo "swift build -c $CONFIG failed" >&2
+  exit 1
+fi
 
 BIN="$(swift build -c "$CONFIG" --package-path "$ROOT" --show-bin-path)/$BIN_NAME"
 [ -f "$BIN" ] || { echo "missing binary: $BIN" >&2; exit 1; }
@@ -100,8 +105,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <!-- The settings file is named after the identifier (AppIdentity.bundleIdentifier). The first launch brings
        over the settings, data folder and Keychain items of the build before the rename (LaunchMigration). -->
   <key>CFBundleIdentifier</key>      <string>com.503cm.vision.mac</string>
-  <key>CFBundleVersion</key>         <string>26</string>
-  <key>CFBundleShortVersionString</key> <string>0.23.2</string>
+  <key>CFBundleVersion</key>         <string>27</string>
+  <key>CFBundleShortVersionString</key> <string>0.24.0</string>
   <key>CFBundlePackageType</key>     <string>APPL</string>
   <key>CFBundleExecutable</key>      <string>Vision</string>
   <key>CFBundleIconFile</key>        <string>AppIcon</string>
