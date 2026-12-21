@@ -1239,6 +1239,29 @@ carries over and is compiled into the new one.
   Periscope can call e.g. a frontier model through Vision to read PDFs, extract facts and write tests while the pack
   is compiled into a small private model.
 
+### Model Workshop: your own version of a model, from its file
+
+`/workshop ~/models/my-model.gguf` (or just ask: "teach my Qwen modern Godot") runs the built-in **model-workshop**
+skill. The agent walks you through it with Periscope, one step at a time, showing the exact call or
+`python -m periscope.packs …` command for each step so you can repeat it yourself:
+
+1. **Inspect the file.** It tells you whether Periscope can train this model here (Qwen 3.5, Gemma 3, Granite MoE)
+   or whether it's retrieval only, and why. Qwen4 35B-A3B is retrieval for now. GLM-5.3-Flash is 320B and too big to
+   train on your hardware, so it's retrieval only.
+2. **Fill a pack:** your accepted answers, Godot 4.8's official docs (`seed-godot-docs`), and books you own (EPUB,
+   PDF or photos of print pages). Book packs are marked `personal-copy` and won't export without force,
+   DRM-protected books are refused, and pages are read by a local model unless you agree otherwise.
+3. **Let Godot judge:** Periscope parse-checks every code sample, and for camera/WASD/direction tasks it runs
+   candidate scripts in Godot headless and keeps only the ones that pass.
+4. **Plan, build, report:** it trains the packs into one strand, scores base against compiled on held-out questions,
+   and promotes to a new GGUF only if the verdict says it helped. When a newer base model comes out, **rebuild** the
+   same recipe on it.
+
+The built-in **godot-4-gameplay** skill helps every model you chat with in the meantime. It holds Godot 4's direction
+rules (-Z forward, 2D +Y down, camera-relative WASD, pitch clamp), starting scripts that passed Godot 4.8 headless, the
+Godot 3 → 4 rename table, art/look settings, and `movement_check.gd`. That check presses each key with the camera
+turned four ways and fails body-relative movement, so the agent proves the controls work before it says they do.
+
 ## Periscope (learning weights from what you accept)
 
 [Periscope](https://github.com/gnubyte/periscope) opens a local model up: map it, trace it, edit its weights. With

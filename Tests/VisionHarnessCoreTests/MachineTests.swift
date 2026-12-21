@@ -340,7 +340,7 @@ final class MachineRegistryWiringTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: base) }
         let dir = base.appendingPathComponent("skills-builtin", isDirectory: true)  // == locations.builtinSkills
         let changed = try SkillBuiltin.install(into: dir)
-        XCTAssertEqual(changed, ["godot-debugging"])
+        XCTAssertEqual(changed, ["godot-debugging", "godot-4-gameplay", "model-workshop"])
         // Idempotent: a second install reports nothing changed.
         XCTAssertEqual(try SkillBuiltin.install(into: dir), [])
 

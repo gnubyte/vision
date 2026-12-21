@@ -167,7 +167,16 @@ public enum PeriscopeEngine {
         if ["/edits", "/export", "/transplant/build"].contains(path) { return true }
         if path.hasPrefix("/packs/"), path.hasSuffix("/promote") { return true }
         if path.hasPrefix("/strands/"), path.hasSuffix("/apply") { return (body?["mode"] as? String) == "merge" }
+        // A variant build trains, merges and writes a new GGUF; a rebuild does it on a new base model.
+        if path == "/variants/build" { return true }
+        if path.hasPrefix("/variants/"), path.hasSuffix("/rebuild") { return true }
         return false
+    }
+
+    /// Book pages leaving this machine: an import that lets a hosted (non-local) reader see them.
+    static func sendsBookPagesOut(method: String, path: String, body: [String: Any]?) -> Bool {
+        guard method == "POST", path.hasPrefix("/packs/"), path.hasSuffix("/import/book") else { return false }
+        return (body?["allow_hosted"] as? Bool) == true
     }
 }
 
@@ -187,7 +196,10 @@ public struct PeriscopeTool: ToolExecutor {
         GET /strands · POST /strands/build {name, captures:[paths], sources:[ids], steps} (job) · POST /strands/{id}/try {prompt} · POST /strands/{id}/apply {mode:"live"|"off"|"merge"}
         POST /trace {prompt} · POST /project {frozen:{"L12.H3":"zero"}} (freeze parts) · POST /export {name} (writes a GGUF and registers it with Ollama)
         GET /fingerprint?path=… · GET /jobs/{id}
-        Jobs return {id, done:false}: pass wait (seconds) to wait for them here, or poll GET /jobs/{id}.
+        Variants (the user's own version of a model file, rebuilt from packs): POST /variants/inspect {model_path} (can it be trained here, or retrieval only, and why) · POST /variants/plan {model_path, packs:[…]} · POST /variants/explain {plan} · POST /variants/build {name, model_path, packs, register} (job) · GET /variants · GET /variants/{slug} · POST /variants/{slug}/rebuild {model_path} (job: a newer base model)
+        Godot as the judge: GET /godot · POST /godot/install (job) · GET /godot/tasks · POST /godot/check {code} · POST /packs/{pack}/godot/verify (job) · POST /packs/{pack}/godot/loop {task, n, generator:{base_url, model}} (job) · POST /packs/seed/godot-docs {version:"4.8-stable"} (job)
+        Books the user owns: POST /packs/{pack}/import/book {paths:[…]} (job; EPUB, PDF or page photos; DRM-protected books are refused; read by a local model unless allow_hosted:true, which only the user can agree to)
+        Jobs return {id, done:false}: pass wait (seconds) to wait for them here, or poll GET /jobs/{id}. The model-workshop skill walks through all of this.
         """,
         parameters: #"{"type":"object","properties":{"method":{"type":"string","enum":["GET","POST"]},"path":{"type":"string","description":"e.g. /packs or /packs/godot-4/score"},"body":{"type":"object","description":"JSON body for POST."},"wait":{"type":"integer","description":"Seconds to wait for a job to finish (max 900)."}},"required":["method","path"]}"#
     )
@@ -209,6 +221,11 @@ public struct PeriscopeTool: ToolExecutor {
             return ToolResult(output: "Error: Periscope isn't running. Open the Periscope app (or run `python -m periscope` in its engine folder); it announces itself in ~/.periscope/engine.json.")
         }
         let body = dict["body"] as? [String: Any]
+        if PeriscopeEngine.sendsBookPagesOut(method: method, path: path, body: body) {
+            let ok = await context.requestPermission("periscope-\(UUID().uuidString)", Self.name,
+                                                     "Periscope: \(path) — pages of your book will be sent to a hosted (non-local) reader model.")
+            guard ok else { return ToolResult(output: "Error: the user declined sending book pages to a hosted reader. Import with the local reader (leave allow_hosted out) instead.") }
+        }
         if PeriscopeEngine.changesWeights(method: method, path: path, body: body) {
             let ok = await context.requestPermission("periscope-\(UUID().uuidString)", Self.name,
                                                      "Periscope: \(method) \(path) — this changes a model's weights or writes a new model file.")
