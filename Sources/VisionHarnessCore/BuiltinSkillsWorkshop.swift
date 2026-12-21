@@ -2926,9 +2926,13 @@ extension SkillBuiltin {
             # Private LoRA: Qwen4 and GLM-5.3-Flash (only after the benchmark)
 
             Periscope's own compile can't train these two, so this path trains a LoRA
-            adapter with outside tools and brings it home. Every piece ran end to end on a
-            tiny model on CPU; **nothing has run on Qwen4, GLM-5.3-Flash, a DGX Spark or a
-            real cloud service**. Say so, and call each step "to check on your Spark".
+            adapter with outside tools and brings it home. What ran, on tiny models on CPU:
+            the training export, `train_lora.py`, the GGUF conversion, `lora fuse`,
+            `lora merge` and `/lora/eval`. Unsloth (route `gguf`) ran only against a
+            stand-in, the EXL3 conversion and `variant.sh` on a Spark haven't run anywhere,
+            the cloud providers only against stand-ins, and
+            **nothing has run on Qwen4, GLM-5.3-Flash, a DGX Spark or a real cloud service**.
+            Say so, and call each step "to check on your Spark".
 
             0. **Benchmark first.** Score the pack (`/packs/{pack}/score`) and run the Godot
                benchmark (step 6) on the model they serve today. Train only when closed-book
@@ -2947,9 +2951,14 @@ extension SkillBuiltin {
 
             2. Copy the folder to the Spark, stop the served model (training needs its
                memory), install `requirements-spark.txt` in a venv and run the README's train
-               command. Route `lora16`: a 16-bit attention-only LoRA with transformers + PEFT
-               (`gguf`, Unsloth on the served GGUF, is the fallback). A rented GPU is faster
-               for the 16-bit run, but uploads their data: cloud training below.
+               command. Route `gguf` (what the recipe picks when it has their GGUF): Unsloth
+               trains on the quantized GGUF they serve, the route that fits one Spark; here
+               it has only run against a stand-in Unsloth. Route `lora16` (a 16-bit
+               attention-only LoRA with transformers + PEFT) does NOT fit a Spark: Qwen4 is
+               ~56B parameters with its PLE table, so it needs about 130-134 GB. It is the
+               fallback for a rented H200 141GB or 2x H100 80GB (cloud training below, which
+               uploads their data), or about 84 GB on a box that keeps the PLE table off the
+               GPU (`ple_offload`; `train_lora.py` doesn't do that by itself).
             3. `./convert_and_serve.sh qwen4` (`DRY_RUN=1` prints it first): llama.cpp's
                `convert_lora_to_gguf.py`, then `lora fuse adapter.gguf --base SERVED.gguf
                --out adapter-fused.gguf` (llama.cpp refuses Qwen4's split
@@ -3005,9 +3014,12 @@ extension SkillBuiltin {
                provider, options, consent}` with the SAME options and the plan's `consent`
                block, `uploads_ok: true`. Book text needs a second, separate yes:
                `private_data_ok: true` only when they agreed to send their books' text to
-               that provider. Vision asks them again before sending (twice for book text);
-               if they decline, stop: no retry, no other way to upload. A changed plan is
-               refused ("Nothing was sent"): plan again.
+               that provider. Outside full access, Vision asks them again before sending
+               (twice for book text), quoting Periscope's own plan, which it fetches itself;
+               it refuses a consent block whose text or binding isn't the plan's. Under full
+               access nobody is asked, so their yes in this chat is the only one: never
+               submit without it. If they decline, stop: no retry, no other way to upload.
+               A changed plan is refused ("Nothing was sent"): plan again.
             4. GET `/lora/cloud/jobs/{id}` for the state (`?logs=200` adds the log's end;
                `id` is the submit's `id`). POST `/lora/cloud/jobs/{id}/fetch`
                (a job) brings the adapter into `<recipe>/cloud/results/` and returns
@@ -3015,6 +3027,10 @@ extension SkillBuiltin {
                above).
             5. Once the adapter is home, suggest POST `/lora/cloud/jobs/{id}/forget` (it
                deletes the uploaded data there); `.../cancel` stops a running job.
+               `delete_adapter` (hf-jobs), `forget_model` or `forget_job` (fireworks) also
+               delete what the paid run made, so only after fetch (Vision asks first). An
+               hf-jobs job forgotten without `delete_adapter` follows what it was submitted
+               with: send `delete_adapter: false` to keep the adapter's repository.
 
             # Books: the rules (enforce them, don't just mention them)
 
@@ -3029,8 +3045,10 @@ extension SkillBuiltin {
               pages to the named hosted service in this conversation.
             - The same for anything else that sends text from their books out: a score,
               benchmark or `/lora/eval` against a model outside their machines needs
-              `allow_hosted: true`, and cloud training needs `private_data_ok: true`. Set
-              either only after the user said yes to exactly that (Vision asks them too).
+              `allow_hosted: true` (Periscope refuses those for a book pack without it), and
+              cloud training needs `private_data_ok: true`. Set either only after the user
+              said yes to exactly that in this chat. Vision asks them too, for `"true"` or
+              `1` as much as for `true`, but not under full access: there nobody is asked.
 
             # Honest limits (say these plainly when they apply)
 
@@ -3044,8 +3062,9 @@ extension SkillBuiltin {
               one Spark); its weights change only through the private LoRA path (rented
               GPUs, then merge and EXL3 on the Spark). Qwen4 35B-A3B: retrieval for
               Periscope's compile (it can't open Qwen4 yet); the private LoRA path trains it
-              on the Spark. Neither path has run on those models yet. Small Qwen 3.5 /
-              Gemma 3 models: the full compile path works today.
+              on the Spark with Unsloth on its GGUF (run only against a stand-in so far), or
+              as a 16-bit LoRA on rented GPUs. Neither path has run on those models yet.
+              Small Qwen 3.5 / Gemma 3 models: the full compile path works today.
 
             `read_file` the bundled `reference.md` for every route, its CLI twin, and what a
             pack folder contains.
@@ -3104,7 +3123,7 @@ extension SkillBuiltin {
             | Install Godot 4.8 (job) | POST `/godot/install` | `python -m periscope.packs godot install` |
             | Parse-check code | POST `/godot/check {code}` | `python -m periscope.packs godot check FILE.gd` |
             | Movement/camera tasks | GET `/godot/tasks` | `python -m periscope.packs godot tasks` |
-            | Run a task against a script | (CLI) | `python -m periscope.packs godot run TASK FILE.gd` |
+            | Run a task against a script | POST `/godot/run {task, code}` | `python -m periscope.packs godot run TASK FILE.gd` |
             | Check all code in a pack (job) | POST `/packs/{pack}/godot/verify` | `python -m periscope.packs verify-code PACK` |
             | Generate, judge and keep (job) | POST `/packs/{pack}/godot/loop {task, n, generator}` | `python -m periscope.packs teach-godot PACK TASK --n 4` |
             | Seed the official docs pack (job) | POST `/packs/seed/godot-docs {version}` | `python -m periscope.packs seed-godot-docs --version 4.8-stable` |
@@ -3114,6 +3133,8 @@ extension SkillBuiltin {
             | The suite's reference answers as confirmed behaviours (job) | POST `/packs/{pack}/godot/references {tasks}` | `seed-godot-references` |
             | Strict check: Godot's warnings too (`strict`: null, "typed" or "all") | POST `/godot/check {code, strict}` | `godot check FILE.gd --strict typed` |
             | Lint: delta, lerp weights, Godot 3 code and other habits | POST `/godot/lint {code}` → `{findings: [{line, rule, severity, message, hint}]}` | `godot lint` |
+            | Lint every script in a pack (job; records the findings in the pack unless `write: false`) | POST `/packs/{pack}/lint {write}` | `lint-pack PACK [--dry-run] [--json]` |
+            | The game-feel review checklist | GET `/packs/game-feel/checklist?topic=camera&format=text` | `game-feel checklist --topic camera` |
 
             The CLI forms, with every flag:
             ```
@@ -3134,7 +3155,7 @@ extension SkillBuiltin {
             | Run it (job; a `godot-bench/1` report) | POST `/godot/bench {target_url, model, tasks, n, conditions, packs, thinking}` | `godot bench` |
             | Earlier runs | GET `/godot/bench` → `{reports: [{id, model, created, overall}]}` | `godot bench-list` |
             | One report | GET `/godot/bench/{id}` | |
-            | Compare two runs | | `godot bench-compare A.json B.json` |
+            | Compare two runs | GET `/godot/bench/compare?a=ID&b=ID` | `godot bench-compare A.json B.json` |
 
             ```
             python -m periscope.packs godot bench --target-url URL --model NAME [--tasks a,b] [--n 3] [--conditions closed,rules,retrieval,rules+retrieval] [--packs a,b] [--thinking]
@@ -3152,8 +3173,11 @@ extension SkillBuiltin {
             ## Private LoRA: Qwen4 on the Spark, GLM-5.3-Flash on rented GPUs
 
             Benchmark first (`score`, `godot bench`): train only what retrieval and the rules
-            can't fix. Every step ran on a tiny model on CPU; none has run on Qwen4,
-            GLM-5.3-Flash, a DGX Spark or a real cloud service.
+            can't fix. What ran, on tiny models on CPU: the export, `train_lora.py`, the GGUF
+            conversion, `lora fuse`, `lora merge` and `lora eval`. Unsloth (route `gguf`) ran
+            only against a stand-in; the EXL3 conversion and `variant.sh` on a Spark haven't
+            run anywhere; the cloud providers only against stand-ins. None of it has run on
+            Qwen4, GLM-5.3-Flash, a DGX Spark or a real cloud service.
 
             | What | Route | CLI |
             |---|---|---|
@@ -3183,9 +3207,14 @@ extension SkillBuiltin {
             `train_lora.py`, `convert_and_serve.sh` (`DRY_RUN=1` prints every command),
             `recipe.env` (your paths), `requirements-spark.txt` and a `README.md` whose steps
             are labelled "verified here", "official docs" or "to check". Nothing in it uploads
-            anything. Routes: `lora16` (Qwen4 default: 16-bit attention-only LoRA with
-            transformers + PEFT), `gguf` (Unsloth on the served GGUF; never run with the real
-            Unsloth), `merge` (the adapter merged and requantized), `cloud` (always, for GLM).
+            anything. Routes: `gguf` (Qwen4 with its GGUF, the default: Unsloth trains on the
+            quantized GGUF you serve, the route that fits one Spark; run here only against a
+            stand-in Unsloth), `lora16` (a 16-bit attention-only LoRA with transformers +
+            PEFT, run end to end on a tiny model; Qwen4's default only without a GGUF, and
+            the fallback: for Qwen4 it needs about 130-134 GB, so a rented H200 141GB or 2x
+            H100 80GB, or ~84 GB with the PLE table kept off the GPU, which `train_lora.py`
+            doesn't do by itself), `merge` (the adapter merged and requantized), `cloud`
+            (always, for GLM).
 
             Qwen4 after training: `convert_lora_to_gguf.py` (llama.cpp) → `lora fuse` (its
             GGUFs store `in_proj_qkv` + `in_proj_z` as one `attn_qkv_gate` tensor, which the
@@ -3211,10 +3240,10 @@ extension SkillBuiltin {
             | Check a key or a box | GET `/lora/cloud/providers/{name}?check=true` | `lora cloud check PROVIDER` |
             | Bases a service can tune | GET `/lora/cloud/providers/{name}?models=true` | `lora cloud models PROVIDER` |
             | Plan: what would leave, where, how long, the cost (uploads nothing) | POST `/lora/cloud/plan {recipe, provider, options}` | `lora cloud plan` |
-            | Submit (uploads; Vision asks the user first) | POST `/lora/cloud/submit {recipe, provider, options, consent}` | `lora cloud submit` |
+            | Submit (uploads; outside full access Vision asks the user first, quoting Periscope's own plan) | POST `/lora/cloud/submit {recipe, provider, options, consent}` | `lora cloud submit` |
             | Every job, one job (`?logs=200` adds the log's end) | GET `/lora/cloud/jobs`, GET `/lora/cloud/jobs/{id}` | `lora cloud list`, `lora cloud status JOB`, `lora cloud logs JOB` |
             | Bring the adapter home (job; returns `next_steps`) | POST `/lora/cloud/jobs/{id}/fetch` | `lora cloud fetch JOB` |
-            | Stop / delete the uploaded copies (`{delete_adapter, forget_model, forget_job}` also delete the results) | POST `/lora/cloud/jobs/{id}/cancel`, `.../forget` | `lora cloud cancel JOB`, `lora cloud forget JOB` |
+            | Stop / delete the uploaded copies (`{delete_adapter, forget_model, forget_job}` also delete the results; Vision asks first) | POST `/lora/cloud/jobs/{id}/cancel`, `.../forget` | `lora cloud cancel JOB`, `lora cloud forget JOB` |
 
             ```
             python -m periscope.packs lora cloud providers
@@ -3235,7 +3264,11 @@ extension SkillBuiltin {
             there), `ssh` (any GPU machine; your SSH key, nothing saved in Periscope).
             GLM-5.3-Flash needs about 768 GB of GPU memory (one 8x H200 or 8x B200 box, or
             hf-jobs `h200x8`); Together and Fireworks list GLM-5.3, not GLM-5.3-Flash, so
-            their GLM plans refuse. Qwen4 needs about 84 GB (an 80 GB H100 is tight).
+            their GLM plans refuse. A 16-bit LoRA of Qwen4 needs about 134 GB (all ~56B
+            parameters, the PLE table included, x 2 bytes x 1.2): one H200 141GB holds it with
+            under 5% to spare, so hf-jobs picks a 2-GPU flavor; with `ple_offload: true` (the
+            trainer keeps the PLE table off the GPU) about 84 GB. On the Spark, train Qwen4
+            with route `gguf` instead: nothing leaves.
 
             Consent: the plan's `consent` block names the provider, every file with its
             sha256, where each goes and how long it stays, and `consent.text` says it in one
@@ -3267,7 +3300,7 @@ extension SkillBuiltin {
             | Model | Compile (train + export) | Private LoRA | Retrieval (Vision chats) |
             |---|---|---|---|
             | Qwen 3.5, Gemma 3, Granite MoE (GGUF) | yes | not needed | yes |
-            | Qwen4 35B-A3B (`qwen4exp`) | not yet: Periscope can't open it (a later phase) | on the Spark (or rented GPUs); not yet run on Qwen4 | yes |
+            | Qwen4 35B-A3B (`qwen4exp`) | not yet: Periscope can't open it (a later phase) | on the Spark with Unsloth on its GGUF (route `gguf`), or a 16-bit LoRA on rented GPUs; not yet run on Qwen4 | yes |
             | GLM-5.3-Flash (320B / 18B active) | no: far too big for one Spark, and its engine has no training path | rented GPUs, then merge + EXL3 on the Spark; not yet run on GLM | yes |
             | Any other model Vision can chat with | no | no ready-made route | yes |
             """#
