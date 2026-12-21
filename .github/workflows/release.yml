@@ -1,14 +1,20 @@
 name: Release DMG and IPA
 
-# Publish the distributable .dmg to the GitHub Releases section.
+# Publish the distributable .dmg and .ipa to the GitHub Releases section.
 #
 # The version is read from the app bundle's Info.plist (CFBundleShortVersionString),
 # so it stays in lockstep with bundle.sh. Tag a commit as v<version> (e.g. v0.4.0)
 # and push it — the matching release is created (or re-created on re-tag) automatically.
+# RELEASING.md has the whole procedure, including doing it by hand on a Mac.
 #
-#   1. Bump CFBundleShortVersionString in bundle.sh.
-#   2. git tag v0.4.0 && git push origin v0.4.0
-#   3. This workflow builds the DMG and publishes the release.
+#   1. Bump the version in bundle.sh and iOS/project.yml; add the notes to .github/release_notes.md.
+#   2. git tag -a v0.4.0 -m "Vision 0.4.0" && git push origin v0.4.0
+#   3. This workflow builds the DMG and IPA and publishes the release.
+#
+# A tag that doesn't match bundle.sh's version stops the run before anything is built: the
+# release step deletes and re-creates the release for bundle.sh's version, so a wrong tag
+# would otherwise replace an older release. When a step fails, the last step prints the end
+# of its log as an error annotation on the run.
 
 on:
   push:
@@ -18,12 +24,23 @@ on:
 permissions:
   contents: write
 
+# Moving a tag and pushing it again starts a second run for the same tag. It waits until the
+# first run has finished, then replaces that run's release, so the newest commit's files win.
+# A run is never cancelled halfway through publishing.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     # arm64 runner (matches the Apple Silicon build). The default Xcode 16
     # toolchain is Swift 6, which is what the package requires
     # (swift-tools-version 6.0 in Package.swift).
     runs-on: macos-15
+    # A release run takes about 11 minutes. The long steps have their own, shorter limits: a step
+    # that runs out of time fails, and the last step still reports it. A job that runs out of
+    # time is cancelled and reports nothing.
+    timeout-minutes: 60
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -32,13 +49,47 @@ jobs:
           # computed with git describe + git log.
           fetch-depth: 0
 
+      - name: Check the tag matches the version
+        run: |
+          set -euo pipefail
+          pushed="${GITHUB_REF#refs/tags/}"
+          # Pad a short version ("0.4") up to a full dotted one ("0.4.0"), as the release step does.
+          pad() { IFS=. read -r major minor patch <<<"$1"; echo "${major:-0}.${minor:-0}.${patch:-0}"; }
+          mac="$(sed -n 's|.*<key>CFBundleShortVersionString</key> *<string>\(.*\)</string>.*|\1|p' bundle.sh)"
+          mac_build="$(sed -n 's|.*<key>CFBundleVersion</key> *<string>\(.*\)</string>.*|\1|p' bundle.sh)"
+          ios="$(sed -n 's|^ *MARKETING_VERSION: *"\(.*\)".*|\1|p' iOS/project.yml)"
+          ios_build="$(sed -n 's|^ *CURRENT_PROJECT_VERSION: *"\(.*\)".*|\1|p' iOS/project.yml)"
+          echo "tag $pushed · bundle.sh $mac ($mac_build) · iOS/project.yml $ios ($ios_build)"
+          if [ -z "$mac" ]; then
+            echo "::error title=Version check::No CFBundleShortVersionString found in bundle.sh."
+            exit 1
+          fi
+          if [ "$pushed" != "v$(pad "$mac")" ]; then
+            echo "::error title=Version check::Tag $pushed does not match bundle.sh's version $mac (expected tag v$(pad "$mac")). Bump bundle.sh and iOS/project.yml, or tag the commit that has the version. Nothing was built or published. If you pushed this tag by mistake and it has no release, remove it: git push --delete origin $pushed && git tag -d $pushed"
+            exit 1
+          fi
+          if [ "$(pad "$ios")" != "$(pad "$mac")" ] || [ "$ios_build" != "$mac_build" ]; then
+            echo "::warning title=Version check::iOS/project.yml says $ios ($ios_build) but bundle.sh says $mac ($mac_build): the IPA will carry a different version."
+          fi
+
       - name: Build the app bundle + DMG
-        run: bash bundle.sh release
+        id: bundle
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/logs"
+          bash bundle.sh release 2>&1 | tee "$RUNNER_TEMP/logs/bundle.log"
 
       - name: Build the iPhone app (unsigned IPA)
+        id: ipa
+        timeout-minutes: 20
         run: |
-          command -v xcodegen >/dev/null || brew install xcodegen
-          bash iOS/build-ipa.sh
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/logs"
+          {
+            command -v xcodegen >/dev/null || brew install xcodegen
+            bash iOS/build-ipa.sh
+          } 2>&1 | tee "$RUNNER_TEMP/logs/ipa.log"
 
       - name: Read version from Info.plist
         id: meta
@@ -52,10 +103,12 @@ jobs:
           # The release API rejects a *tag name* as target_commitish on this
           # repo, so point it at the peeled commit the tag refers to.
           TARGET="$(git rev-parse "${GITHUB_REF#refs/tags/}^{}")"
-          echo "full=$FULL" >> "$GITHUB_OUTPUT"
-          echo "tag=v$FULL"   >> "$GITHUB_OUTPUT"
-          echo "title=Vision for macOS v$FULL" >> "$GITHUB_OUTPUT"
-          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          {
+            echo "full=$FULL"
+            echo "tag=v$FULL"
+            echo "title=Vision for macOS v$FULL"
+            echo "target=$TARGET"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Keep the DMG as an artifact
         uses: actions/upload-artifact@v4
@@ -72,27 +125,65 @@ jobs:
           if-no-files-found: error
 
       - name: Create / update the GitHub release
+        id: publish
+        timeout-minutes: 10
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          # Re-runnable: drop any existing release for this tag (keep the tag,
-          # which --target below requires).
-          gh release delete "$TAG" --yes 2>/dev/null || true
-          # Append "what changed" — the commits since the previous release tag.
-          PREV="$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)"
-          NOTES="$(mktemp)"
-          cp .github/release_notes.md "$NOTES"
-          if [ -n "$PREV" ]; then
-            {
-              printf '\n## What changed since %s\n\n' "$PREV"
-              git log --no-decorate --pretty='- %h %s' "$PREV..$TAG" | sed 's/^/  /'
-            } >> "$NOTES"
-          fi
-          gh release create "$TAG" \
-            --title "${{ steps.meta.outputs.title }}" \
-            --target "${{ steps.meta.outputs.target }}" \
-            --notes-file "$NOTES" \
-            build/Vision.dmg \
-            iOS/build/Vision.ipa
+          mkdir -p "$RUNNER_TEMP/logs"
+          {
+            TAG="${{ steps.meta.outputs.tag }}"
+            # Re-runnable: drop any existing release for this tag (keep the tag,
+            # which --target below requires).
+            gh release delete "$TAG" --yes 2>/dev/null || true
+            # Append "what changed" — the commits since the previous release tag.
+            PREV="$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)"
+            NOTES="$(mktemp)"
+            cp .github/release_notes.md "$NOTES"
+            if [ -n "$PREV" ]; then
+              {
+                printf '\n## What changed since %s\n\n' "$PREV"
+                git log --no-decorate --pretty='- %h %s' "$PREV..$TAG" | sed 's/^/  /'
+              } >> "$NOTES"
+            fi
+            gh release create "$TAG" \
+              --title "${{ steps.meta.outputs.title }}" \
+              --target "${{ steps.meta.outputs.target }}" \
+              --notes-file "$NOTES" \
+              build/Vision.dmg \
+              iOS/build/Vision.ipa
+          } 2>&1 | tee "$RUNNER_TEMP/logs/publish.log"
+
+      # The run's logs can't always be read from outside, but its annotations can: when a step above
+      # fails, print the lines that say what went wrong and the end of that step's log as an error.
+      - name: Report the failure as annotations
+        if: failure()
+        env:
+          OUTCOMES: >-
+            bundle=${{ steps.bundle.outcome }}
+            ipa=${{ steps.ipa.outcome }}
+            meta=${{ steps.meta.outcome }}
+            publish=${{ steps.publish.outcome }}
+        run: |
+          python3 - "$RUNNER_TEMP/logs" <<'PY'
+          import os, pathlib, re, sys
+          logs = pathlib.Path(sys.argv[1])
+          def annotate(title, text):
+              text = text[-3500:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+              print(f"::error title={title}::{text}")
+          failed = [pair.split("=", 1)[0] for pair in os.environ["OUTCOMES"].split() if pair.endswith("=failure")]
+          for step in failed:
+              log = logs / f"{step}.log"
+              if not log.is_file():
+                  annotate(f"release {step}", f"The {step} step failed and saved no log.")
+                  continue
+              text = log.read_text(errors="replace")
+              # The lines that say what went wrong first, then the end of the log.
+              hits = [line[:240] for line in text.splitlines()
+                      if re.search(r"error:|fatal:|(?i:failed)|Error |No such file|HTTP [45][0-9][0-9]", line)][:12]
+              head = "\n".join(hits)[:2300]
+              annotate(f"release {step}", (head + "\n…\n" if head else "") + text[-(3400 - len(head)):])
+          if not failed:
+              annotate("release", "A step without a saved log failed (checkout, the version check, or an artifact upload). Its own error annotation names it.")
+          PY

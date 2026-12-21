@@ -1,13 +1,126 @@
 ## Download
 
-- **`Vision.dmg`** — open it and drag **Vision** into **Applications**.
+- **`Vision.dmg`** — Vision for Mac. Open it and drag **Vision** into
+  **Applications**.
+- **`Vision.ipa`** — Vision for iPhone and iPad, unsigned. Install it with a
+  sideloading tool that signs it with your own Apple ID (AltStore, Sideloadly).
 
-Builds are ad-hoc-signed for Apple Silicon (arm64), macOS 14+. Gatekeeper will
-prompt on first launch — right-click the app and choose **Open**, or run:
+The Mac app is ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS
+14+. macOS blocks its first launch. To open it:
+
+- **macOS 15 or later:** click **Done**. Open **System Settings ▸ Privacy &
+  Security**, scroll down to **Security**, click **Open Anyway** next to the
+  line about Vision, and confirm.
+- **macOS 14:** right-click Vision in **Applications** and choose **Open**.
+- **Any version:** run this in Terminal, then open Vision as usual:
 
 ```bash
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
+
+## What's new in 0.24.0 — teach your own models, a Model Workshop for Godot, and full access that never asks
+
+**Permissions**
+
+- **Full access never asks.** The shield in the toolbar, Settings ▸ General and
+  the setup wizard now set the preset for every chat, the ones already open
+  included. Before, only new chats got it. Under Full access no tool asks:
+  shell commands, writes anywhere, plugins, phones and simulators, model-server
+  changes, ElevenLabs and Meshy, the browser and "ask first" vault credentials
+  all go ahead, in subagents too. Switching to Full access answers a question
+  that is already waiting. Vault credentials marked **Never** stay off-limits.
+- **A compact approval card.** Its buttons stay on the first line, and a long
+  command shows only its first few lines. **Show all** opens the rest in a
+  scroll view of its own, so a long script no longer pushes the question off
+  the window. **Full access** on the card allows this one and switches every
+  chat to Full access.
+
+**Long runs**
+
+- **Kimi Code's 5-hour limit is waited out.** When a provider says
+  its usage window is used up (Kimi Code's 5-hour or weekly limit, or a coding
+  plan's "usage limit reached"), the chat pauses with a countdown and carries
+  on by itself once the window resets, in a `/goal` or a queue task too. If the
+  reply names a reset time, Vision waits until then, even hours away.
+  Otherwise it checks every 5 minutes (every 30 for a weekly limit). Turn it
+  off in **Settings ▸ General ▸ Usage limits**.
+- **Keep computer awake.** The cup in the toolbar, **Settings ▸ General ▸
+  Power** or `/awake on` stops the Mac from idle-sleeping until you turn it
+  off, whether or not an agent is working. `/awake display` keeps the screen on
+  too. Closing the lid of a Mac on battery still sleeps it.
+- **Stop ends everything a command started.** Cancelling git, stopping a
+  background process and cancelling or timing out a shell command now stop
+  what they started too. Before, a child that ignored the first signal, or one
+  that was just starting, could keep running.
+
+**Teach your own models**
+
+- **Record open-model chats.** Turn on **Settings ▸ General ▸ Periscope ▸
+  Record open-model chats for Periscope** (or `/periscope on`); it is off until
+  you do. Each answer from an open model is saved with the conversation and
+  whether you accepted or corrected it: your next message, a reply's
+  right-click menu (**Periscope: This Was Right / This Was Wrong**), or
+  `/periscope accept` and `/periscope reject`. Closed hosted models are never
+  recorded. Periscope's **Strands** screen turns these into weight changes.
+- **Knowledge packs.** A pack is what your own models should know (facts) and
+  how they should answer (behaviours), kept as plain files in
+  `~/KnowledgePacks`, the folder Periscope reads. **Teach This Answer to My
+  Models** (right-click a reply) adds an answer. So does marking an answer
+  right for Periscope (**Periscope: This Was Right** or `/periscope accept`);
+  **Settings ▸ General ▸ Knowledge packs** turns that off. `/teach <fact>` adds a fact,
+  and a bare `/teach` has the chat's model propose facts from the chat.
+  **Knowledge Packs (⇧⌘J)** is where you confirm or reject them. `/packs`
+  lists, makes and picks packs.
+- **Every chat uses your packs now.** Each message gets the confirmed facts
+  that match it, whatever the model, before anything is trained. **Settings ▸
+  General ▸ Knowledge packs** turns it off.
+- **The local API server is a gateway.** It serves every model you've set up,
+  by route name or model id, and `GET /v1/models` lists them all, main model
+  first. A request with no model still gets the main model. Pictures go
+  through as `image_url` data URLs, so Periscope can have a big vision model
+  read PDFs, pull out facts and write tests through Vision while it trains a
+  small private one.
+- **The agent can do the work.** New tools: `knowledge_search`,
+  `knowledge_add` and `periscope`, which drives a running Periscope (build
+  tests, score a model against a pack, train, export). Changing weights asks
+  first unless the chat has Full access.
+
+**Model Workshop and Godot**
+
+- **Model Workshop.** `/workshop ~/models/my-model.gguf`, or **Make My Own
+  Model…** in Knowledge Packs, walks you from a model file to your own version
+  of it with Periscope, one step at a time: inspect the file, fill packs (Godot
+  4.8's docs, books you own, your accepted answers), let Godot check the code,
+  build, and keep the result only if the verdict says it helped. It can also run
+  the Godot benchmark: closed book vs rules vs retrieval, judged by Godot.
+  Books with DRM are refused, and book pages are read by a local model unless
+  you agree otherwise.
+- **Private LoRA and cloud training.** For Qwen4 and GLM-5.3-Flash, which
+  Periscope's own trainer can't open, the workshop guides you through the
+  private LoRA path: Qwen4 on your DGX Spark, GLM-5.3-Flash on rented GPUs.
+  Before anything uploads to a cloud provider, Vision asks you and quotes
+  Periscope's own plan word for word. Text from your books needs a second,
+  separate yes. Under Full access these questions are answered yes, so the
+  agent is told to get your yes in the chat first. Vision never handles
+  provider keys: you add them in Periscope. None of this has run on the real
+  models, a Spark or a real cloud service yet; it was checked on small
+  stand-ins.
+- **Godot 4 gameplay skill**, built in for every model. It knows the direction
+  rules models get wrong (-Z is forward, 2D +Y is down, camera-relative WASD),
+  has starting scripts for third-person, first-person, top-down and platformer
+  games, and ships `movement_check.gd`, which presses each key with the camera
+  turned four ways and fails body-relative movement. Every script was run on
+  Godot 4.8.
+- **Godot habits.** The same skill teaches the habits that make Godot code
+  right: `delta` everywhere, smoothing that is the same at any frame rate,
+  coyote time and jump buffering, camera smoothing and shake, saves that keep
+  their types, typed GDScript and more (`godot-habits.md`). New starting
+  scripts cover platformer feel, a follow camera, screen shake and saving, and
+  `framerate_check.gd` fails code that moves a different distance at 30, 60
+  and 144 physics ticks.
+- **Game-feel skill**, built in: the numbers that matter (coyote time, jump
+  buffer, camera smoothing, shake, hit-stop, field of view), Godot 4 code, what
+  Godot can prove and what only a playtest can judge, and how to review a game.
 
 ## What's new in 0.23.2 — chats open straight away from any mode
 
