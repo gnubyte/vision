@@ -23,7 +23,18 @@ public struct BuiltinSkill: Sendable {
 }
 
 public enum SkillBuiltin {
-    public static let all: [BuiltinSkill] = [godotDebugging]
+    public static let all: [BuiltinSkill] = [godotDebugging, godotGameplay, modelWorkshop]
+
+    /// Short names that run a builtin skill: "/workshop my.gguf" runs model-workshop.
+    public static let aliases: [String: String] = ["workshop": "model-workshop"]
+
+    /// The skill slug "/word" runs: the word itself when a skill has that slug (a user's own skill wins),
+    /// else the builtin it's an alias for.
+    public static func resolve(_ slug: String, available: Set<String>) -> String {
+        if available.contains(slug) { return slug }
+        if let target = aliases[slug], available.contains(target) { return target }
+        return slug
+    }
 
     /// Write every builtin skill into `directory` unless an identical copy is
     /// already there. Returns the slugs that changed (for a launch note).
@@ -128,6 +139,10 @@ public enum SkillBuiltin {
         `process_read(until:)` for the line that used to error. Don't claim a
         fix without that observation. Clean up: stop processes you started;
         leave the user's own running.
+
+        Writing or fixing movement, camera, input or the game's look? Use the
+        `godot-4-gameplay` skill: verified Godot 4 patterns and a headless check
+        that proves WASD moves the way the camera looks.
 
         Gotchas, binary paths, headless flags and a worked session:
         `read_file` the bundled `macos-notes.md` next to this skill.

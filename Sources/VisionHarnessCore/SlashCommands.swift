@@ -64,6 +64,7 @@ public enum SlashCommand: Equatable, Sendable {
         .init(usage: "/periscope [on|off|export]", summary: "Record open-model chats for Periscope training, or export this chat's capture now"),
         .init(usage: "/teach [fact]", summary: "Teach your private models: add a fact to your knowledge pack, or (bare) have the model propose facts from this chat"),
         .init(usage: "/packs [new <name>|use <name>]", summary: "Your knowledge packs: list them, make one, or choose the one /teach adds to"),
+        .init(usage: "/workshop [model.gguf]", summary: "Make your own private version of a local model from its file (Periscope + knowledge packs), step by step"),
         .init(usage: "/help", summary: "List commands"),
     ]
 

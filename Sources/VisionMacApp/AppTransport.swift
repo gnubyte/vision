@@ -4765,8 +4765,8 @@ public final class AppTransport {
         let word = String(head.dropFirst())
         guard !word.isEmpty else { return nil }
         let args = trimmed.dropFirst(head.count).trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = SkillNaming.slug(word)
         let live = SkillPrompt.active(skills(for: vm), selection(for: vm.id))
+        let key = SkillBuiltin.resolve(SkillNaming.slug(word), available: Set(live.filter(\.userInvocable).map(\.slug)))
         guard let skill = live.first(where: { $0.userInvocable && ($0.slug == key || $0.name.lowercased() == word.lowercased()) })
         else { return nil }
         return (skill, args)
