@@ -353,29 +353,30 @@ public enum KnowledgePacks {
     }
 }
 
-// MARK: - Retrieval (mirrors Periscope's packs/retrieval.py)
+// MARK: - Retrieval (mirrors Periscope's packs/retrieval.py exactly: same words, scores and block)
 
-/// BM25 over a pack's facts (statement, subject, aliases and object), with a boost when the question names a
-/// fact's subject or an alias outright.
+/// BM25 over a pack's facts (statement, subject, aliases and object together), plus a boost when the question names
+/// a fact's subject or an alias as a run of words: 0.5 × the summed idf of the best such name. Identical to
+/// Periscope's `FactIndex`, so a chat and Periscope's "retrieval" scorecard condition show a model the same facts.
 public struct KnowledgeIndex: Sendable {
     struct Doc: Sendable {
         let statement: String
         let source: String
         let terms: [String: Int]
         let length: Int
-        let names: [String]
+        let names: [[String]]
     }
     let docs: [Doc]
-    let df: [String: Int]
+    let idf: [String: Double]
     let avgLength: Double
-    let k1 = 1.5, b = 0.75
+    let k1 = 1.5, b = 0.75, boost = 0.5
 
-    static let stopwords: Set<String> = ["the", "a", "an", "of", "to", "is", "are", "was", "were", "be", "in", "on",
-                                         "at", "and", "or", "for", "it", "its", "this", "that", "with", "as", "by",
-                                         "from", "do", "does", "did", "what", "which", "who", "how", "i", "you"]
+    static let stopwords: Set<String> = ["a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "how", "i", "in", "is", "it", "its", "of", "on", "or", "s", "t", "that", "the", "this", "to", "was", "were", "what", "when", "where", "which", "who", "why", "will", "with", "you", "your"]
 
+    /// NFKC, lowercase, runs of letters and digits ("_" and punctuation split words), stopwords dropped.
     public static func tokens(_ text: String) -> [String] {
-        text.lowercased().split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map(String.init)
+        text.precomposedStringWithCompatibilityMapping.lowercased()
+            .split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map(String.init)
             .filter { !stopwords.contains($0) }
     }
 
@@ -384,57 +385,74 @@ public struct KnowledgeIndex: Sendable {
         var df: [String: Int] = [:]
         for f in facts {
             let statement = f["statement"] as? String ?? ""
-            let aliases = f["aliases"] as? [String] ?? []
+            let aliases: [String] = (f["aliases"] as? [String]) ?? ((f["aliases"] as? String).map { [$0] } ?? [])
             let subject = f["subject"] as? String ?? ""
-            let text = ([statement, subject, f["object"] as? String ?? ""] + aliases).joined(separator: " ")
+            let text = ([statement, subject] + aliases + [f["object"] as? String ?? ""]).filter { !$0.isEmpty }.joined(separator: " ")
             let toks = Self.tokens(text)
             var tf: [String: Int] = [:]
             toks.forEach { tf[$0, default: 0] += 1 }
             Set(toks).forEach { df[$0, default: 0] += 1 }
-            docs.append(Doc(statement: statement, source: Self.cite(f["source"] as? [String: Any]), terms: tf,
-                            length: max(1, toks.count),
-                            names: ([subject] + aliases).map { $0.lowercased() }.filter { $0.count > 1 }))
+            let names = ([subject] + aliases).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                .map(Self.tokens).filter { !$0.isEmpty }
+            docs.append(Doc(statement: statement.split(whereSeparator: \.isWhitespace).joined(separator: " "),
+                            source: Self.cite(f["source"] as? [String: Any]), terms: tf, length: toks.count, names: names))
         }
+        let n = Double(docs.count)
         self.docs = docs
-        self.df = df
-        self.avgLength = docs.isEmpty ? 1 : Double(docs.map(\.length).reduce(0, +)) / Double(docs.count)
+        self.idf = df.mapValues { log(1 + (n - Double($0) + 0.5) / (Double($0) + 0.5)) }
+        self.avgLength = docs.isEmpty ? 0 : Double(docs.map(\.length).reduce(0, +)) / n
     }
 
-    /// "[ref p.12]", "[ref]" or "" — where a fact came from.
+    /// "[ref p.12]", "[ref]" or "" — where a fact came from (page 0 counts as a page).
     static func cite(_ source: [String: Any]?) -> String {
-        guard let source, let ref = source["ref"] as? String, !ref.isEmpty else { return "" }
-        if let page = source["page"] { return "[\(ref) p.\(page)]" }
+        guard let source else { return "" }
+        let ref = ((source["ref"] as? String) ?? (source["ref"].map { "\($0)" } ?? ""))
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !ref.isEmpty else { return "" }
+        if let page = source["page"], !(page is NSNull) {
+            let p = "\(page)".trimmingCharacters(in: .whitespaces)
+            if !p.isEmpty { return "[\(ref) p.\(p)]" }
+        }
         return "[\(ref)]"
     }
 
-    /// The best-matching facts: (score, statement, citation), best first.
-    public func search(_ query: String, k: Int = 6, minScore: Double = 0.0) -> [(score: Double, statement: String, source: String)] {
-        let q = Self.tokens(query)
-        guard !q.isEmpty, !docs.isEmpty else { return [] }
-        let n = Double(docs.count)
-        let lowered = query.lowercased()
-        var scored: [(Double, Int)] = []
-        for (i, d) in docs.enumerated() {
-            var s = 0.0
-            for term in Set(q) {
-                guard let tf = d.terms[term] else { continue }
-                let dfi = Double(df[term] ?? 0)
-                let idf = log(1 + (n - dfi + 0.5) / (dfi + 0.5))
-                let t = Double(tf)
-                s += idf * (t * (k1 + 1)) / (t + k1 * (1 - b + b * Double(d.length) / avgLength))
-            }
-            if d.names.contains(where: { lowered.contains($0) }) { s += 1.0 }
-            if s > minScore { scored.append((s, i)) }
-        }
-        return scored.sorted { $0.0 > $1.0 }.prefix(k).map { (score: $0.0, statement: docs[$0.1].statement, source: docs[$0.1].source) }
+    static func containsRun(_ haystack: [String], _ needle: [String]) -> Bool {
+        guard !needle.isEmpty, needle.count <= haystack.count else { return false }
+        return (0...(haystack.count - needle.count)).contains { Array(haystack[$0..<($0 + needle.count)]) == needle }
     }
 
-    /// The block put in front of a question: "Known facts (pack <name>):\n- <statement> [<ref> p.<page>]" — empty
-    /// when nothing matches. Periscope's scorecard uses the same block for its "retrieval" condition.
+    func score(_ q: [String], _ d: Doc) -> Double {
+        let norm = k1 * (1 - b + b * (avgLength > 0 ? Double(d.length) / avgLength : 0))
+        var s = 0.0
+        var seen = Set<String>()
+        for t in q where seen.insert(t).inserted {
+            guard let tf = d.terms[t], tf > 0 else { continue }
+            s += (idf[t] ?? 0) * Double(tf) * (k1 + 1) / (Double(tf) + norm)
+        }
+        if boost > 0, s > 0 {
+            let best = d.names.filter { Self.containsRun(q, $0) }.map { $0.reduce(0) { $0 + (idf[$1] ?? 0) } }.max() ?? 0
+            s += boost * best
+        }
+        return s
+    }
+
+    /// The best-matching facts: (score, statement, citation), best first; ties keep the facts' order.
+    public func search(_ query: String, k: Int = 5, minScore: Double = 0.0) -> [(score: Double, statement: String, source: String)] {
+        let q = Self.tokens(query)
+        guard k > 0, !q.isEmpty, !docs.isEmpty else { return [] }
+        let scored = docs.indices.map { (score(q, docs[$0]), $0) }.filter { $0.0 > minScore }
+            .sorted { $0.0 != $1.0 ? $0.0 > $1.0 : $0.1 < $1.1 }
+        return scored.prefix(k).map { (score: $0.0, statement: docs[$0.1].statement, source: docs[$0.1].source) }
+    }
+
+    /// The block put in front of a question — exactly Periscope's `facts_block`:
+    /// "Known facts (pack <name>):" (or "Known facts:" with no name), then "- <statement> [<ref> p.<page>]" per fact,
+    /// best first, joined with "\n", no trailing newline; "" when nothing matches.
     public func factsBlock(_ query: String, k: Int = 6, packName: String?) -> String {
         let hits = search(query, k: k)
         guard !hits.isEmpty else { return "" }
-        let header = packName.map { "Known facts (pack \($0)):" } ?? "Known facts:"
+        let name = (packName ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let header = name.isEmpty ? "Known facts:" : "Known facts (pack \(name)):"
         return ([header] + hits.map { "- \($0.statement)" + ($0.source.isEmpty ? "" : " \($0.source)") }).joined(separator: "\n")
     }
 }
