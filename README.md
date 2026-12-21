@@ -1262,6 +1262,17 @@ rules (-Z forward, 2D +Y down, camera-relative WASD, pitch clamp), starting scri
 Godot 3 → 4 rename table, art/look settings, and `movement_check.gd`. That check presses each key with the camera
 turned four ways and fails body-relative movement, so the agent proves the controls work before it says they do.
 
+It also teaches the habits that make Godot code feel right: `delta` everywhere and `1.0 - exp(-k * delta)` instead of a
+constant lerp weight, coyote time and jump buffering, variable jump height, camera smoothing and trauma shake, slopes,
+one-way platforms, collision layer numbers vs bits, signals up / calls down, shared Resources, saves that keep their
+types, state machines with hysteresis, cooldowns in seconds, and typed GDScript. `godot-habits.md` shows each as wrong
+code, right code and why. New starting scripts (`platformer2d_feel.gd`, `follow_camera_3d.gd`, `screen_shake_2d.gd`,
+`save_game.gd`) passed headless checks on Godot 4.8, and `framerate_check.gd` holds a key at 30, 60 and 144 physics ticks
+and fails code that moves a different distance at each, such as a missing `delta` or a constant lerp weight. Through
+Periscope, the workshop can also add the Godot manual's best practices, the official demo projects and a "Game feel &
+3Cs" pack, lint and strictly check scripts, and run the **Godot benchmark**: how good is my model at Godot, and does
+context fix it? (closed book vs rules vs retrieval, judged by Godot).
+
 ## Periscope (learning weights from what you accept)
 
 [Periscope](https://github.com/gnubyte/periscope) opens a local model up: map it, trace it, edit its weights. With
