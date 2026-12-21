@@ -116,6 +116,45 @@ final class SparkSwapperTests: XCTestCase {
         }
     }
 
+    /// The model API's port can present another certificate than the Swapper's (another site holding it): a code that
+    /// names it gets the box's routes pinned to it, and the Swapper keeps its own.
+    func testTheModelAPIsOwnCertificateIsWhatTheRoutesPin() throws {
+        let api = "AB:" + String(repeating: "CD:", count: 30) + "EF"
+        let code = try SwapperConnectionCode.decode(SwapperConnectionCode.encode(fields(["api_fingerprint": api.lowercased()])))
+        XCTAssertEqual(code.apiFingerprint, api)
+        let connection = SwapperConnect.connection(for: code)
+        XCTAssertEqual(connection.pinnedFingerprint, code.fingerprint, "the Swapper is still checked against its own")
+        XCTAssertEqual(connection.routeFingerprint, api)
+        XCTAssertEqual(code.connectInfo.apiFingerprint, api)
+    }
+
+    /// A code from an older Swapper names only its own certificate: what the model port presented while the box was set
+    /// up stands in; the same certificate on both ports keeps one fingerprint.
+    func testAnOlderCodeUsesWhatTheModelPortPresentedAtSetup() throws {
+        let code = try SwapperConnectionCode.decode(SwapperConnectionCode.encode(fields()))
+        XCTAssertNil(code.apiFingerprint)
+        XCTAssertEqual(SwapperConnect.connection(for: code).routeFingerprint, code.fingerprint)
+        let presented = "11:" + String(repeating: "22:", count: 30) + "33"
+        XCTAssertEqual(SwapperConnect.connection(for: code, presentedAPI: presented).routeFingerprint, presented)
+        let same = SwapperConnect.connection(for: code, presentedAPI: code.fingerprint.lowercased())
+        XCTAssertNil(same.apiFingerprint, "the Swapper's own certificate on the model port too: nothing extra kept")
+        XCTAssertEqual(same.routeFingerprint, code.fingerprint)
+    }
+
+    func testAConnectionSavedBeforeTheModelAPIsCertificateWasKeptStillDecodes() throws {
+        let old = #"{"id":"b1","name":"Spark","url":"https://10.0.0.5:8999","authKind":"token","pinnedFingerprint":"AA","linkedRoutes":[]}"#
+        let connection = try JSONDecoder().decode(SwapperConnection.self, from: Data(old.utf8))
+        XCTAssertNil(connection.apiFingerprint)
+        XCTAssertEqual(connection.routeFingerprint, "AA")
+    }
+
+    func testTheConnectDetailsReadTheModelAPIsCertificate() throws {
+        let json = #"{"swapper_url":"https://h:8999","api_base":"https://h:11443/v1","fingerprint":"AA","api_fingerprint":"BB"}"#
+        XCTAssertEqual(try JSONDecoder().decode(SwapperConnectInfo.self, from: Data(json.utf8)).apiFingerprint, "BB")
+        let older = #"{"swapper_url":"https://h:8999","api_base":"https://h:11443/v1","fingerprint":"AA"}"#
+        XCTAssertNil(try JSONDecoder().decode(SwapperConnectInfo.self, from: Data(older.utf8)).apiFingerprint)
+    }
+
     func testAFingerprintInLowerCaseOrWithoutColonsIsAccepted() throws {
         let plain = fingerprint.replacingOccurrences(of: ":", with: "").lowercased()
         XCTAssertEqual(try SwapperConnectionCode.decode(SwapperConnectionCode.encode(fields(["fingerprint": plain]))).fingerprint,

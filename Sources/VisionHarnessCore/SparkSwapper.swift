@@ -542,17 +542,20 @@ public struct SwapperConnectInfo: Codable, Sendable, Equatable {
     /// What is serving now (nil when nothing is).
     public var model: String?
     public var context: Int?
-    /// SHA-256 of the TLS certificate both the Swapper and the model front present.
+    /// SHA-256 of the Swapper's own TLS certificate (its page and API, :8999).
     public var fingerprint: String
+    /// SHA-256 of the certificate the model API's port really presents (Swapper 2026.12.18 and later): the Swapper's
+    /// own when its front serves the port, another one when another site holds it. Nil from an older Swapper.
+    public var apiFingerprint: String?
 
     enum CodingKeys: String, CodingKey {
         case name, hostname, platform, version, model, context, fingerprint
-        case swapperURL = "swapper_url", apiBase = "api_base", apiKey = "api_key"
+        case swapperURL = "swapper_url", apiBase = "api_base", apiKey = "api_key", apiFingerprint = "api_fingerprint"
     }
 
     public init(name: String? = nil, hostname: String? = nil, platform: String? = nil, version: String? = nil,
                 swapperURL: String, apiBase: String, apiKey: String? = nil, model: String? = nil, context: Int? = nil,
-                fingerprint: String) {
+                fingerprint: String, apiFingerprint: String? = nil) {
         self.name = name
         self.hostname = hostname
         self.platform = platform
@@ -563,6 +566,7 @@ public struct SwapperConnectInfo: Codable, Sendable, Equatable {
         self.model = model
         self.context = context
         self.fingerprint = fingerprint
+        self.apiFingerprint = apiFingerprint
     }
 
     /// "DGX Spark (spark-3f2a)" — the box's own name, or one made from its platform and host.
@@ -982,8 +986,10 @@ public struct SwapperConnectionCode: Sendable, Equatable {
     public var apiKey: String?
     public var model: String?
     public var context: Int?
-    /// Canonical form ("3A:9F:…").
+    /// Canonical form ("3A:9F:…"): the Swapper's own certificate.
     public var fingerprint: String
+    /// The certificate the model API's port presents, when the code says (see `SwapperConnectInfo.apiFingerprint`).
+    public var apiFingerprint: String?
     public var token: String
     public var user: String?
 
@@ -1020,7 +1026,9 @@ public struct SwapperConnectionCode: Sendable, Equatable {
         let name = string("name") ?? "\(SwapperPlatform.displayName(platform)) (\(hostname ?? swapper.host ?? "Swapper"))"
         return SwapperConnectionCode(name: name, hostname: hostname, platform: platform, version: string("version"),
                                      swapperURL: swapper, apiBase: api, apiKey: string("api_key"), model: string("model"),
-                                     context: context, fingerprint: fingerprint, token: token, user: string("user"))
+                                     context: context, fingerprint: fingerprint,
+                                     apiFingerprint: CertificatePin.normalized(string("api_fingerprint")),
+                                     token: token, user: string("user"))
     }
 
     /// The JSON object inside the pasted text, or nil.
@@ -1061,7 +1069,7 @@ public struct SwapperConnectionCode: Sendable, Equatable {
     public var connectInfo: SwapperConnectInfo {
         SwapperConnectInfo(name: name, hostname: hostname, platform: platform, version: version,
                            swapperURL: swapperURL.absoluteString, apiBase: apiBase.absoluteString, apiKey: apiKey,
-                           model: model, context: context, fingerprint: fingerprint)
+                           model: model, context: context, fingerprint: fingerprint, apiFingerprint: apiFingerprint)
     }
 }
 
