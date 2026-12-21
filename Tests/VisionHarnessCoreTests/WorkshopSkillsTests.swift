@@ -325,12 +325,12 @@ final class WorkshopSkillsTests: XCTestCase {
         let reference = try read(dir, "model-workshop/reference.md")
         let cli = [
             "python -m periscope.packs export-training PACK[,PACK...] --out DIR [--prefs] [--replay FILE.jsonl] [--no-facts] [--system TEXT]",
-            "python -m periscope.packs lora recipe --model qwen4|glm|auto --packs a,b --out DIR [--base-gguf FILE.gguf] [--base-hf ID_OR_DIR] [--route gguf|lora16|merge|cloud]",
-            "python -m periscope.packs lora fuse ADAPTER.gguf --base BASE.gguf --out FUSED.gguf",
-            "python -m periscope.packs lora merge --base-hf DIR --adapter DIR --out DIR [--dtype bf16]",
-            "python -m periscope.packs lora exl3-command --merged DIR --out DIR [--bits 2.5] [--head-bits 6]",
-            "python -m periscope.packs lora eval --url URL --model NAME (--adapter-url URL --adapter-model NAME | --toggle-lora) --packs a,b [--godot] [--n 3]",
+            "python -m periscope.packs lora recipe --packs a,b [--model auto|qwen4|glm] [--out DIR] [--base-gguf FILE.gguf] [--base-hf ID|DIR] [--route auto|lora16|gguf|merge|cloud]",
             "python -m periscope.packs lora list",
+            "python -m periscope.packs lora fuse ADAPTER.gguf --base BASE.gguf --out FUSED.gguf [--dry-run] [--inspect] [--verify FUSED.gguf]",
+            "python -m periscope.packs lora merge --base-hf DIR --adapter DIR --out DIR [--dtype bf16|fp16|fp32|base] [--dry-run]",
+            "python -m periscope.packs lora exl3-command --merged DIR --out DIR [--bits 2.5] [--head-bits 6]",
+            "python -m periscope.packs lora eval --url URL --model NAME (--adapter-url URL --adapter-model NAME | --toggle-lora | --save-base-report | --against-report ID|PATH|latest) [--packs a,b] [--recipe-dir DIR] [--kind openai|llama-server|tensorfold] [--api-key-env VAR] [--no-godot] [--n 3] [--allow-hosted]",
             "python -m periscope.packs lora cloud providers",
             "python -m periscope.packs lora cloud login PROVIDER",
             "python -m periscope.packs lora cloud plan RECIPE --provider P [--flavor F] [--gpus N] [--host H ...]",
@@ -346,6 +346,7 @@ final class WorkshopSkillsTests: XCTestCase {
                       "GET `/lora/cloud/providers`", "POST `/lora/cloud/plan {recipe, provider, options}`",
                       "POST `/lora/cloud/submit {recipe, provider, options, consent}`",
                       "GET `/lora/cloud/jobs`, GET `/lora/cloud/jobs/{id}`", "POST `/lora/cloud/jobs/{id}/fetch`",
+                      "GET `/lora/cloud/providers/{name}?check=true`", "`<provider>-<job id>`",
                       "lora-recipe/1", "_lora/<slug>/", "hf-jobs", "together", "fireworks", "`ssh`"] {
             XCTAssertTrue(reference.contains(route), route)
         }
@@ -356,7 +357,9 @@ final class WorkshopSkillsTests: XCTestCase {
         for route in ["/packs/training-export", "/lora/recipe", "/lora/recipes", "/lora/recipes/{slug}", "/lora/eval",
                       "toggle_lora:true", "/lora/cloud/providers", "/lora/cloud/plan", "/lora/cloud/submit",
                       "/lora/cloud/jobs", "/lora/cloud/jobs/{id}", "/lora/cloud/jobs/{id}/fetch",
-                      "/lora/cloud/jobs/{id}/cancel", "/lora/cloud/jobs/{id}/forget"] {
+                      "/lora/cloud/jobs/{id}/cancel", "/lora/cloud/jobs/{id}/forget", "/lora/cloud/providers/{name}?check=true",
+                      "/godot/bench/compare?a=ID&b=ID", "POST /godot/run {task, code}", "/packs/{pack}/lint",
+                      "/packs/game-feel/checklist", "save_base_report:true", #"against_report:"latest""#] {
             XCTAssertTrue(text.contains(route), route)
         }
         XCTAssertTrue(text.contains("consent.text word for word"))

@@ -2957,9 +2957,11 @@ extension SkillBuiltin {
                `attn_qkv_gate`), then `llama-server -m SERVED.gguf --lora adapter-fused.gguf`.
                Never train routed experts: llama.cpp can't load expert LoRAs (the merge
                route is the way out).
-            4. **Verdict**: POST `/lora/eval {url, model, toggle_lora: true, packs, godot:
-               true}` (a job) switches the adapter off, then on, in the same llama-server
-               and scores both on the held-out tests and the Godot tasks.
+            4. **Verdict**: POST `/lora/eval {url, model, toggle_lora: true, packs, recipe}`
+               (a job) switches the adapter off, then on, in the same llama-server and
+               scores both on the held-out tests and the Godot tasks. A server started with
+               `--api-key` needs `api_key_env`: the name of the variable holding the key,
+               never the key itself.
 
             **GLM-5.3-Flash, trained on rented GPUs, served on one Spark** (320B: a 16-bit
             LoRA needs about 768 GB of GPU memory, one 8x H200 or 8x B200 machine):
@@ -2975,9 +2977,9 @@ extension SkillBuiltin {
                answers as `GLM-5.3-Flash-NAME`; `./scripts/variant.sh stock` goes back).
             4. **Verdict**: one Spark holds one GLM, so score the stock model first and save
                it: `/lora/eval {url, model: "GLM-5.3-Flash", kind: "tensorfold",
-               save_base_report: true, packs, recipe_dir}`; after switching, `/lora/eval
+               save_base_report: true, packs, recipe}`; after switching, `/lora/eval
                {url, model: "GLM-5.3-Flash-NAME", kind: "tensorfold",
-               against_report: "latest", recipe_dir}`. Against the stock EXL3 the difference
+               against_report: "latest", recipe}`. Against the stock EXL3 the difference
                is the adapter plus a different quantization: say so.
 
             Report the verdict as Periscope gives it: keep the adapter only if `verdict.keep`
@@ -3006,7 +3008,8 @@ extension SkillBuiltin {
                that provider. Vision asks them again before sending (twice for book text);
                if they decline, stop: no retry, no other way to upload. A changed plan is
                refused ("Nothing was sent"): plan again.
-            4. GET `/lora/cloud/jobs/{id}` for the state. POST `/lora/cloud/jobs/{id}/fetch`
+            4. GET `/lora/cloud/jobs/{id}` for the state (`?logs=200` adds the log's end;
+               `id` is the submit's `id`). POST `/lora/cloud/jobs/{id}/fetch`
                (a job) brings the adapter into `<recipe>/cloud/results/` and returns
                `next_steps`: give them those commands as they are (they lead to step 3 and 4
                above).
@@ -3160,17 +3163,17 @@ extension SkillBuiltin {
             | Qwen4: fuse the split adapters for llama.cpp | (CLI, on the Spark) | `lora fuse` |
             | Merge an adapter into the 16-bit weights | (CLI, low memory) | `lora merge` |
             | GLM: the exllamav3 command for EXL3 | (CLI) | `lora exl3-command` |
-            | Base vs adapter, with a keep / don't-keep verdict (job) | POST `/lora/eval {url, model, adapter_url, adapter_model, toggle_lora, packs, godot, n}` | `lora eval` |
+            | Base vs adapter, with a keep / don't-keep verdict (job) | POST `/lora/eval {url, model, adapter_url, adapter_model, toggle_lora, packs, godot, n}` (also `recipe`, `kind`, `api_key_env`) | `lora eval` |
             | One endpoint, one model at a time (GLM): save the stock model's report, then compare | POST `/lora/eval {url, model, save_base_report: true, ...}`, then `{url, model, against_report: "latest", ...}` | `lora eval --save-base-report`, then `--against-report latest` |
 
             ```
             python -m periscope.packs export-training PACK[,PACK...] --out DIR [--prefs] [--replay FILE.jsonl] [--no-facts] [--system TEXT]
-            python -m periscope.packs lora recipe --model qwen4|glm|auto --packs a,b --out DIR [--base-gguf FILE.gguf] [--base-hf ID_OR_DIR] [--route gguf|lora16|merge|cloud]
-            python -m periscope.packs lora fuse ADAPTER.gguf --base BASE.gguf --out FUSED.gguf
-            python -m periscope.packs lora merge --base-hf DIR --adapter DIR --out DIR [--dtype bf16]
-            python -m periscope.packs lora exl3-command --merged DIR --out DIR [--bits 2.5] [--head-bits 6]
-            python -m periscope.packs lora eval --url URL --model NAME (--adapter-url URL --adapter-model NAME | --toggle-lora) --packs a,b [--godot] [--n 3]
+            python -m periscope.packs lora recipe --packs a,b [--model auto|qwen4|glm] [--out DIR] [--base-gguf FILE.gguf] [--base-hf ID|DIR] [--route auto|lora16|gguf|merge|cloud]
             python -m periscope.packs lora list
+            python -m periscope.packs lora fuse ADAPTER.gguf --base BASE.gguf --out FUSED.gguf [--dry-run] [--inspect] [--verify FUSED.gguf]
+            python -m periscope.packs lora merge --base-hf DIR --adapter DIR --out DIR [--dtype bf16|fp16|fp32|base] [--dry-run]
+            python -m periscope.packs lora exl3-command --merged DIR --out DIR [--bits 2.5] [--head-bits 6]
+            python -m periscope.packs lora eval --url URL --model NAME (--adapter-url URL --adapter-model NAME | --toggle-lora | --save-base-report | --against-report ID|PATH|latest) [--packs a,b] [--recipe-dir DIR] [--kind openai|llama-server|tensorfold] [--api-key-env VAR] [--no-godot] [--n 3] [--allow-hosted]
             ```
 
             A recipe folder (`lora-recipe/1`) lives in `<root of the first pack>/_lora/<slug>/`
@@ -3205,13 +3208,13 @@ extension SkillBuiltin {
             |---|---|---|
             | Providers, configured or not | GET `/lora/cloud/providers` | `lora cloud providers` |
             | Save a key (the user, never the model) | (refused by the `periscope` tool) | `lora cloud login PROVIDER` |
-            | Check a key or a box | | `lora cloud check PROVIDER` |
-            | Bases a service can tune | | `lora cloud models PROVIDER` |
+            | Check a key or a box | GET `/lora/cloud/providers/{name}?check=true` | `lora cloud check PROVIDER` |
+            | Bases a service can tune | GET `/lora/cloud/providers/{name}?models=true` | `lora cloud models PROVIDER` |
             | Plan: what would leave, where, how long, the cost (uploads nothing) | POST `/lora/cloud/plan {recipe, provider, options}` | `lora cloud plan` |
             | Submit (uploads; Vision asks the user first) | POST `/lora/cloud/submit {recipe, provider, options, consent}` | `lora cloud submit` |
-            | Every job, one job | GET `/lora/cloud/jobs`, GET `/lora/cloud/jobs/{id}` | `lora cloud list`, `lora cloud status JOB` |
+            | Every job, one job (`?logs=200` adds the log's end) | GET `/lora/cloud/jobs`, GET `/lora/cloud/jobs/{id}` | `lora cloud list`, `lora cloud status JOB`, `lora cloud logs JOB` |
             | Bring the adapter home (job; returns `next_steps`) | POST `/lora/cloud/jobs/{id}/fetch` | `lora cloud fetch JOB` |
-            | Stop / delete the uploaded copies | POST `/lora/cloud/jobs/{id}/cancel`, `.../forget` | `lora cloud cancel JOB`, `lora cloud forget JOB` |
+            | Stop / delete the uploaded copies (`{delete_adapter, forget_model, forget_job}` also delete the results) | POST `/lora/cloud/jobs/{id}/cancel`, `.../forget` | `lora cloud cancel JOB`, `lora cloud forget JOB` |
 
             ```
             python -m periscope.packs lora cloud providers
@@ -3221,6 +3224,10 @@ extension SkillBuiltin {
             python -m periscope.packs lora cloud status|logs|fetch|cancel|forget JOB
             python -m periscope.packs lora cloud list
             ```
+            `JOB` is the job's id (`<provider>-<job id>`, from `lora cloud list` or the
+            submit's `id`) or its record's path. `--option KEY=VALUE` passes other provider
+            settings (e.g. `max_price_usd=25`); over HTTP they go in `options`, and an SSH
+            box is `options: {host, user, port}`.
 
             Providers: `hf-jobs` (Hugging Face Jobs: `HF_TOKEN`, a private dataset repo per
             job), `together` (`TOGETHER_API_KEY`), `fireworks` (`FIREWORKS_API_KEY` and
