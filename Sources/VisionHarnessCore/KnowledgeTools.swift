@@ -178,6 +178,116 @@ public enum PeriscopeEngine {
         guard method == "POST", path.hasPrefix("/packs/"), path.hasSuffix("/import/book") else { return false }
         return (body?["allow_hosted"] as? Bool) == true
     }
+
+    /// The path as the engine routes it: query dropped, percent-escapes decoded (the engine's router matches the
+    /// decoded path), empty segments and a trailing slash removed (the engine redirects "/x/" to "/x"). Every check
+    /// here runs on this form, so "/lora/cloud/submit/" or "/lora/cloud/%73ubmit" can't slip past the question.
+    static func routePath(_ path: String) -> String {
+        var p = path
+        if let cut = p.firstIndex(where: { $0 == "?" || $0 == "#" }) { p = String(p[..<cut]) }
+        p = p.removingPercentEncoding ?? p
+        return "/" + p.split(separator: "/").joined(separator: "/")
+    }
+
+    /// The user's data leaving this machine through one call, and what to ask before it goes.
+    struct DataLeaving: Equatable, Sendable {
+        /// Who receives it: "Together AI", "the machine at gpu.example.com (over SSH)", "a hosted reader model".
+        var destination: String
+        /// The question put to the user.
+        var question: String
+        /// What the tool answers when the user says no.
+        var declined: String
+        /// Cloud training only: a second, separate question when the call also agrees to send text from books the
+        /// user owns (consent.private_data_ok), as Periscope's CLI wants --allow-private-data on top of the upload yes.
+        var bookTextQuestion: String?
+        var bookTextDeclined: String?
+    }
+
+    /// Calls that send the user's data to someone else: book pages read by a hosted (non-local) reader, and a LoRA
+    /// recipe's training data uploaded to a cloud training provider (POST /lora/cloud/submit). Nil when nothing leaves.
+    /// Periscope enforces its own consent too; this is the user's yes, so the model can't give it for them.
+    static func sendsDataOffMachine(method: String, path: String, body: [String: Any]?) -> DataLeaving? {
+        let route = routePath(path)
+        if sendsBookPagesOut(method: method, path: route, body: body) {
+            return DataLeaving(destination: "a hosted reader model",
+                               question: "Periscope: \(route) — pages of your book will be sent to a hosted (non-local) reader model.",
+                               declined: "Error: the user declined sending book pages to a hosted reader. Import with the local reader (leave allow_hosted out) instead.")
+        }
+        guard method == "POST", route == "/lora/cloud/submit" else { return nil }
+        let provider = cloudProvider(body)
+        let destination = cloudDestination(provider, body: body)
+        let consent = body?["consent"] as? [String: Any] ?? [:]
+        var question = "Periscope: POST /lora/cloud/submit — uploads your training data"
+        if let recipe = body?["recipe"] as? String, !recipe.isEmpty { question += " (recipe \(recipe))" }
+        question += " to \(destination), a third party, to train a LoRA there. It stays there until you run forget."
+        if let said = consent["text"] as? String, !said.isEmpty {
+            let limit = 600
+            let shown: String = said.count > limit ? String(said.prefix(limit)) + " … (the rest is in the plan)" : said
+            question += " The plan says: “\(shown)”"
+        }
+        var leaving = DataLeaving(
+            destination: destination, question: question,
+            declined: "Error: the user declined uploading their training data to \(destination). Don't retry and "
+                + "don't send it another way; ask what they'd like instead (training on their own machines uploads nothing).")
+        if (consent["private_data_ok"] as? Bool) == true {
+            leaving.bookTextQuestion = "Periscope: POST /lora/cloud/submit — the training data includes text from books "
+                + "you own (personal copies, for your private use). Send that text to \(destination) too? This is a "
+                + "second, separate yes."
+            leaving.bookTextDeclined = "Error: the user agreed to the upload but not to sending text from books they own "
+                + "to \(destination). Don't set consent.private_data_ok; offer a recipe made without the book packs, "
+                + "or training on their own machines."
+        }
+        return leaving
+    }
+
+    /// The provider a cloud submission names ("" when it names none).
+    static func cloudProvider(_ body: [String: Any]?) -> String {
+        ((body?["provider"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Who a cloud submission sends the data to, in the user's words.
+    static func cloudDestination(_ provider: String, body: [String: Any]?) -> String {
+        switch provider {
+        case "hf-jobs": return "Hugging Face (Hugging Face Jobs)"
+        case "together": return "Together AI"
+        case "fireworks": return "Fireworks AI"
+        case "ssh":
+            // The box is named in options (the CLI's --host), or in the provider settings.
+            let places = [body?["options"], body?["provider_cfg"], body?["provider_options"]].compactMap { $0 as? [String: Any] }
+            let host = places.compactMap { $0["host"] as? String }.first { !$0.isEmpty } ?? "a machine the call doesn't name"
+            return "the machine at \(host) (over SSH; whoever runs it can read its disks)"
+        default: return "the provider “\(provider)”"
+        }
+    }
+
+    /// Calls that carry credentials. The model never handles API keys, tokens or passwords: the user enters them in
+    /// Periscope (`python -m periscope.packs lora cloud login PROVIDER`), so the tool refuses these outright:
+    /// /lora/cloud/login (and anything under /lora/cloud named login or credentials), and any /lora/cloud body with a
+    /// key named like a credential. Returns why, or nil.
+    static func handlesSecrets(method: String, path: String, body: [String: Any]?) -> String? {
+        let parts = routePath(path).lowercased().split(separator: "/").map(String.init)
+        guard parts.count >= 2, parts[0] == "lora", parts[1] == "cloud" else { return nil }
+        if parts.contains("login") || parts.contains("credentials") || parts.contains("logout") {
+            return "\(routePath(path)) takes the user's API keys"
+        }
+        if let body, let key = secretKey(in: body) { return "the body carries a credential (“\(key)”)" }
+        return nil
+    }
+
+    /// The first dictionary key, at any depth, named like a credential (HF_TOKEN, api_key, password, …).
+    static func secretKey(in value: Any) -> String? {
+        if let dict = value as? [String: Any] {
+            for (key, inner) in dict {
+                let name = key.uppercased().replacingOccurrences(of: "-", with: "_")
+                if ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY",
+                    "CREDENTIAL", "CREDS"].contains(where: { name.contains($0) }) { return key }
+                if let found = secretKey(in: inner) { return found }
+            }
+        } else if let list = value as? [Any] {
+            for inner in list { if let found = secretKey(in: inner) { return found } }
+        }
+        return nil
+    }
 }
 
 /// Call the local Periscope engine's HTTP API.
@@ -201,6 +311,8 @@ public struct PeriscopeTool: ToolExecutor {
         More Godot knowledge (all jobs): POST /packs/seed/godot-manual {version, pages} (the manual's best practices) · POST /packs/seed/godot-demos {version, demos:"curated"|"all"|[names], pack} (the official demo projects) · POST /packs/seed/game-feel {confirm, with_references} ("Game feel & 3Cs") · POST /packs/{pack}/godot/references {tasks} (the suite's reference answers as confirmed behaviours). Code checks: POST /godot/check {code, strict:"typed"|"all"} (adds Godot's warnings) · POST /godot/lint {code} (findings: line, rule, severity, message, hint)
         Godot benchmark (how good is a model at Godot, and does context fix it?): POST /godot/bench {target_url, model, tasks, n, conditions:["closed","rules","retrieval","rules+retrieval"], packs, thinking} (job: a godot-bench/1 report) · GET /godot/bench (past reports) · GET /godot/bench/{id}
         Books the user owns: POST /packs/{pack}/import/book {paths:[…]} (job; EPUB, PDF or page photos; DRM-protected books are refused; read by a local model unless allow_hosted:true, which only the user can agree to)
+        Private LoRA (Qwen4 trained on the user's Spark, GLM-5.3-Flash on rented GPUs; benchmark first): POST /packs/training-export {packs, out, prefs} (job) · POST /lora/recipe {model:"qwen4"|"glm"|"auto", packs, out, base_gguf, base_hf, route} (job: a recipe folder to copy to the trainer) · GET /lora/recipes · GET /lora/recipes/{slug} · POST /lora/eval {url, model, adapter_url, adapter_model | toggle_lora:true, packs, godot, n} (job: base vs adapter, keep or not). Converting, fusing, merging and EXL3 run on the Spark (CLI only)
+        Cloud training (uploads the recipe's data to a provider): GET /lora/cloud/providers · POST /lora/cloud/plan {recipe, provider, options} (uploads nothing; show its consent.text word for word) · POST /lora/cloud/submit {recipe, provider, options, consent} (the plan's consent block, same options; the user is asked here, and again for book text) · GET /lora/cloud/jobs · GET /lora/cloud/jobs/{id} · POST /lora/cloud/jobs/{id}/fetch (job; next_steps) · POST /lora/cloud/jobs/{id}/cancel · POST /lora/cloud/jobs/{id}/forget (deletes the uploads). Keys never go through this tool: /lora/cloud/login is refused; the user saves them in Periscope
         Jobs return {id, done:false}: pass wait (seconds) to wait for them here, or poll GET /jobs/{id}. The model-workshop skill walks through all of this.
         """,
         parameters: #"{"type":"object","properties":{"method":{"type":"string","enum":["GET","POST"]},"path":{"type":"string","description":"e.g. /packs or /packs/godot-4/score"},"body":{"type":"object","description":"JSON body for POST."},"wait":{"type":"integer","description":"Seconds to wait for a job to finish (max 900)."}},"required":["method","path"]}"#
@@ -219,16 +331,31 @@ public struct PeriscopeTool: ToolExecutor {
         guard path.hasPrefix("/"), !path.contains("://"), !path.contains("..") else {
             return ToolResult(output: "Error: path must start with / (e.g. /packs).")
         }
+        let body = dict["body"] as? [String: Any]
+        // Keys are the user's to type into Periscope; refused whether or not Periscope is running.
+        if let why = PeriscopeEngine.handlesSecrets(method: method, path: path, body: body) {
+            return ToolResult(output: "Error: refused: \(why). API keys, tokens and passwords never go through this tool. "
+                              + "Ask the user to save the key in Periscope themselves (in a terminal, from Periscope's engine folder: "
+                              + "`python -m periscope.packs lora cloud login PROVIDER`, or the provider's environment variable such as "
+                              + "TOGETHER_API_KEY set before Periscope starts), then carry on with POST /lora/cloud/plan.")
+        }
         guard let engine = discover() else {
             return ToolResult(output: "Error: Periscope isn't running. Open the Periscope app (or run `python -m periscope` in its engine folder); it announces itself in ~/.periscope/engine.json.")
         }
-        let body = dict["body"] as? [String: Any]
-        if PeriscopeEngine.sendsBookPagesOut(method: method, path: path, body: body) {
-            let ok = await context.requestPermission("periscope-\(UUID().uuidString)", Self.name,
-                                                     "Periscope: \(path) — pages of your book will be sent to a hosted (non-local) reader model.")
-            guard ok else { return ToolResult(output: "Error: the user declined sending book pages to a hosted reader. Import with the local reader (leave allow_hosted out) instead.") }
+        let route = PeriscopeEngine.routePath(path)
+        if method == "POST", route == "/lora/cloud/submit", PeriscopeEngine.cloudProvider(body).isEmpty {
+            return ToolResult(output: "Error: name the provider in the body (\"provider\": \"hf-jobs\", \"together\", \"fireworks\" or \"ssh\"), "
+                              + "the same one you planned with; consent covers one provider only.")
         }
-        if PeriscopeEngine.changesWeights(method: method, path: path, body: body) {
+        if let leaving = PeriscopeEngine.sendsDataOffMachine(method: method, path: path, body: body) {
+            let ok = await context.requestPermission("periscope-\(UUID().uuidString)", Self.name, leaving.question)
+            guard ok else { return ToolResult(output: leaving.declined) }
+            if let second = leaving.bookTextQuestion {
+                let books = await context.requestPermission("periscope-\(UUID().uuidString)", Self.name, second)
+                guard books else { return ToolResult(output: leaving.bookTextDeclined ?? leaving.declined) }
+            }
+        }
+        if PeriscopeEngine.changesWeights(method: method, path: route, body: body) {
             let ok = await context.requestPermission("periscope-\(UUID().uuidString)", Self.name,
                                                      "Periscope: \(method) \(path) — this changes a model's weights or writes a new model file.")
             guard ok else { return ToolResult(output: "Error: the user declined. Don't retry; ask what they'd like instead.") }

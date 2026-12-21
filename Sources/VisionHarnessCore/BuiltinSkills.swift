@@ -23,7 +23,7 @@ public struct BuiltinSkill: Sendable {
 }
 
 public enum SkillBuiltin {
-    public static let all: [BuiltinSkill] = [godotDebugging, godotGameplay, modelWorkshop]
+    public static let all: [BuiltinSkill] = [godotDebugging, godotGameplay, gameFeel, modelWorkshop]
 
     /// Short names that run a builtin skill: "/workshop my.gguf" runs model-workshop.
     public static let aliases: [String: String] = ["workshop": "model-workshop"]

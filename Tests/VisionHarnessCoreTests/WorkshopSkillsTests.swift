@@ -1,8 +1,9 @@
 import XCTest
 @testable import VisionHarnessCore
 
-/// The builtin skills for making private model variants (model-workshop) and for writing
-/// Godot 4 gameplay code that moves the way the camera looks (godot-4-gameplay).
+/// The builtin skills for making private model variants (model-workshop), for writing
+/// Godot 4 gameplay code that moves the way the camera looks (godot-4-gameplay), and for
+/// making a game feel good to play (game-feel).
 final class WorkshopSkillsTests: XCTestCase {
     private var base: URL!
 
@@ -26,7 +27,7 @@ final class WorkshopSkillsTests: XCTestCase {
 
     func testBothSkillsInstallParseAndAreFound() throws {
         let dir = try installed()
-        for slug in ["godot-4-gameplay", "model-workshop"] {
+        for slug in ["godot-4-gameplay", "model-workshop", "game-feel"] {
             let doc = SkillDocument.parse(try read(dir, "\(slug)/SKILL.md"))
             XCTAssertEqual(doc.fields["name"], slug)
             let description = doc.fields["description"] ?? ""
@@ -205,6 +206,56 @@ final class WorkshopSkillsTests: XCTestCase {
         }
     }
 
+    func testTheGameFeelSkillInstallsParsesAndCarriesTheCatalog() throws {
+        let dir = try installed()
+        let text = try read(dir, "game-feel/SKILL.md")
+        let doc = SkillDocument.parse(text)
+        XCTAssertEqual(doc.fields["name"], "game-feel")
+        let description = try XCTUnwrap(doc.fields["description"])
+        XCTAssertLessThanOrEqual(description.count, 300, "the skill catalog shows 300 characters of the description")
+        for word in ["controls", "camera", "coyote time", "screen shake", "Godot 4"] {
+            XCTAssertTrue(description.contains(word), word)
+        }
+        let found = SkillCatalog.loadAll(project: nil, locations: SkillLocations(home: base, appSupport: base), sources: [])
+        let skill = try XCTUnwrap(found.first { $0.name == "game-feel" })
+        XCTAssertEqual(skill.origin, .builtin)
+        XCTAssertTrue(skill.modelInvocable)
+        XCTAssertTrue(skill.resources().contains("reference.md"))
+
+        // The skill: the numbers, Godot 4 code, the checks Godot can make, and what needs a playtest.
+        for needle in ["# The numbers that matter", "# Godot 4 patterns", "# Review my game", "reference.md",
+                       "godot-4-gameplay", "movement_check.gd", "--check-only --script", "Needs a playtest",
+                       "python -m periscope.packs godot run TASK FILE.gd", "python -m periscope.packs seed-game-feel",
+                       "1 - exp(-k * delta)", "coyote_time_2d", "jump_buffer_2d", "screen_shake", "springarm_no_clip",
+                       "create_timer(duration, true, false, true)"] {
+            XCTAssertTrue(text.contains(needle), needle)
+        }
+        XCTAssertGreaterThanOrEqual(text.components(separatedBy: "```gdscript").count - 1, 3)
+        XCTAssertTrue(text.contains("extends CharacterBody2D"))
+        XCTAssertTrue(text.contains("move_and_slide()"))
+
+        // reference.md is Periscope's game-feel catalog, rendered: about a hundred notes in nine topics.
+        let reference = try read(dir, "game-feel/reference.md")
+        XCTAssertTrue(reference.hasPrefix("# Game feel and the 3Cs: reference"))
+        XCTAssertTrue(reference.contains("Generated from Periscope's game-feel catalog"))
+        for topic in ["## Character", "## Camera", "## Controls", "## Feedback and juice", "## Readability",
+                      "## Physics setup", "## Performance feel", "## Level and difficulty", "## Accessibility"] {
+            XCTAssertTrue(reference.contains("\n\(topic)\n"), topic)
+        }
+        let notes = reference.split(separator: "\n").filter { $0.hasPrefix("- **") }.count
+        XCTAssertGreaterThanOrEqual(notes, 100)
+        for needle in ["**Coyote time**", "**Jump buffering**", "**Hit-stop**", "**Trauma-based screen shake**",
+                       "Godot task `coyote_time_2d`", "**Limit flashing**"] {
+            XCTAssertTrue(reference.contains(needle), needle)
+        }
+        // Godot 4 throughout: none of the Godot 3 spellings the skills exist to stamp out.
+        for bad in ["yield(", "KinematicBody", "move_and_slide(velocity", "setget", "deg2rad", "rand_range(",
+                    ".instance()", "connect(\"", "Spatial"] {
+            XCTAssertFalse(text.contains(bad), "SKILL.md: \(bad)")
+            XCTAssertFalse(reference.contains(bad), "reference.md: \(bad)")
+        }
+    }
+
     func testWorkshopIsAShortNameForTheSkill() {
         let available: Set<String> = ["model-workshop", "godot-debugging"]
         XCTAssertEqual(SkillBuiltin.resolve("workshop", available: available), "model-workshop")
@@ -246,5 +297,221 @@ final class WorkshopSkillsTests: XCTestCase {
         }
         XCTAssertTrue(text.contains(#"strict:"typed"|"all""#))
         XCTAssertTrue(text.contains(#"conditions:["closed","rules","retrieval","rules+retrieval"]"#))
+    }
+
+    // MARK: - Private LoRA and cloud training
+
+    func testTheWorkshopSkillCoversThePrivateLoRAPathAndCloudTraining() throws {
+        let dir = try installed()
+        let skill = try read(dir, "model-workshop/SKILL.md")
+        XCTAssertTrue(skill.contains("# Private LoRA: Qwen4 and GLM-5.3-Flash (only after the benchmark)"))
+        XCTAssertTrue(skill.contains("**Benchmark first.**"))
+        for route in ["/lora/recipe", "/lora/recipes", "/lora/eval", "toggle_lora: true", "save_base_report: true",
+                      #"against_report: "latest""#, "/lora/cloud/providers", "/lora/cloud/plan", "/lora/cloud/submit",
+                      "/lora/cloud/jobs/{id}", "/lora/cloud/jobs/{id}/fetch", "/lora/cloud/jobs/{id}/forget"] {
+            XCTAssertTrue(skill.contains(route), route)
+        }
+        for step in ["lora fuse adapter.gguf --base SERVED.gguf", "llama-server -m SERVED.gguf --lora adapter-fused.gguf",
+                     "lora merge --base-hf", "lora exl3-command", "./scripts/variant.sh", "./start.sh restart",
+                     "`verdict.keep`", "routed experts"] {
+            XCTAssertTrue(skill.contains(step), step)
+        }
+        // Consent: the user decides, book text needs its own yes, keys never pass through the model.
+        for rule in ["`consent.text` word for word", "`uploads_ok: true`", "`private_data_ok: true`", "second, separate yes",
+                     "Never ask for an API key", "lora cloud login PROVIDER", "The tool refuses", "not yet run against the real services",
+                     "nothing has run on Qwen4, GLM-5.3-Flash, a DGX Spark"] {
+            XCTAssertTrue(skill.contains(rule), rule)
+        }
+        let reference = try read(dir, "model-workshop/reference.md")
+        let cli = [
+            "python -m periscope.packs export-training PACK[,PACK...] --out DIR [--prefs] [--replay FILE.jsonl] [--no-facts] [--system TEXT]",
+            "python -m periscope.packs lora recipe --model qwen4|glm|auto --packs a,b --out DIR [--base-gguf FILE.gguf] [--base-hf ID_OR_DIR] [--route gguf|lora16|merge|cloud]",
+            "python -m periscope.packs lora fuse ADAPTER.gguf --base BASE.gguf --out FUSED.gguf",
+            "python -m periscope.packs lora merge --base-hf DIR --adapter DIR --out DIR [--dtype bf16]",
+            "python -m periscope.packs lora exl3-command --merged DIR --out DIR [--bits 2.5] [--head-bits 6]",
+            "python -m periscope.packs lora eval --url URL --model NAME (--adapter-url URL --adapter-model NAME | --toggle-lora) --packs a,b [--godot] [--n 3]",
+            "python -m periscope.packs lora list",
+            "python -m periscope.packs lora cloud providers",
+            "python -m periscope.packs lora cloud login PROVIDER",
+            "python -m periscope.packs lora cloud plan RECIPE --provider P [--flavor F] [--gpus N] [--host H ...]",
+            "python -m periscope.packs lora cloud submit RECIPE --provider P --i-understand-this-uploads-my-data [--allow-private-data]",
+            "python -m periscope.packs lora cloud status|logs|fetch|cancel|forget JOB",
+            "python -m periscope.packs lora cloud list",
+        ]
+        for line in cli { XCTAssertTrue(reference.contains(line), line) }
+        for route in ["POST `/packs/training-export {packs, out, prefs, replay, facts}`",
+                      "POST `/lora/recipe {model, packs, out, base_gguf, base_hf, route}`",
+                      "GET `/lora/recipes`, GET `/lora/recipes/{slug}`",
+                      "POST `/lora/eval {url, model, adapter_url, adapter_model, toggle_lora, packs, godot, n}`",
+                      "GET `/lora/cloud/providers`", "POST `/lora/cloud/plan {recipe, provider, options}`",
+                      "POST `/lora/cloud/submit {recipe, provider, options, consent}`",
+                      "GET `/lora/cloud/jobs`, GET `/lora/cloud/jobs/{id}`", "POST `/lora/cloud/jobs/{id}/fetch`",
+                      "lora-recipe/1", "_lora/<slug>/", "hf-jobs", "together", "fireworks", "`ssh`"] {
+            XCTAssertTrue(reference.contains(route), route)
+        }
+    }
+
+    func testThePeriscopeToolDescribesTheLoRAAndCloudRoutes() {
+        let text = PeriscopeTool.spec.description
+        for route in ["/packs/training-export", "/lora/recipe", "/lora/recipes", "/lora/recipes/{slug}", "/lora/eval",
+                      "toggle_lora:true", "/lora/cloud/providers", "/lora/cloud/plan", "/lora/cloud/submit",
+                      "/lora/cloud/jobs", "/lora/cloud/jobs/{id}", "/lora/cloud/jobs/{id}/fetch",
+                      "/lora/cloud/jobs/{id}/cancel", "/lora/cloud/jobs/{id}/forget"] {
+            XCTAssertTrue(text.contains(route), route)
+        }
+        XCTAssertTrue(text.contains("consent.text word for word"))
+        XCTAssertTrue(text.contains("/lora/cloud/login is refused"), "the model is told keys don't go through it")
+    }
+
+    func testLoRAAndCloudCallsDontCountAsWeightChanges() {
+        // The weights a LoRA changes are trained and loaded outside Periscope's engine; its routes only plan,
+        // export, score and fetch. Uploads ask for their own reason (below).
+        for path in ["/packs/training-export", "/lora/recipe", "/lora/eval", "/lora/cloud/plan", "/lora/cloud/submit",
+                     "/lora/cloud/jobs/abc/fetch", "/lora/cloud/jobs/abc/forget"] {
+            XCTAssertFalse(PeriscopeEngine.changesWeights(method: "POST", path: path, body: [:]), path)
+        }
+    }
+
+    func testACloudSubmissionAsksLikeBookPagesForAHostedReader() throws {
+        let consent: [String: Any] = ["provider": "together", "uploads_ok": true, "private_data_ok": false,
+                                      "text": "This uploads 1 file (2.3 KB of training examples) to Together AI."]
+        let body: [String: Any] = ["recipe": "qwen4-godot", "provider": "together", "options": [String: Any](), "consent": consent]
+        let leaving = try XCTUnwrap(PeriscopeEngine.sendsDataOffMachine(method: "POST", path: "/lora/cloud/submit", body: body))
+        XCTAssertEqual(leaving.destination, "Together AI")
+        XCTAssertTrue(leaving.question.contains("Together AI"))
+        XCTAssertTrue(leaving.question.contains("third party"))
+        XCTAssertTrue(leaving.question.contains("qwen4-godot"))
+        XCTAssertTrue(leaving.question.contains("This uploads 1 file"), "the plan's own sentence is shown")
+        XCTAssertNil(leaving.bookTextQuestion, "no book text, no second question")
+        XCTAssertTrue(leaving.declined.hasPrefix("Error: the user declined"))
+
+        // Book text: a second, separate question.
+        var books = body
+        books["consent"] = ["provider": "together", "uploads_ok": true, "private_data_ok": true] as [String: Any]
+        let both = try XCTUnwrap(PeriscopeEngine.sendsDataOffMachine(method: "POST", path: "/lora/cloud/submit", body: books))
+        XCTAssertTrue(try XCTUnwrap(both.bookTextQuestion).contains("books you own"))
+        XCTAssertTrue(try XCTUnwrap(both.bookTextDeclined).contains("private_data_ok"))
+
+        // Each provider is named; an SSH box by its host.
+        XCTAssertEqual(PeriscopeEngine.sendsDataOffMachine(method: "POST", path: "/lora/cloud/submit",
+                                                           body: ["provider": "hf-jobs"])?.destination, "Hugging Face (Hugging Face Jobs)")
+        XCTAssertEqual(PeriscopeEngine.sendsDataOffMachine(method: "POST", path: "/lora/cloud/submit",
+                                                           body: ["provider": "fireworks"])?.destination, "Fireworks AI")
+        let ssh = PeriscopeEngine.sendsDataOffMachine(method: "POST", path: "/lora/cloud/submit",
+                                                      body: ["provider": "ssh", "options": ["host": "203.0.113.7"]])
+        XCTAssertTrue(ssh?.destination.contains("203.0.113.7") ?? false, ssh?.destination ?? "nil")
+
+        // The same route spelled differently still asks; planning and fetching don't upload.
+        for path in ["/lora/cloud/submit/", "/lora/cloud//submit", "/lora/cloud/%73ubmit", "/lora/cloud/submit?x=1"] {
+            XCTAssertNotNil(PeriscopeEngine.sendsDataOffMachine(method: "POST", path: path, body: body), path)
+        }
+        XCTAssertNil(PeriscopeEngine.sendsDataOffMachine(method: "GET", path: "/lora/cloud/submit", body: nil))
+        for path in ["/lora/cloud/plan", "/lora/cloud/jobs/abc/fetch", "/lora/recipe", "/lora/eval", "/packs/training-export"] {
+            XCTAssertNil(PeriscopeEngine.sendsDataOffMachine(method: "POST", path: path, body: body), path)
+        }
+        // Book pages for a hosted reader go through the same check.
+        XCTAssertEqual(PeriscopeEngine.sendsDataOffMachine(method: "POST", path: "/packs/godot/import/book",
+                                                           body: ["paths": ["/b.epub"], "allow_hosted": true])?.destination,
+                       "a hosted reader model")
+        XCTAssertNil(PeriscopeEngine.sendsDataOffMachine(method: "POST", path: "/packs/godot/import/book", body: ["paths": ["/b.epub"]]))
+    }
+
+    /// Answers the user's questions from a script and keeps them.
+    final class ScriptedAsker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var answers: [Bool]
+        private var asked: [String] = []
+        init(_ answers: [Bool]) { self.answers = answers }
+        var questions: [String] { lock.withLock { asked } }
+        func ask(_ detail: String) -> Bool {
+            lock.withLock {
+                asked.append(detail)
+                return answers.isEmpty ? false : answers.removeFirst()
+            }
+        }
+    }
+
+    private func context(_ asker: ScriptedAsker) -> ToolContext {
+        ToolContext(workspace: base, policy: PermissionPolicy(preset: .workspaceWrite, workspaceRoot: base),
+                    client: ScriptedClient(turns: []), registry: ToolRegistry(tools: []),
+                    requestPermission: { _, _, detail in asker.ask(detail) })
+    }
+
+    /// An engine "found" on a port nothing answers on: calls that get past the questions fail to connect.
+    private let unreachable = PeriscopeTool(discover: { PeriscopeEngine.Info(port: 9, pid: 0, dataDir: nil) })
+
+    private func submitArgs(privateData: Bool) -> String {
+        #"{"method":"POST","path":"/lora/cloud/submit","body":{"recipe":"glm-godot","provider":"ssh","options":{"host":"gpu.example.com"},"consent":{"provider":"ssh","uploads_ok":true,"private_data_ok":"#
+            + (privateData ? "true" : "false") + "}}}"
+    }
+
+    func testTheToolAsksBeforeACloudUploadAndStopsOnNo() async {
+        let no = ScriptedAsker([false])
+        let declined = await unreachable.execute(args: JSONString(submitArgs(privateData: true)), in: context(no)).output
+        XCTAssertEqual(no.questions.count, 1, "a no to the upload ends it: the book question isn't asked")
+        XCTAssertTrue(no.questions[0].contains("gpu.example.com"), no.questions[0])
+        XCTAssertTrue(declined.hasPrefix("Error: the user declined uploading"), declined)
+
+        let notBooks = ScriptedAsker([true, false])
+        let refused = await unreachable.execute(args: JSONString(submitArgs(privateData: true)), in: context(notBooks)).output
+        XCTAssertEqual(notBooks.questions.count, 2)
+        XCTAssertTrue(notBooks.questions[1].contains("books you own"), notBooks.questions[1])
+        XCTAssertTrue(refused.contains("not to sending text from books"), refused)
+
+        let yes = ScriptedAsker([true, true])
+        let sent = await unreachable.execute(args: JSONString(submitArgs(privateData: true)), in: context(yes)).output
+        XCTAssertEqual(yes.questions.count, 2)
+        XCTAssertFalse(sent.contains("declined"), "both yeses: the call goes to Periscope (unreachable here): \(sent)")
+
+        let plain = ScriptedAsker([true])
+        _ = await unreachable.execute(args: JSONString(submitArgs(privateData: false)), in: context(plain)).output
+        XCTAssertEqual(plain.questions.count, 1, "no book text, one question")
+
+        let nameless = ScriptedAsker([true])
+        let unnamed = await unreachable.execute(args: #"{"method":"POST","path":"/lora/cloud/submit","body":{"recipe":"x","consent":{"uploads_ok":true}}}"#,
+                                                in: context(nameless)).output
+        XCTAssertTrue(unnamed.hasPrefix("Error: name the provider"), unnamed)
+        XCTAssertTrue(nameless.questions.isEmpty, "nothing is asked about an upload to nobody in particular")
+
+        // Planning uploads nothing, so nothing is asked.
+        let plan = ScriptedAsker([])
+        _ = await unreachable.execute(args: #"{"method":"POST","path":"/lora/cloud/plan","body":{"recipe":"x","provider":"together"}}"#,
+                                      in: context(plan)).output
+        XCTAssertTrue(plan.questions.isEmpty)
+    }
+
+    func testTheToolRefusesCloudLoginAndCredentialsOutright() async {
+        let asker = ScriptedAsker([true, true])
+        for path in ["/lora/cloud/login", "/lora/cloud/login/", "/lora/cloud/%6Cogin", "/lora/cloud/login?provider=together",
+                     "/lora/cloud/providers/together/login", "/lora/cloud/credentials"] {
+            for method in ["POST", "GET"] {
+                let args = JSONString(#"{"method":"\#(method)","path":"\#(path)","body":{"provider":"together","values":{"TOGETHER_API_KEY":"tgp_v1_secret123"}}}"#)
+                let out = await unreachable.execute(args: args, in: context(asker)).output
+                XCTAssertTrue(out.hasPrefix("Error: refused"), "\(method) \(path): \(out)")
+                XCTAssertTrue(out.contains("lora cloud login PROVIDER"), out)
+                XCTAssertFalse(out.contains("tgp_v1_secret123"), "the key is never echoed")
+            }
+        }
+        // Refused even when Periscope isn't running: nothing to discover, nothing sent.
+        let offline = await PeriscopeTool(discover: { nil }).execute(args: #"{"method":"POST","path":"/lora/cloud/login","body":{}}"#,
+                                                                     in: context(asker)).output
+        XCTAssertTrue(offline.hasPrefix("Error: refused"), offline)
+        // A key smuggled into any cloud call's body is refused too, by its name, never its value.
+        let smuggled = await unreachable.execute(args: #"{"method":"POST","path":"/lora/cloud/plan","body":{"recipe":"x","provider":"together","options":{"creds":{"TOGETHER_API_KEY":"tgp_v1_secret123"}}}}"#,
+                                                 in: context(asker)).output
+        XCTAssertTrue(smuggled.hasPrefix("Error: refused"), smuggled)
+        XCTAssertFalse(smuggled.contains("tgp_v1_secret123"))
+        XCTAssertTrue(asker.questions.isEmpty, "refusals ask nothing: there is nothing the user could approve here")
+
+        XCTAssertNotNil(PeriscopeEngine.handlesSecrets(method: "POST", path: "/lora/cloud/submit",
+                                                       body: ["options": ["env": ["HF_TOKEN": "hf_x"]]]))
+        XCTAssertNil(PeriscopeEngine.handlesSecrets(method: "POST", path: "/lora/cloud/plan",
+                                                    body: ["recipe": "x", "provider": "hf-jobs", "options": ["flavor": "h200"]]))
+        XCTAssertNil(PeriscopeEngine.handlesSecrets(method: "POST", path: "/lora/cloud/submit",
+                                                    body: ["provider": "together", "consent": ["provider": "together", "uploads_ok": true,
+                                                           "private_data_ok": false, "binding": ["options_sha256": "ab"]] as [String: Any]]),
+                     "a plan's consent block isn't mistaken for a credential")
+        XCTAssertNil(PeriscopeEngine.handlesSecrets(method: "POST", path: "/godot/bench", body: ["max_tokens": 3000]),
+                     "only cloud calls are scanned")
     }
 }
