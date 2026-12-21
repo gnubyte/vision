@@ -627,7 +627,8 @@ public struct PeriscopeTool: ToolExecutor {
                 bookText = await context.requestPermission("periscope-\(UUID().uuidString)", Self.name, second)
                 guard bookText else { return ToolResult(output: leaving.bookTextDeclined ?? leaving.declined) }
             }
-            body?["consent"] = PeriscopeEngine.agreedConsent(body ?? [:], plan: plan, bookText: bookText)
+            let agreed = PeriscopeEngine.agreedConsent(body ?? [:], plan: plan, bookText: bookText)
+            body?["consent"] = agreed
         } else if let leaving = PeriscopeEngine.sendsDataOffMachine(method: method, path: path, body: body) {
             let ok = await context.requestPermission("periscope-\(UUID().uuidString)", Self.name, leaving.question)
             guard ok else { return ToolResult(output: leaving.declined) }
