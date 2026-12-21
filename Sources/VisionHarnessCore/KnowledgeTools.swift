@@ -165,6 +165,7 @@ public enum PeriscopeEngine {
     static func changesWeights(method: String, path: String, body: [String: Any]?) -> Bool {
         guard method == "POST" else { return false }
         if ["/edits", "/export", "/transplant/build"].contains(path) { return true }
+        if path.hasPrefix("/packs/"), path.hasSuffix("/promote") { return true }
         if path.hasPrefix("/strands/"), path.hasSuffix("/apply") { return (body?["mode"] as? String) == "merge" }
         return false
     }
@@ -180,6 +181,8 @@ public struct PeriscopeTool: ToolExecutor {
         GET /status · GET /models · POST /load {name|path} · GET /structure
         GET /packs · GET /packs/{pack} · GET /packs/{pack}/facts?status=proposed · POST /packs/{pack}/facts/confirm {ids}
         POST /packs/{pack}/tests {} (job: builds held-out test questions with the teacher) · POST /packs/{pack}/score {target_url, model, conditions:["closed","retrieval"]} (job) · GET /packs/{pack}/scorecards
+        POST /packs/{pack}/compile {steps} (job: trains the pack into the loaded model, then scores base vs compiled; the result has a verdict) · POST /packs/{pack}/promote {name} (job: merges it into the weights and exports a new GGUF to Ollama — only when the verdict says it helped)
+        POST /packs/{pack}/import/pdf {paths:[…]} (job) · POST /packs/{pack}/import/capture {path} · GET /v1/models (the loaded model, and <model>@compiled while a strand is live)
         GET /teacher · POST /teacher {base_url, model}
         GET /strands · POST /strands/build {name, captures:[paths], sources:[ids], steps} (job) · POST /strands/{id}/try {prompt} · POST /strands/{id}/apply {mode:"live"|"off"|"merge"}
         POST /trace {prompt} · POST /project {frozen:{"L12.H3":"zero"}} (freeze parts) · POST /export {name} (writes a GGUF and registers it with Ollama)

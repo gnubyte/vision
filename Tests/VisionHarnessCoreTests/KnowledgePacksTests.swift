@@ -137,6 +137,8 @@ final class KnowledgePacksTests: XCTestCase {
         XCTAssertFalse(PeriscopeEngine.changesWeights(method: "POST", path: "/strands/abc/apply", body: ["mode": "live"]))
         XCTAssertFalse(PeriscopeEngine.changesWeights(method: "GET", path: "/export", body: nil))
         XCTAssertFalse(PeriscopeEngine.changesWeights(method: "POST", path: "/packs/x/score", body: nil))
+        XCTAssertTrue(PeriscopeEngine.changesWeights(method: "POST", path: "/packs/x/promote", body: nil), "promote writes a model")
+        XCTAssertFalse(PeriscopeEngine.changesWeights(method: "POST", path: "/packs/x/compile", body: nil), "compile is reversible (a live strand)")
     }
 
     func testPeriscopeToolRefusesOddPathsAndNoEngine() async {

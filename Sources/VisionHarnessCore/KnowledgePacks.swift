@@ -285,10 +285,13 @@ public enum KnowledgePacks {
         return b
     }
 
-    /// Subject, relation and object, normalised: what makes two facts the same fact ("" when all three are empty).
+    /// What makes two facts the same fact (as Periscope's `fact_key`): subject, relation and object, normalised, when
+    /// all three are there; otherwise the normalised statement ("s:…"); "" when a fact has neither.
     public static func factKey(_ f: [String: Any]) -> String {
         let parts = ["subject", "relation", "object"].map { norm(f[$0] as? String ?? "") }
-        return parts.allSatisfy(\.isEmpty) ? "" : parts.joined(separator: "|")
+        if parts.allSatisfy({ !$0.isEmpty }) { return parts.joined(separator: "|") }
+        let statement = norm(f["statement"] as? String ?? "")
+        return statement.isEmpty ? "" : "s:" + statement
     }
 
     static func behaviourKey(_ b: [String: Any]) -> String {
@@ -462,7 +465,8 @@ public struct KnowledgeIndex: Sendable {
     /// "Known facts (pack <name>):" (or "Known facts:" with no name), then "- <statement> [<ref> p.<page>]" per fact,
     /// best first, joined with "\n", no trailing newline; "" when nothing matches.
     public func factsBlock(_ query: String, k: Int = 6, packName: String?) -> String {
-        let hits = search(query, k: k)
+        // Facts with an empty statement are passed over and the next best takes their place (Periscope's top_facts).
+        let hits = Array(search(query, k: docs.count).filter { !$0.statement.isEmpty }.prefix(k))
         guard !hits.isEmpty else { return "" }
         let name = (packName ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let header = name.isEmpty ? "Known facts:" : "Known facts (pack \(name)):"
