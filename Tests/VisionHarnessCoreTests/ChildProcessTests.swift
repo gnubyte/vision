@@ -26,6 +26,22 @@ final class ChildProcessTests: XCTestCase {
         return !running(marker)
     }
 
+    /// What still runs with `marker` in its command line (pid, parent, group, state, command): a failure says what
+    /// was left and whose group it was in.
+    private func leftovers(_ marker: String) -> String {
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-axww", "-o", "pid=,ppid=,pgid=,stat=,command="]
+        let pipe = Pipe()
+        ps.standardOutput = pipe
+        ps.standardError = FileHandle.nullDevice
+        guard (try? ps.run()) != nil else { return "" }
+        let listing = pipe.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        return String(decoding: listing, as: UTF8.self).split(separator: "\n")
+            .filter { $0.contains(marker) }.joined(separator: "\n")
+    }
+
     /// Kills anything a failed test left behind.
     private func reap(_ marker: String) {
         let pkill = Process()
@@ -60,7 +76,7 @@ final class ChildProcessTests: XCTestCase {
         XCTAssertEqual(result.out.count, 300_000, "what it printed before the deadline is kept")
         XCTAssertTrue(String(decoding: result.err, as: UTF8.self).contains("didn't finish within"))
         let stopped = await gone(marker)
-        XCTAssertTrue(stopped, "the helper is killed")
+        XCTAssertTrue(stopped, "the helper is killed; left: \(leftovers(marker))")
     }
 
     func testOutputBeyondTheCapIsReadAndDropped() async {
@@ -87,7 +103,37 @@ final class ChildProcessTests: XCTestCase {
         XCTAssertTrue(result.cancelled)
         XCTAssertFalse(result.ok)
         let stopped = await gone(marker)
-        XCTAssertTrue(stopped, "the whole process group is stopped")
+        XCTAssertTrue(stopped, "the whole process group is stopped; left: \(leftovers(marker))")
+    }
+
+    func testAStopReachesWhatTheProgramStartedAsItWent() async {
+        // The program dies of the SIGTERM, but only after starting a child the signal never reached (git forking a
+        // hook or an alias's shell as the stop lands). This child ignores SIGTERM besides, so only the SIGKILL ends
+        // it: the program being gone must not cancel that SIGKILL, which goes to the group the child is still in.
+        let marker = "vision-late-\(UUID().uuidString.prefix(8))"
+        let ready = FileManager.default.temporaryDirectory.appendingPathComponent("\(marker).ready")
+        defer {
+            reap(marker)
+            try? FileManager.default.removeItem(at: ready)
+        }
+        let script = """
+            trap 'trap "" TERM; sh -c "sleep 30; : \(marker)" & exit 0' TERM
+            touch '\(ready.path)'
+            while :; do sleep 1; done
+            """
+        let call = Task { await ChildProcess.run("/bin/sh", ["-c", script], timeout: 60) }
+        let deadline = Date().addingTimeInterval(5)
+        while !FileManager.default.fileExists(atPath: ready.path) && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ready.path), "the program started")
+        let started = Date()
+        call.cancel()
+        let result = await call.value
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5, "cancelling answers at once")
+        XCTAssertTrue(result.cancelled)
+        let stopped = await gone(marker)
+        XCTAssertTrue(stopped, "what it started as it went is stopped too; left: \(leftovers(marker))")
     }
 
     func testAQuickHelperAnswersAsSoonAsItExits() async {
@@ -175,20 +221,32 @@ final class ChildProcessTests: XCTestCase {
     }
 
     func testTheGitRunnerStopsWhenCancelled() async {
-        // `git -c alias` running a shell command that never ends stands in for a hung fetch or hook.
+        // `git -c alias` running a shell command that never ends stands in for a hung fetch or hook. The cancel waits
+        // for the shell to be running: git's own command line carries the marker too, so waiting for the marker alone
+        // cancelled git at some point in its start-up, a different case each run. (Cancelling git just as it forks is
+        // testAStopReachesWhatTheProgramStartedAsItWent.)
         let marker = "vision-git-cancel-\(UUID().uuidString.prefix(8))"
-        defer { reap(marker) }
+        let ready = FileManager.default.temporaryDirectory.appendingPathComponent("\(marker).ready")
+        defer {
+            reap(marker)
+            try? FileManager.default.removeItem(at: ready)
+        }
         let run = GitSync.processRunner()
-        let call = Task { await run(NSTemporaryDirectory(), ["-c", "alias.hang=!sleep 30; : \(marker)", "hang"], 60) }
+        let call = Task {
+            await run(NSTemporaryDirectory(), ["-c", "alias.hang=!touch '\(ready.path)'; sleep 30; : \(marker)", "hang"], 60)
+        }
         let deadline = Date().addingTimeInterval(5)
-        while !running(marker) && Date() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
+        while !FileManager.default.fileExists(atPath: ready.path) && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ready.path), "git started the alias's shell")
         let started = Date()
         call.cancel()
         let result = await call.value
         XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
         XCTAssertEqual(result.code, 130)
         let stopped = await gone(marker)
-        XCTAssertTrue(stopped, "git and what it started are stopped")
+        XCTAssertTrue(stopped, "git and what it started are stopped; left: \(leftovers(marker))")
     }
 }
 

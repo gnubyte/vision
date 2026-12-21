@@ -34,6 +34,8 @@ public final class BackgroundProcess: @unchecked Sendable {
     private var dropped = 0            // bytes trimmed from the front of buffer
     private var exited: Int32?         // nil while running
     private var exitedAt: Date?
+    /// The signal a stop began with; 0 when no stop has begun. See `stop(kill:)`.
+    private var stopSignal: Int32 = 0
     /// Per-reader cursors: how far into `buffer` each reader position has seen.
     /// Cursors are absolute (buffer offset + dropped).
     private var cursors: [String: Int] = [:]
@@ -59,10 +61,14 @@ public final class BackgroundProcess: @unchecked Sendable {
     }
 
     private func recordExit(_ status: Int32) {
-        lock.withLock {
+        let stopping: Int32 = lock.withLock {
             exited = status
             exitedAt = Date()
+            return stopSignal
         }
+        // Stopped, and bash has gone: its session once more, for a child it was starting as the first signal
+        // landed (see `stop(kill:)`).
+        if stopping != 0 { PTY.signalSession(pid, stopping) }
     }
 
     private func append(_ chunk: Data) {
@@ -92,27 +98,30 @@ public final class BackgroundProcess: @unchecked Sendable {
 
     func resize(cols: UInt16, rows: UInt16) { pty.resize(cols: cols, rows: rows) }
 
-    /// TERM (then KILL 1.5 s later if it is still there), or KILL at once. The pty's whole process group goes
-    /// down together. A process that already exited is not signalled: its pid may belong to another program now.
+    /// TERM (then KILL 1.5 s later to whatever is still there), or KILL at once, to everything in the pty's
+    /// session: bash leads it (forkpty), and what bash starts stays in it, in bash's process group or one of its
+    /// own (`PTY.signalSession`). A process that exited before the stop is not signalled at all.
+    ///
+    /// Bash going doesn't end the stop: what it started may not have gone with it. A child that ignores SIGTERM
+    /// and SIGHUP (a server shutting down in its own time, a `nohup`) outlives bash, and so does one bash was
+    /// forking as the signal landed, which came into being after the session was signalled and never got it.
+    /// So the session gets the stop's signal again when bash exits, and the SIGKILL goes to it whether or not
+    /// bash is still there. Safe after bash has been reaped: a session's id stays its own while anyone is left
+    /// in it.
     func stop(kill: Bool) {
         if pid > 0, isRunning {
-            kill_tree(kill ? SIGKILL : SIGTERM)
+            let signal = kill ? SIGKILL : SIGTERM
+            lock.withLock { stopSignal = signal }
+            PTY.signalSession(pid, signal)
             if !kill {
                 // Give handlers a beat, then make it final. Held strongly: a process dropped from the registry
                 // in the meantime must still get its SIGKILL.
                 DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [self] in
-                    guard isRunning else { return }
-                    kill_tree(SIGKILL)
+                    PTY.signalSession(pid, SIGKILL)
                 }
             }
         }
         pty.terminate()
-    }
-
-    private func kill_tree(_ signal: Int32) {
-        guard pid > 0, isRunning else { return }
-        Darwin.kill(-pid, signal)
-        Darwin.kill(pid, signal)
     }
 
     /// Bytes a reader has not seen yet, advancing its cursor. `reader` is the

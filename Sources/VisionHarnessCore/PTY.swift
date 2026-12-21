@@ -391,9 +391,32 @@ public final class PTY: @unchecked Sendable {
         return info
     }()
 
-    private static func killCommandGroup(_ child: pid_t) {
-        kill(-child, SIGKILL)
-        kill(child, SIGKILL)
+    /// Every process still in the session `session` leads: its own process group and any other group in it (a
+    /// command that turned job control on, or GNU `timeout`, which moves itself into a group of its own and so
+    /// was out of reach of a kill sent to the group). forkpty makes each child the leader of a new session, so the
+    /// child's pid is the session's id, and no new process is given an id a session still uses: this finds that
+    /// session's processes and no one else's. (A process that started a session of its own, a daemon, has left.)
+    static func sessionMembers(_ session: pid_t) -> [pid_t] {
+        guard session > 0 else { return [] }
+        let needed = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard needed > 0 else { return [] }
+        // Room for processes started between the two calls.
+        var pids = [pid_t](repeating: 0, count: Int(needed) / MemoryLayout<pid_t>.size + 64)
+        let bytes = pids.withUnsafeMutableBytes { raw in
+            proc_listpids(UInt32(PROC_ALL_PIDS), 0, raw.baseAddress, Int32(raw.count))
+        }
+        guard bytes > 0 else { return [] }
+        let count = min(pids.count, Int(bytes) / MemoryLayout<pid_t>.size)
+        return pids.prefix(count).filter { $0 > 0 && getsid($0) == session }
+    }
+
+    /// `signal` to everything in the session `session` leads (see `sessionMembers`), its leader's group first.
+    /// Safe while the session has anyone left in it, its leader reaped or not; when it has no one, nothing matches
+    /// (an id coming round again would take the pids wrapping around, not the seconds a stop lasts).
+    static func signalSession(_ session: pid_t, _ signal: Int32) {
+        guard session > 0 else { return }
+        kill(-session, signal)
+        for member in sessionMembers(session) { kill(member, signal) }
     }
 
     /// One run_shell_command: the child, its pty and the limits, all on the job's own serial queue. Time is
@@ -574,6 +597,10 @@ public final class PTY: @unchecked Sendable {
             exitSource?.cancel()
             exitSource = nil
             exited = true
+            // Killed, and bash has died of it: the session once more, for a child bash (or something under it) was
+            // forking as the kill landed, which came into being after the first sweep and never got it. Before
+            // bash is collected, so its id can't have passed to anyone else yet.
+            if killed { PTY.signalSession(child, SIGKILL) }
             collectStatus()
             guard completion != nil else { return }   // finished already (a child that would not die)
             readAvailable()   // whatever it printed last
@@ -632,12 +659,13 @@ public final class PTY: @unchecked Sendable {
             return settings.c_lflag & tcflag_t(ECHO) == 0
         }
 
-        /// SIGKILL to the command's whole process group, while the child is still ours (unreaped). Its exit
-        /// then finishes the call; one that doesn't die within a few seconds is given up on.
+        /// SIGKILL to the command's whole session (its process group and any group it made), while the child is
+        /// still ours (unreaped), and again when it exits (`childExited`). Its exit then finishes the call; one
+        /// that doesn't die within a few seconds is given up on.
         private func killChild() {
             guard child > 0, !exited, !killed else { return }
             killed = true
-            PTY.killCommandGroup(child)
+            PTY.signalSession(child, SIGKILL)
             queue.asyncAfter(deadline: .now() + 5) { [self] in
                 if completion != nil { finish() }
             }
