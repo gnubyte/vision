@@ -5,15 +5,17 @@ import Darwin
 
 // MARK: - The local API server
 //
-// Other programs on this Mac may want the harness's default model — a script,
-// an editor plugin, a cron job — without each configuring its own provider.
-// This server exposes a small, OpenAI-shaped endpoint on 127.0.0.1 that always
-// routes to whatever the harness currently has as its main model, live: change
-// the model in the app and the next request follows.
+// Other programs on this Mac may want the harness's models — a script,
+// an editor plugin, a cron job, Periscope's teacher — without each configuring its own provider.
+// This server exposes a small, OpenAI-shaped endpoint on 127.0.0.1. A request with no `model` (or one the
+// server doesn't know) goes to whatever the harness currently has as its main model, live: change
+// the model in the app and the next request follows. A request whose `model` names any route set up in Vision —
+// by route name, model id or route id — goes to that route, so a program can use a big hosted model as a teacher
+// while the app chats with a small private one.
 //
 //   GET  /health               → {"status":"ok","model":"…"}
-//   GET  /v1/models            → OpenAI-style list (one entry: the default)
-//   POST /v1/chat/completions  → OpenAI-style completion
+//   GET  /v1/models            → OpenAI-style list: the main model first, then every other route
+//   POST /v1/chat/completions  → OpenAI-style completion (text and image_url parts)
 //
 // The socket is bound to 127.0.0.1 with the BSD layer — nothing off this
 // machine can even reach the port, and it needs no authentication. (NWListener
@@ -32,15 +34,19 @@ public final class LocalAPIServer: @unchecked Sendable {
     /// Returns the profile to serve per request — the app hands in a closure
     /// that reads the live configuration, so model changes apply at once.
     private let provider: @Sendable () -> ProviderProfile?
+    /// Every route set up in the app (with its key), for requests that name one.
+    private let routes: @Sendable () -> [ProviderProfile]
 
     public private(set) var boundPort: UInt16?
 
     public var isRunning: Bool { lock.withLock { running } }
     public var lastError: String? { lock.withLock { _lastError } }
 
-    public init(port: UInt16, provider: @escaping @Sendable () -> ProviderProfile?) {
+    public init(port: UInt16, provider: @escaping @Sendable () -> ProviderProfile?,
+                routes: @escaping @Sendable () -> [ProviderProfile] = { [] }) {
         self.requestedPort = port
         self.provider = provider
+        self.routes = routes
     }
 
     // MARK: Lifecycle
@@ -126,7 +132,7 @@ public final class LocalAPIServer: @unchecked Sendable {
                     continue
                 }
                 LocalAPIServer.prepare(client: client)
-                let handler = ConnectionHandler(socket: client, provider: provider)
+                let handler = ConnectionHandler(socket: client, provider: provider, routes: routes)
                 handler.serve()
             }
         }
@@ -198,6 +204,7 @@ public final class LocalAPIServer: @unchecked Sendable {
     struct ConnectionHandler: Sendable {
         let socket: Int32
         let provider: @Sendable () -> ProviderProfile?
+        var routes: @Sendable () -> [ProviderProfile] = { [] }
 
         static let maxRequestBytes = 10 << 20
 
@@ -219,7 +226,7 @@ public final class LocalAPIServer: @unchecked Sendable {
                     return
                 }
                 Task {
-                    let response = await LocalAPIServer.route(request: request, provider: provider)
+                    let response = await LocalAPIServer.route(request: request, provider: provider, routes: routes)
                     queue.async {
                         write(response)
                         finish()
@@ -333,22 +340,30 @@ public final class LocalAPIServer: @unchecked Sendable {
     }
 
     /// Route one request. Static so it is testable without a socket.
-    static func route(request: HTTPRequest, provider: @Sendable () -> ProviderProfile?) async -> Data {
+    static func route(request: HTTPRequest, provider: @Sendable () -> ProviderProfile?,
+                      routes: @Sendable () -> [ProviderProfile] = { [] }) async -> Data {
         let path = request.path.split(separator: "?").first.map(String.init) ?? request.path
         switch (request.method, path) {
         case ("GET", "/health"):
             let model = provider()?.model
-            return json("200 OK", ["status": "ok", "model": model as Any? ?? NSNull(), "server": "dsh"])
+            return json("200 OK", ["status": "ok", "model": model as Any? ?? NSNull(), "server": "dsh",
+                                   "routes": allRoutes(provider(), routes()).count])
         case ("GET", "/v1/models"):
-            guard let profile = provider() else {
+            let all = allRoutes(provider(), routes())
+            guard !all.isEmpty else {
                 return json("503 Service Unavailable", ["error": ["message": "No model is configured.", "type": "server_error"]])
             }
+            let main = provider()?.routeID
             return json("200 OK", [
                 "object": "list",
-                "data": [["id": profile.model, "object": "model", "owned_by": "dsh"]],
+                "data": all.map { profile -> [String: Any] in
+                    ["id": profile.model, "object": "model", "owned_by": "dsh", "name": profile.name,
+                     "route_id": profile.routeID, "main": profile.routeID == main,
+                     "private": profile.isPrivateRoute]
+                },
             ])
         case ("POST", "/v1/chat/completions"):
-            return await handleCompletion(request, provider)
+            return await handleCompletion(request, provider, routes)
         case (_, "/health"), (_, "/v1/models"), (_, "/v1/chat/completions"):
             return json("405 Method Not Allowed", ["error": ["message": "Wrong method for \(path)", "type": "invalid_request_error"]])
         default:
@@ -356,14 +371,46 @@ public final class LocalAPIServer: @unchecked Sendable {
         }
     }
 
+    /// The main model first, then every other route (each once).
+    static func allRoutes(_ main: ProviderProfile?, _ others: [ProviderProfile]) -> [ProviderProfile] {
+        var seen = Set<String>()
+        return ([main].compactMap { $0 } + others).filter { seen.insert($0.routeID).inserted }
+    }
+
+    /// The route a request's `model` names: a route's id, name or model id (case ignored). Nil, empty, "default" or
+    /// an unknown name means the main model, as before routes could be named.
+    static func resolve(model: String?, main: ProviderProfile?, routes: [ProviderProfile]) -> ProviderProfile? {
+        let wanted = (model ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        guard !wanted.isEmpty, wanted != "default" else { return main }
+        let all = allRoutes(main, routes)
+        return all.first { $0.routeID.lowercased() == wanted }
+            ?? all.first { $0.name.lowercased() == wanted }
+            ?? all.first { $0.model.lowercased() == wanted }
+            ?? main
+    }
+
+    /// An image from an OpenAI `image_url` part: only inline `data:` URLs are taken (the server fetches nothing).
+    static func image(fromDataURL url: String, index: Int) -> MessageAttachment? {
+        guard url.hasPrefix("data:"), let comma = url.firstIndex(of: ",") else { return nil }
+        let header = url[url.index(url.startIndex, offsetBy: 5)..<comma]
+        guard header.contains(";base64"), let data = Data(base64Encoded: String(url[url.index(after: comma)...])) else { return nil }
+        let mime = header.split(separator: ";").first.map(String.init) ?? "image/png"
+        let ext = mime.split(separator: "/").last.map(String.init) ?? "png"
+        return MessageAttachment(kind: .image, name: "image-\(index).\(ext)", data: data)
+    }
+
     /// The completion endpoint: translate OpenAI's request shape to the
     /// harness's LLMRequest and stream the answer back (buffered or SSE).
-    static func handleCompletion(_ request: HTTPRequest, _ provider: @Sendable () -> ProviderProfile?) async -> Data {
-        guard let profile = provider() else {
+    static func handleCompletion(_ request: HTTPRequest, _ provider: @Sendable () -> ProviderProfile?,
+                                 _ routes: @Sendable () -> [ProviderProfile] = { [] }) async -> Data {
+        struct ModelOnly: Decodable { var model: String? }
+        let named = (try? JSONDecoder().decode(ModelOnly.self, from: request.body))?.model
+        guard let profile = resolve(model: named, main: provider(), routes: routes()) else {
             return json("503 Service Unavailable", ["error": ["message": "No model is configured.", "type": "server_error"]])
         }
         struct CompletionRequest: Decodable {
-            struct Part: Decodable { var type: String?; var text: String? }
+            struct ImageURL: Decodable { var url: String? }
+            struct Part: Decodable { var type: String?; var text: String?; var image_url: ImageURL? }
             struct Message: Decodable {
                 var role: String?
                 var content: FlexContent?
@@ -393,11 +440,18 @@ public final class LocalAPIServer: @unchecked Sendable {
         guard let parsed = try? JSONDecoder().decode(CompletionRequest.self, from: request.body) else {
             return json("400 Bad Request", ["error": ["message": "Body is not a chat completion request.", "type": "invalid_request_error"]])
         }
+        var imageCount = 0
         let incoming = (parsed.messages ?? []).map { message -> LLMMessage in
             switch message.role {
             case "assistant": return .assistant(message.content?.flattened ?? "")
             case "system": return .system(message.content?.flattened ?? "")
-            default: return .user(message.content?.flattened ?? "")
+            default:
+                let images = (message.content?.parts ?? []).compactMap { part -> MessageAttachment? in
+                    guard let url = part.image_url?.url else { return nil }
+                    imageCount += 1
+                    return image(fromDataURL: url, index: imageCount)
+                }
+                return .user(message.content?.flattened ?? "", attachments: images.isEmpty ? nil : images)
             }
         }
         // A top-level `system` (some clients send it) becomes the system prompt.

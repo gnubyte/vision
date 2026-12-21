@@ -114,6 +114,25 @@ private struct GeneralSettings: View {
                     }
                 }
             }
+            Section("Knowledge packs") {
+                Toggle(isOn: Binding(get: { model.config.knowledgeInChats }, set: { model.config.knowledgeInChats = $0 })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Use my knowledge packs in chats")
+                        Text("Each message gets the confirmed facts from your packs that match it, so every model knows them now — before Periscope trains them in.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Toggle("Add answers I mark right to the default pack",
+                       isOn: Binding(get: { model.config.knowledgeFromAccepts }, set: { model.config.knowledgeFromAccepts = $0 }))
+                TextField("Default pack", text: Binding(get: { model.config.knowledgeDefaultPack }, set: { model.config.knowledgeDefaultPack = $0 }))
+                HStack {
+                    TextField("Folder", text: Binding(get: { model.config.knowledgeFolder }, set: { model.config.knowledgeFolder = $0 }),
+                              prompt: Text(KnowledgePacks.defaultRoots().first?.path ?? "~/KnowledgePacks"))
+                    Button("Open…") { model.showKnowledge = true }
+                }
+                Text("Periscope reads the same folder. To let Periscope use one of your models here as its teacher, turn on the Local API server below: it serves every model you've set up, by name.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Section("Periscope") {
                 Toggle(isOn: Binding(get: { model.config.periscopeCapture }, set: { model.config.periscopeCapture = $0 })) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -223,11 +242,11 @@ private struct GeneralSettings: View {
                         Text("Local API server")
                         Text(model.apiServerRunning
                              ? "Serving on 127.0.0.1:\(model.apiServerPort ?? model.config.apiServerPort) — POST /v1/chat/completions, GET /v1/models, GET /health"
-                             : "Off. Lets other programs use the main model.")
+                             : "Off. Lets other programs — Periscope's teacher, scripts — use your models.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                .help("An OpenAI-compatible endpoint on 127.0.0.1 that always serves the current main model, so other programs can use it.")
+                .help("An OpenAI-compatible endpoint on 127.0.0.1. A request with no model gets the main model; one naming any route you've set up (by name or model id) gets that route — so Periscope can use a big hosted model as its teacher.")
                 if model.config.apiServerEnabled {
                     Stepper(value: Binding(
                         get: { model.config.apiServerPort },

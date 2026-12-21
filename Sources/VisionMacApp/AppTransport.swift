@@ -282,6 +282,9 @@ public final class AppTransport {
         var integrations: Set<Integration> = []
         /// "Wait out usage limits" (the engine's retry policy carries it).
         var waitsOutUsageLimits = true
+        /// Whether a Periscope engine is running (it adds the periscope tool), and the knowledge folders.
+        var periscope = false
+        var knowledge: [String] = []
     }
 
     /// Everything about skills one turn needs: what exists, what's on, and the prompt text.
@@ -1354,6 +1357,159 @@ public final class AppTransport {
         }
     }
 
+    // MARK: Knowledge packs
+
+    /// Bumped when a pack changes from here (the sheet and the next turn read it again).
+    public var knowledgeRevision = 0
+    /// Opens the Knowledge Packs sheet (the app model sets it).
+    @ObservationIgnored public var openKnowledgePacks: (() -> Void)?
+
+    /// The facts from the user's packs that match this message, put in front of it: the model knows them now,
+    /// before any training. Empty when the setting is off, nothing matches, or the message is automatic.
+    func knowledgeContext(for vm: SessionVM, text: String) -> String {
+        guard config.knowledgeInChats, !text.hasPrefix("(Automatic") else { return "" }
+        var blocks: [String] = []
+        var budget = 2_400
+        for pack in KnowledgePacks.list(roots: config.knowledgeRoots) {
+            let facts = pack.facts()
+            guard !facts.isEmpty else { continue }
+            let block = KnowledgeIndex(facts: facts).factsBlock(String(text.prefix(4_000)), k: 6, packName: pack.name)
+            guard !block.isEmpty, block.count <= budget else { continue }
+            blocks.append(block)
+            budget -= block.count
+        }
+        guard !blocks.isEmpty else { return "" }
+        return "[From your knowledge packs — use these where they apply; they take precedence over what you remember]\n"
+            + blocks.joined(separator: "\n\n") + "\n\n---\n\n"
+    }
+
+    /// The pack "Teach This…", `/teach` and the agent add to: the default one, made on first use.
+    func defaultKnowledgePack() throws -> KnowledgePack {
+        let roots = config.knowledgeRoots
+        let name = config.knowledgeDefaultPack.trimmingCharacters(in: .whitespaces).isEmpty ? "My Knowledge" : config.knowledgeDefaultPack
+        return try KnowledgePacks.find(name, roots: roots) ?? KnowledgePacks.create(name: name, roots: roots, by: "vision")
+    }
+
+    /// The conversation before an answer, as [role, text] pairs (the last few turns, text only), for a behaviour.
+    nonisolated static func turnsBefore(answer: String, in transcript: [LLMMessage], keep: Int = 6) -> [[String]]? {
+        let target = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let index = transcript.lastIndex(where: {
+            $0.role == .assistant && ($0.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == target
+        }) else { return nil }
+        let before = transcript[..<index].compactMap { m -> [String]? in
+            let text = (m.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            switch m.role {
+            case .user where m.imageSource == nil: return ["user", String(text.prefix(6_000))]
+            case .assistant where m.toolCalls?.isEmpty ?? true: return ["assistant", String(text.prefix(6_000))]
+            default: return nil
+            }
+        }
+        // Start on a user turn, and fold repeats of one role into one turn.
+        var turns: [[String]] = []
+        for pair in before.suffix(keep) {
+            if let last = turns.last, last[0] == pair[0] { turns[turns.count - 1][1] += "\n\n" + pair[1] } else { turns.append(pair) }
+        }
+        while turns.first?[0] == "assistant" { turns.removeFirst() }
+        return turns.isEmpty ? nil : turns
+    }
+
+    /// "Teach this answer to my models": the answer, with the conversation it answered, becomes a confirmed behaviour
+    /// in the default pack. Returns a note for the chat.
+    @discardableResult
+    public func teachAnswer(_ answer: String, sessionID: String, note: String? = nil) -> String {
+        guard let vm = sessions.first(where: { $0.id == sessionID }) else { return "" }
+        let transcript = transcripts[sessionID] ?? Self.replayMessages(vm.entries)
+        guard let turns = Self.turnsBefore(answer: answer, in: transcript) else {
+            let text = "Couldn't find the question that answer was for, so nothing was added."
+            vm.note(text)
+            return text
+        }
+        do {
+            let pack = try defaultKnowledgePack()
+            var source: [String: Any] = ["kind": "chat", "ref": sessionID]
+            if let model = config.activeProvider?.model { source["model"] = model }
+            var record: [String: Any] = ["turns": turns, "accepted": answer, "source": source, "weight": 1.5]
+            if let note, !note.isEmpty { record["feedback"] = note }
+            let added = try pack.addBehaviours([record], by: "vision")
+            knowledgeRevision &+= 1
+            let text = added.isEmpty
+                ? "That answer is already in “\(pack.name)”."
+                : "Taught: this answer is now in your “\(pack.name)” knowledge pack (\(pack.summary().behaviours) behaviours). Periscope trains it into your private models; Knowledge Packs (⇧⌘J) shows the pack."
+            vm.note(text)
+            return text
+        } catch {
+            let text = "Couldn't add it to your knowledge pack: \(error.localizedDescription)"
+            vm.note(text, role: .error)
+            return text
+        }
+    }
+
+    func teachCommand(_ arg: String?, vm: SessionVM) {
+        let text = (arg ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty {
+            // The chat's model (often a big hosted one) is the teacher: it pulls what is worth keeping out of this
+            // conversation and proposes it; the user confirms in the Knowledge Packs sheet.
+            let pack = config.knowledgeDefaultPack
+            let prompt = """
+            (Automatic — from the user's /teach.) Go back over this conversation and pick out what the user's private models should permanently know or do: (1) facts that came up — especially ones you or the model got wrong and the user corrected, project specifics, names and APIs exactly as written; (2) answers the user accepted that show how they want things done. Add them with knowledge_add to the pack “\(pack)”: facts as atomic statements; each accepted answer as a behaviour with its question. Leave confirmed=false unless the user explicitly stated the item. Then list what you added in a few lines and tell the user to confirm them in Knowledge Packs (⇧⌘J).
+            """
+            runTasks[vm.id] = Task { await runTurn(vm, text: "/teach", modelText: prompt) }
+            return
+        }
+        do {
+            let pack = try defaultKnowledgePack()
+            var source: [String: Any] = ["kind": "chat", "ref": vm.id]
+            if let model = config.activeProvider?.model { source["model"] = model }
+            let stored = try pack.addFacts([["statement": text, "source": source]], by: "user")
+            knowledgeRevision &+= 1
+            vm.note("Taught: “\(stored.first?["statement"] as? String ?? text)” is now a confirmed fact in “\(pack.name)”. Chats use it from the next message; Periscope can train it into a model.")
+        } catch {
+            vm.note("Couldn't add it: \(error.localizedDescription)", role: .error)
+        }
+    }
+
+    func packsCommand(_ arg: String?, vm: SessionVM) {
+        let raw = (arg ?? "").trimmingCharacters(in: .whitespaces)
+        let word = raw.split(separator: " ", maxSplits: 1).first.map { $0.lowercased() } ?? ""
+        let rest = raw.split(separator: " ", maxSplits: 1).dropFirst().first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+        let roots = config.knowledgeRoots
+        switch word {
+        case "new", "create":
+            guard !rest.isEmpty else { vm.note("Usage: `/packs new <name>`"); return }
+            do {
+                let pack = try KnowledgePacks.create(name: rest, roots: roots, by: "vision")
+                config.knowledgeDefaultPack = pack.name
+                knowledgeRevision &+= 1
+                vm.note("Made the knowledge pack “\(pack.name)” (\(pack.url.path)); /teach and “Teach This Answer” add to it now.")
+            } catch {
+                vm.note("Couldn't make it: \(error.localizedDescription)", role: .error)
+            }
+        case "use", "default":
+            guard let pack = KnowledgePacks.find(rest, roots: roots) else {
+                vm.note("There's no pack named “\(rest)”. `/packs` lists them; `/packs new <name>` makes one.")
+                return
+            }
+            config.knowledgeDefaultPack = pack.name
+            vm.note("/teach and “Teach This Answer” now add to “\(pack.name)”.")
+        case "show", "open":
+            openKnowledgePacks?()
+        default:
+            let packs = KnowledgePacks.list(roots: roots)
+            if packs.isEmpty {
+                vm.note("No knowledge packs yet (\(roots.first?.path ?? "~/KnowledgePacks")). `/teach <fact>` or a reply's “Teach This Answer to My Models” starts “\(config.knowledgeDefaultPack)”.")
+            } else {
+                let lines = packs.map { p -> String in
+                    let s = p.summary()
+                    let mark = p.name == config.knowledgeDefaultPack ? " ← default" : ""
+                    return "- **\(s.name)**: \(s.confirmedFacts) facts\(s.proposedFacts > 0 ? " (+\(s.proposedFacts) to confirm)" : ""), \(s.behaviours) behaviours\(mark)"
+                }
+                vm.note("Your knowledge packs (\(roots.first?.path ?? "")):\n" + lines.joined(separator: "\n") + "\nKnowledge Packs (⇧⌘J) to confirm proposed facts; `/packs use <name>` to choose the default.")
+            }
+            if word.isEmpty, !packs.isEmpty { openKnowledgePacks?() }
+        }
+    }
+
     // MARK: Periscope capture
 
     @ObservationIgnored private var periscopeCaptures: [String: PeriscopeChatCapture] = [:]
@@ -1401,6 +1557,11 @@ public final class AppTransport {
     /// The person marked an answer themselves (the reply's menu, `/periscope accept|reject`).
     public func periscopeMark(_ verdict: PeriscopeVerdict, note: String? = nil, response: String? = nil, sessionID: String) {
         guard let vm = sessions.first(where: { $0.id == sessionID }) else { return }
+        // An answer the person says was right is something worth keeping: into the default pack as a behaviour.
+        if verdict == .accepted, config.knowledgeFromAccepts,
+           let answer = response ?? (transcripts[sessionID] ?? []).last(where: { $0.role == .assistant && !($0.content ?? "").isEmpty })?.content {
+            teachAnswer(answer, sessionID: sessionID, note: note)
+        }
         let capture = periscopeCapture(for: vm)
         capture.queue.async { [weak vm] in
             let marked = capture.mark(verdict, note: note, response: response)
@@ -2064,6 +2225,17 @@ public final class AppTransport {
                     await self?.modelServerPerform?(request) ?? "Error: the app is closing."
                 }))
         }
+        // Knowledge packs: the model reads them, adds to them (proposing unless the user confirmed), and — when
+        // Periscope is running — tests and compiles them into the user's private models.
+        let roots = config.knowledgeRoots
+        extra.append(KnowledgeSearchTool(roots: roots))
+        if vm.preset != .plan {
+            extra.append(KnowledgeAddTool(roots: roots, defaultPack: config.knowledgeDefaultPack, chatID: sessionID,
+                                          model: model, onChange: { [weak self] in
+                                              Task { @MainActor [weak self] in self?.knowledgeRevision &+= 1 }
+                                          }))
+        }
+        if PeriscopeEngine.discover() != nil { extra.append(PeriscopeTool()) }
         extra.append(SearchChatsTool(directory: skillLocations.appSupport.appendingPathComponent("conversations", isDirectory: true)))
         extra.append(ImportMemoryTool(memory: memory))
         extra.append(HarnessInfoTool(memory: memory, vault: vault, promptHistory: promptHistory,
@@ -2940,6 +3112,12 @@ public final class AppTransport {
 
         case .periscope(let arg):
             periscopeCommand(arg, vm: vm)
+
+        case .teach(let arg):
+            teachCommand(arg, vm: vm)
+
+        case .packs(let arg):
+            packsCommand(arg, vm: vm)
 
         case .goalResume:
             guard vm.goalCheckpoint != nil || vm.lastGoal != nil || Self.lastGoal(in: vm.entries) != nil else {
@@ -4100,7 +4278,9 @@ public final class AppTransport {
                             folders: vm.additionalFolders, agentMode: vm.isAgent,
                             agentSkills: config.agentSavesSkills, imageLimit: imageLimit(for: profile),
                             devices: deviceBlock(for: vm), integrations: config.configuredIntegrations,
-                            waitsOutUsageLimits: config.waitOutUsageLimits)
+                            waitsOutUsageLimits: config.waitOutUsageLimits,
+                            periscope: PeriscopeEngine.discover() != nil,
+                            knowledge: config.knowledgeRoots.map(\.path) + [config.knowledgeDefaultPack])
         if let previous = engineKeys[sessionID], previous.profile.model != profile.model {
             vm.note("The server is now serving `\(profile.model)` (was `\(previous.profile.model)`) — switched to it, \(window.formatted())-token window.")
         }
@@ -4127,7 +4307,7 @@ public final class AppTransport {
         let progress = RunProgress()
         let result: RunResult
         do {
-            let nudged = guardianContext(for: vm) + modelText + agentNudge(for: vm)
+            let nudged = guardianContext(for: vm) + knowledgeContext(for: vm, text: modelText) + modelText + agentNudge(for: vm)
             result = try await engine.run(messages: input, userText: nudged,
                                           userAttachments: attachments, progress: progress) { event in
                 guard let delay = events.push(event) else { return }
