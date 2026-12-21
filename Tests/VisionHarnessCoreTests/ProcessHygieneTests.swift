@@ -39,6 +39,53 @@ final class ProcessHygieneTests: XCTestCase {
         return condition()
     }
 
+    /// Runs `tool` with `arguments`, waits for it and gives its exit status.
+    @discardableResult
+    private func run(_ tool: String, _ arguments: [String]) -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return -1 }
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+
+    /// Whether a process whose command line contains `marker` is still running.
+    private func running(_ marker: String) -> Bool { run("/usr/bin/pgrep", ["-f", marker]) == 0 }
+
+    /// What still runs with `marker` in its command line (pid, parent, group, state, command), for a failure.
+    private func leftovers(_ marker: String) -> String {
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-axww", "-o", "pid=,ppid=,pgid=,stat=,command="]
+        let pipe = Pipe()
+        ps.standardOutput = pipe
+        ps.standardError = FileHandle.nullDevice
+        guard (try? ps.run()) != nil else { return "" }
+        let listing = pipe.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        return String(decoding: listing, as: UTF8.self).split(separator: "\n")
+            .filter { $0.contains(marker) }.joined(separator: "\n")
+    }
+
+    /// A marker for a test's processes, and a file the script touches once it is under way.
+    private func marked(_ name: String) -> (marker: String, ready: URL) {
+        let marker = "vision-\(name)-\(UUID().uuidString.prefix(8))"
+        return (marker, tmp.appendingPathComponent("\(marker).ready"))
+    }
+
+    private func waitUntilReady(_ ready: URL) async -> Bool {
+        await eventually { FileManager.default.fileExists(atPath: ready.path) }
+    }
+
+    /// Kills anything a failed test left behind, and its ready file.
+    private func cleanUp(_ marker: String, _ ready: URL) {
+        run("/usr/bin/pkill", ["-9", "-f", marker])
+        try? FileManager.default.removeItem(at: ready)
+    }
+
     // MARK: A program that exits by itself
 
     func testAProcessThatExitsByItselfClosesItsPtyAndStopsReading() async throws {
@@ -276,6 +323,27 @@ final class ProcessHygieneTests: XCTestCase {
         manager.stopAll(owner: "chat-a")
     }
 
+    /// The program dies of the stop's SIGTERM, but only after starting a child the signal never reached (as when
+    /// it lands while bash forks), and the child ignores SIGTERM and SIGHUP besides. Bash being gone must not
+    /// cancel the SIGKILL: it goes to bash's session, which the child is still in.
+    func testStopReachesWhatTheProgramStartedAsItWent() async throws {
+        let (marker, ready) = marked("late-bg")
+        defer { cleanUp(marker, ready) }
+        let manager = ProcessManager()
+        defer { manager.stopAll(owner: "chat-a") }
+        let script = """
+            trap 'trap "" TERM HUP; sh -c "sleep 30; : \(marker)" & exit 0' TERM HUP
+            touch '\(ready.path)'
+            while :; do sleep 1; done
+            """
+        let process = try XCTUnwrap(manager.start(command: script, cwd: tmp, owner: "chat-a"))
+        let started = await waitUntilReady(ready)
+        XCTAssertTrue(started, "the program started")
+        process.stop(kill: false)
+        let stopped = await eventually(6) { !self.running(marker) }
+        XCTAssertTrue(stopped, "what it started as it went is stopped too; left: \(leftovers(marker))")
+    }
+
     func testWaitingForOutputEndsPromptlyWhenTheTaskIsCancelled() async throws {
         let manager = ProcessManager()
         let chat = context(owner: "chat-a")
@@ -304,6 +372,25 @@ final class ProcessHygieneTests: XCTestCase {
         let read = await ProcessReadTool(manager: manager).execute(
             args: JSONString(#"{"id":"\#(id)","until":"READY-SET","timeout":10}"#), in: chat)
         XCTAssertTrue(read.output.contains("Matched \"READY-SET\""), read.output)
+    }
+
+    // MARK: One-shot commands: cancelling
+
+    /// A command that put part of itself in a process group of its own (job control here; GNU `timeout` does the
+    /// same) is still in the session its bash leads, and cancelling the command ends that part too: a kill sent to
+    /// bash's group alone left it running, holding the terminal.
+    func testCancellingACommandStopsEveryGroupInItsSession() async {
+        let (marker, ready) = marked("session")
+        defer { cleanUp(marker, ready) }
+        let command = "set -m; sh -c 'sleep 30; : \(marker)' & touch '\(ready.path)'; wait"
+        let dir = tmp
+        let call = Task { await PTY.runCommandReport(command, cwd: dir, timeout: 60) }
+        let started = await waitUntilReady(ready)
+        XCTAssertTrue(started, "the command started")
+        call.cancel()
+        _ = await call.value
+        let stopped = await eventually(6) { !self.running(marker) }
+        XCTAssertTrue(stopped, "every group in the command's session is stopped; left: \(leftovers(marker))")
     }
 
     // MARK: One-shot commands: when silence means a prompt
