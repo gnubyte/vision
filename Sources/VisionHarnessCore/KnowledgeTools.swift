@@ -203,9 +203,11 @@ public enum PeriscopeEngine {
         var bookTextDeclined: String?
     }
 
-    /// Calls that send the user's data to someone else: book pages read by a hosted (non-local) reader, and a LoRA
-    /// recipe's training data uploaded to a cloud training provider (POST /lora/cloud/submit). Nil when nothing leaves.
-    /// Periscope enforces its own consent too; this is the user's yes, so the model can't give it for them.
+    /// Calls that send the user's data to someone else: book pages read by a hosted (non-local) reader, text from
+    /// books the user owns going to a hosted model through any other call (`allow_hosted: true` on a score, a
+    /// benchmark, a LoRA eval: Periscope refuses those without it), and a LoRA recipe's training data uploaded to a
+    /// cloud training provider (POST /lora/cloud/submit). Nil when nothing leaves. Periscope enforces its own consent
+    /// too; this is the user's yes, so the model can't give it for them.
     static func sendsDataOffMachine(method: String, path: String, body: [String: Any]?) -> DataLeaving? {
         let route = routePath(path)
         if sendsBookPagesOut(method: method, path: route, body: body) {
@@ -213,7 +215,21 @@ public enum PeriscopeEngine {
                                question: "Periscope: \(route) — pages of your book will be sent to a hosted (non-local) reader model.",
                                declined: "Error: the user declined sending book pages to a hosted reader. Import with the local reader (leave allow_hosted out) instead.")
         }
-        guard method == "POST", route == "/lora/cloud/submit" else { return nil }
+        if method == "POST", route == "/lora/cloud/submit" { return cloudSubmission(body) }
+        if method == "POST", (body?["allow_hosted"] as? Bool) == true {
+            let hosts = urlHosts(in: body ?? [:])
+            let named = hosts.isEmpty ? "" : " (this call names \(hosts.joined(separator: ", ")))"
+            return DataLeaving(destination: hosts.isEmpty ? "a hosted model" : hosts.joined(separator: ", "),
+                               question: "Periscope: POST \(route) — allow_hosted: text from books you own (facts, test "
+                                   + "questions) may go to a model outside your machines\(named).",
+                               declined: "Error: the user declined sending text from their books to a hosted model. Leave "
+                                   + "allow_hosted out: use a model on their own machines, or leave the book packs out.")
+        }
+        return nil
+    }
+
+    /// What a cloud submission (POST /lora/cloud/submit) sends, to whom, and the questions to ask.
+    static func cloudSubmission(_ body: [String: Any]?) -> DataLeaving {
         let provider = cloudProvider(body)
         let destination = cloudDestination(provider, body: body)
         let consent = body?["consent"] as? [String: Any] ?? [:]
@@ -238,6 +254,26 @@ public enum PeriscopeEngine {
                 + "or training on their own machines."
         }
         return leaving
+    }
+
+    /// The hosts of the endpoints a body names (keys ending in "url", at the top level or one level down), for the
+    /// question about book text going to a hosted model.
+    static func urlHosts(in body: [String: Any]) -> [String] {
+        var values: [String] = []
+        for (key, value) in body.sorted(by: { $0.key < $1.key }) {
+            if key.lowercased().hasSuffix("url"), let text = value as? String { values.append(text) }
+            if let inner = value as? [String: Any] {
+                for (k, v) in inner.sorted(by: { $0.key < $1.key }) where k.lowercased().hasSuffix("url") {
+                    if let text = v as? String { values.append(text) }
+                }
+            }
+        }
+        var hosts: [String] = []
+        for text in values where !text.isEmpty {
+            let host = URLComponents(string: text)?.host ?? text
+            if !hosts.contains(host) { hosts.append(host) }
+        }
+        return hosts
     }
 
     /// The provider a cloud submission names ("" when it names none).
@@ -308,10 +344,10 @@ public struct PeriscopeTool: ToolExecutor {
         GET /fingerprint?path=… · GET /jobs/{id}
         Variants (the user's own version of a model file, rebuilt from packs): POST /variants/inspect {model_path} (can it be trained here, or retrieval only, and why) · POST /variants/plan {model_path, packs:[…]} · POST /variants/explain {plan} · POST /variants/build {name, model_path, packs, register} (job) · GET /variants · GET /variants/{slug} · POST /variants/{slug}/rebuild {model_path} (job: a newer base model)
         Godot as the judge: GET /godot · POST /godot/install (job) · GET /godot/tasks · POST /godot/check {code} · POST /packs/{pack}/godot/verify (job) · POST /packs/{pack}/godot/loop {task, n, generator:{base_url, model}} (job) · POST /packs/seed/godot-docs {version:"4.8-stable"} (job)
-        More Godot knowledge (all jobs): POST /packs/seed/godot-manual {version, pages} (the manual's best practices) · POST /packs/seed/godot-demos {version, demos:"curated"|"all"|[names], pack} (the official demo projects) · POST /packs/seed/game-feel {confirm, with_references} ("Game feel & 3Cs") · POST /packs/{pack}/godot/references {tasks} (the suite's reference answers as confirmed behaviours). Code checks: POST /godot/check {code, strict:"typed"|"all"} (adds Godot's warnings) · POST /godot/lint {code} (findings: line, rule, severity, message, hint)
+        More Godot knowledge (all jobs): POST /packs/seed/godot-manual {version, pages} (the manual's best practices) · POST /packs/seed/godot-demos {version, demos:"curated"|"all"|[names], pack} (the official demo projects) · POST /packs/seed/game-feel {confirm, with_references} ("Game feel & 3Cs") · POST /packs/{pack}/godot/references {tasks} (the suite's reference answers as confirmed behaviours) · POST /packs/{pack}/lint (lints every script in a pack) · GET /packs/game-feel/checklist?topic=camera&format=text (a game-feel review checklist). Code checks: POST /godot/check {code, strict:"typed"|"all"} (adds Godot's warnings) · POST /godot/lint {code} (findings: line, rule, severity, message, hint)
         Godot benchmark (how good is a model at Godot, and does context fix it?): POST /godot/bench {target_url, model, tasks, n, conditions:["closed","rules","retrieval","rules+retrieval"], packs, thinking} (job: a godot-bench/1 report) · GET /godot/bench (past reports) · GET /godot/bench/{id}
         Books the user owns: POST /packs/{pack}/import/book {paths:[…]} (job; EPUB, PDF or page photos; DRM-protected books are refused; read by a local model unless allow_hosted:true, which only the user can agree to)
-        Private LoRA (Qwen4 trained on the user's Spark, GLM-5.3-Flash on rented GPUs; benchmark first): POST /packs/training-export {packs, out, prefs} (job) · POST /lora/recipe {model:"qwen4"|"glm"|"auto", packs, out, base_gguf, base_hf, route} (job: a recipe folder to copy to the trainer) · GET /lora/recipes · GET /lora/recipes/{slug} · POST /lora/eval {url, model, adapter_url, adapter_model | toggle_lora:true, packs, godot, n} (job: base vs adapter, keep or not). Converting, fusing, merging and EXL3 run on the Spark (CLI only)
+        Private LoRA (Qwen4 trained on the user's Spark, GLM-5.3-Flash on rented GPUs; benchmark first): POST /packs/training-export {packs, out, prefs} (job) · POST /lora/recipe {model:"qwen4"|"glm"|"auto", packs, out, base_gguf, base_hf, route} (job: a recipe folder to copy to the trainer) · GET /lora/recipes · GET /lora/recipes/{slug} · POST /lora/eval {url, model, adapter_url, adapter_model | toggle_lora:true, packs, godot, n} (job: base vs adapter, keep or not; one model at a time: save_base_report:true, then against_report:"latest"). Converting, fusing, merging and EXL3 run on the Spark (CLI only). allow_hosted:true in any call sends text from the user's books to a model outside their machines: only they can agree (you'll be asked)
         Cloud training (uploads the recipe's data to a provider): GET /lora/cloud/providers · POST /lora/cloud/plan {recipe, provider, options} (uploads nothing; show its consent.text word for word) · POST /lora/cloud/submit {recipe, provider, options, consent} (the plan's consent block, same options; the user is asked here, and again for book text) · GET /lora/cloud/jobs · GET /lora/cloud/jobs/{id} · POST /lora/cloud/jobs/{id}/fetch (job; next_steps) · POST /lora/cloud/jobs/{id}/cancel · POST /lora/cloud/jobs/{id}/forget (deletes the uploads). Keys never go through this tool: /lora/cloud/login is refused; the user saves them in Periscope
         Jobs return {id, done:false}: pass wait (seconds) to wait for them here, or poll GET /jobs/{id}. The model-workshop skill walks through all of this.
         """,
@@ -335,9 +371,9 @@ public struct PeriscopeTool: ToolExecutor {
         // Keys are the user's to type into Periscope; refused whether or not Periscope is running.
         if let why = PeriscopeEngine.handlesSecrets(method: method, path: path, body: body) {
             return ToolResult(output: "Error: refused: \(why). API keys, tokens and passwords never go through this tool. "
-                              + "Ask the user to save the key in Periscope themselves (in a terminal, from Periscope's engine folder: "
-                              + "`python -m periscope.packs lora cloud login PROVIDER`, or the provider's environment variable such as "
-                              + "TOGETHER_API_KEY set before Periscope starts), then carry on with POST /lora/cloud/plan.")
+                              + "Ask the user to add the key in Periscope themselves (the Workshop: Private LoRA, Train in the cloud, "
+                              + "Add key…; or in a terminal, from Periscope's engine folder: `python -m periscope.packs lora cloud login PROVIDER`), "
+                              + "then carry on with POST /lora/cloud/plan.")
         }
         guard let engine = discover() else {
             return ToolResult(output: "Error: Periscope isn't running. Open the Periscope app (or run `python -m periscope` in its engine folder); it announces itself in ~/.periscope/engine.json.")

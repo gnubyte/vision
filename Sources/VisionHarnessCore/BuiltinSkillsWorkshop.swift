@@ -2163,8 +2163,10 @@ extension SkillBuiltin {
                uses frames, fixed lerp weights or Godot 3 APIs.
             3. Go through the checklist topic by topic, the 3Cs first, then juice,
                readability, physics, performance, levels and accessibility. Periscope prints
-               it with `game_feel.checklist()`; `reference.md` has the same items with the
-               numbers. An item marked `[Godot: task]` names the suite task that proves the
+               it (`python -m periscope.packs game-feel checklist --topic camera`, or GET
+               `/packs/game-feel/checklist?topic=camera&format=text` with the `periscope`
+               tool; leave the topic out for all of it); `reference.md` has the same items
+               with the numbers. An item marked `[Godot: task]` names the suite task that proves the
                pattern; that task won't grade this game's script (its numbers and scene
                differ), so compare the code with the pattern instead. Mark each item pass,
                fail, or needs a playtest, with the number found and the target.
@@ -2990,8 +2992,9 @@ extension SkillBuiltin {
             tested against stand-ins, **not yet run against the real services**: say so.
 
             1. GET `/lora/cloud/providers` shows which are set up. **Never ask for an API key
-               in chat and never send one**: the user saves it in Periscope themselves
-               (`python -m periscope.packs lora cloud login PROVIDER`). The tool refuses
+               in chat and never send one**: the user adds it in Periscope themselves (the
+               Workshop's Private LoRA panel, Train in the cloud, Add key…; or
+               `python -m periscope.packs lora cloud login PROVIDER`). The tool refuses
                `/lora/cloud/login`.
             2. POST `/lora/cloud/plan {recipe, provider, options}` uploads nothing. Show the
                user `consent.text` word for word, the notes and warnings, the cost estimate,
@@ -3021,8 +3024,10 @@ extension SkillBuiltin {
             - Book pages are read by a **local** reader model by default. Pass
               `allow_hosted: true` only if the user explicitly agreed to send that book's
               pages to the named hosted service in this conversation.
-            - The same for cloud training: book text goes to a provider only with
-              `private_data_ok: true`, set only after the user said yes to exactly that.
+            - The same for anything else that sends text from their books out: a score,
+              benchmark or `/lora/eval` against a model outside their machines needs
+              `allow_hosted: true`, and cloud training needs `private_data_ok: true`. Set
+              either only after the user said yes to exactly that (Vision asks them too).
 
             # Honest limits (say these plainly when they apply)
 

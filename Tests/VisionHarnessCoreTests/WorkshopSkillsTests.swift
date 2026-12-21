@@ -414,6 +414,16 @@ final class WorkshopSkillsTests: XCTestCase {
                                                            body: ["paths": ["/b.epub"], "allow_hosted": true])?.destination,
                        "a hosted reader model")
         XCTAssertNil(PeriscopeEngine.sendsDataOffMachine(method: "POST", path: "/packs/godot/import/book", body: ["paths": ["/b.epub"]]))
+
+        // So does book text going to a hosted model through any other call (allow_hosted: a LoRA eval, a benchmark).
+        let hosted = try XCTUnwrap(PeriscopeEngine.sendsDataOffMachine(method: "POST", path: "/lora/eval",
+                                                                       body: ["url": "https://api.example.com/v1", "allow_hosted": true]))
+        XCTAssertEqual(hosted.destination, "api.example.com")
+        XCTAssertTrue(hosted.question.contains("books you own"), hosted.question)
+        XCTAssertEqual(PeriscopeEngine.sendsDataOffMachine(method: "POST", path: "/godot/bench",
+                                                           body: ["target": ["base_url": "https://x.example/v1"], "allow_hosted": true])?.destination,
+                       "x.example")
+        XCTAssertNil(PeriscopeEngine.sendsDataOffMachine(method: "POST", path: "/lora/eval", body: ["url": "https://api.example.com/v1"]))
     }
 
     /// Answers the user's questions from a script and keeps them.
@@ -449,13 +459,13 @@ final class WorkshopSkillsTests: XCTestCase {
         let no = ScriptedAsker([false])
         let declined = await unreachable.execute(args: JSONString(submitArgs(privateData: true)), in: context(no)).output
         XCTAssertEqual(no.questions.count, 1, "a no to the upload ends it: the book question isn't asked")
-        XCTAssertTrue(no.questions[0].contains("gpu.example.com"), no.questions[0])
+        XCTAssertTrue(no.questions.first?.contains("gpu.example.com") ?? false, no.questions.first ?? "no question")
         XCTAssertTrue(declined.hasPrefix("Error: the user declined uploading"), declined)
 
         let notBooks = ScriptedAsker([true, false])
         let refused = await unreachable.execute(args: JSONString(submitArgs(privateData: true)), in: context(notBooks)).output
         XCTAssertEqual(notBooks.questions.count, 2)
-        XCTAssertTrue(notBooks.questions[1].contains("books you own"), notBooks.questions[1])
+        XCTAssertTrue(notBooks.questions.last?.contains("books you own") ?? false, notBooks.questions.last ?? "no question")
         XCTAssertTrue(refused.contains("not to sending text from books"), refused)
 
         let yes = ScriptedAsker([true, true])
