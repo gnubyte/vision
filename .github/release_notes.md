@@ -18,6 +18,56 @@ The Mac app is ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.25.0 — a picture of what a goal made, and chats that run until they're done
+
+**See the result**
+
+- **A finished goal offers a screenshot.** When a `/goal` or a queue task
+  leaves something you can see (a page, an app, a game, a chart, a picture),
+  the chat asks "Want to see the result?" above the message box. Click **Take
+  Screenshot** and the agent opens the finished work, captures it and shows it
+  in the chat. If a background agent makes the page only after the goal is
+  done, the offer comes then.
+- **Click the picture to enlarge it.** It opens in a popup, as large as the
+  picture and your screen allow, with **Copy** and **Save…**. The pictures
+  stay with the chat, at full size, after a relaunch.
+- **Your click covers looking at the screen for that one turn.** Commands and
+  the mouse follow the chat's permissions as always. The picture goes to the
+  chat's model.
+- **Turn it off** in **Settings ▸ General ▸ Offer a screenshot when a goal is
+  done**.
+
+**Chats run until they're done**
+
+- **No turn cap.** A chat used to pause after 100 steps. Now it works until it
+  is done, you press Stop, or an error ends it.
+- **Set a cap if you want one** in **Settings ▸ General ▸ Cap how long a turn
+  can run**, for example on a model you pay for by the token. It applies from
+  your next message. Goals and queue tasks aren't held to it.
+- **A chat that goes in circles stops.** The same failing call, or the same
+  look at the same files, ends the turn after 30 repeats with nothing new in
+  between (120 when the failure's numbers keep changing).
+- **Background agents don't leave a chat waiting.** Without a cap, a chat
+  carries on each time its agents finish, as long as they bring something new.
+  With a cap it does so three times in a row at most.
+- **It says when it stopped short.** If the model stops answering, or only
+  says what it would do next, the chat tells you instead of looking finished.
+
+**Fixes**
+
+- **Stop means stop.** After Stop, a chat no longer starts again when `/compact`
+  or a background agent's report comes along. It waits for you.
+- **Long chats keep your request.** Compacting carries what you asked word for
+  word (a very long request with its middle left out), also past "continue" and
+  "go ahead".
+- **Subagents that gave up say so.** One that stopped answering, or ran out of
+  room before writing its report, is no longer reported as finished. Files a
+  stopped subagent had already changed show up as changed.
+- **A goal that asks you something keeps its question mark**, and waits for your
+  answer when its background agents finish.
+- **Chats no longer open blank** when their messages arrive just as you switch
+  to them.
+
 ## What's new in 0.24.0 — teach your own models, a Model Workshop for Godot, and full access that never asks
 
 **Permissions**
