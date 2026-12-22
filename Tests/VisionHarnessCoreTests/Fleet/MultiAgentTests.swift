@@ -272,11 +272,14 @@ final class MultiAgentTests: XCTestCase {
     func testDelegateSaysWhatItsSubtasksChangedEachFileOnce() async {
         let client = ScriptedClient(turns: [.init(calls: [write("1", "a.css")]), .init(text: "one"),
                                             .init(calls: [write("2", "b.css"), write("3", "a.css")]), .init(text: "two")])
-        let result = await DelegateTool().execute(args: #"{"tasks":[{"prompt":"1"},{"prompt":"2"}],"max_parallel":1}"#,
-                                                  in: context(client))
+        let soFar = FilesSoFar()
+        var ctx = context(client)
+        ctx.filesSoFar = soFar
+        let result = await DelegateTool().execute(args: #"{"tasks":[{"prompt":"1"},{"prompt":"2"}],"max_parallel":1}"#, in: ctx)
         XCTAssertTrue(result.output.hasPrefix("Delegated 2 tasks: 2 finished"), result.output)
         XCTAssertEqual(result.files.map(\.url.lastPathComponent), ["a.css", "b.css"])
         XCTAssertEqual(result.files.map(\.kind), [.created, .created])
+        XCTAssertEqual(soFar.all, result.files, "noted as they were made, for a caller that stops waiting")
     }
 
     func testDelegateStoppedMidwayStillSaysWhatWasChanged() async throws {
@@ -356,10 +359,14 @@ final class MultiAgentTests: XCTestCase {
         let pool = BackgroundAgents()
         let launch: JSONString = #"{"description":"bg","prompt":"p","run_in_background":true}"#
         let finishes = ScriptedClient(turns: [.init(calls: [echo]), .init(text: "done")])
-        _ = await AgentTool().execute(args: launch, in: context(finishes, registry: ToolRegistry(tools: [EchoTool()]), background: pool))
+        let soFar = FilesSoFar()
+        var ctx = context(finishes, registry: ToolRegistry(tools: [EchoTool()]), background: pool)
+        ctx.filesSoFar = soFar
+        _ = await AgentTool().execute(args: launch, in: ctx)
         let finished = await pool.wait("bg-1", timeout: 5)
         XCTAssertEqual(finished?.status, .done)
         XCTAssertEqual(finished?.files.map(\.url.lastPathComponent), ["out.txt"])
+        XCTAssertEqual(soFar.all, [], "not the call's, which had returned long before")
 
         let waiting = FleetWaitingTool()
         let waits = ScriptedClient(turns: [.init(calls: [echo]),

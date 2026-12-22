@@ -81,11 +81,12 @@ public struct AgentTool: ToolExecutor {
             }
         }
 
-        let trace = AttemptTrace()
+        let trace = AttemptTrace(passingOnTo: context.filesSoFar)
         do {
             let outcome = try await Self.runCore(prompt: prompt, description: desc, definition: definition,
                                                  background: false, sensitive: sensitive, context: context, trace: trace)
-            return ToolResult(output: Self.present(description: desc, outcome: outcome), files: outcome.files)
+            return ToolResult(output: Self.present(description: desc, outcome: outcome), files: outcome.files,
+                              failed: !outcome.ok)
         } catch {
             // Stopped, but what it had changed by then stays changed.
             return ToolResult(output: "Error: cancelled by user.", files: trace.files)
@@ -221,11 +222,19 @@ public struct AgentTool: ToolExecutor {
         private let lock = NSLock()
         private var changed = false
         private var changes = MergedFileChanges()
+        /// Told of every change as it is made: the caller may stop waiting before there is an outcome. Not for a
+        /// subagent in the background, which outlives the call that started it.
+        private let caller: FilesSoFar?
+        init(passingOnTo caller: FilesSoFar? = nil) { self.caller = caller }
         var mutated: Bool { lock.withLock { changed } }
         func noteMutation() { lock.withLock { changed = true } }
         /// The files changed so far, each once.
         var files: [FileChange] { lock.withLock { changes.all } }
-        func note(_ files: [FileChange]) { lock.withLock { changes.add(files) } }
+        func note(_ files: [FileChange]) {
+            guard !files.isEmpty else { return }
+            lock.withLock { changes.add(files) }
+            caller?.note(files)
+        }
     }
 
     /// The files a finished call changed: the ones the tool reported, and for a shell command the ones its text
@@ -362,7 +371,20 @@ public struct AgentTool: ToolExecutor {
         })
         if result.stalled { return (false, result.lastReplyText) }
         let text = result.finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? result.lastReplyText : result.finalText
-        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // Asked to go on and it didn't: whoever gave it the task must not take this for the finished work.
+        switch result.unfinished {
+        case .silent?, .unreadableToolCall?:
+            return (false, "It stopped answering before it was done. Its tool work (if any) has already been applied in the workspace."
+                + (blank ? "" : " The last it said:\n" + text))
+        case .cutOff? where !blank:
+            return (true, text + "\n\n[The report was cut off here by the output-token limit.]")
+        case .announced?:
+            return (true, text + "\n\n[It ended here, without doing what it says last.]")
+        case .cutOff?, nil:
+            break
+        }
+        return blank
             ? (true, "Subagent completed without a final report. Its tool work (if any) has already been applied in the workspace.")
             : (true, text)
     }
@@ -412,6 +434,14 @@ struct MergedFileChanges {
         case (.modified, _): .modified
         }
     }
+}
+
+/// The files a call that is still running has changed so far, each once (`ToolContext.filesSoFar`).
+final class FilesSoFar: @unchecked Sendable {
+    private let lock = NSLock()
+    private var changes = MergedFileChanges()
+    var all: [FileChange] { lock.withLock { changes.all } }
+    func note(_ files: [FileChange]) { lock.withLock { changes.add(files) } }
 }
 
 /// How a subagent's run ended.

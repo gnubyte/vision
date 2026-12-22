@@ -254,6 +254,34 @@ final class GoalScreenshotHostTests: XCTestCase {
         XCTAssertEqual(vm.screenshotOffer?.reason, .files(["style.css"]))
     }
 
+    func testAQueueTaskAnsweredAndResumedOffersWhatItDidBefore() async throws {
+        transport.adoptProject(project)
+        config.preset = PermissionPreset.fullAccess.rawValue
+        // There before the task, which only looks at it.
+        let old = project.appendingPathComponent("old.png")
+        try png().write(to: old)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3_600)], ofItemAtPath: old.path)
+        FakeModelServer.reset { seen, _ in
+            switch seen.messages.filter({ $0["role"] == "tool" }).count {
+            case 0: return .toolCall("write_file", #"{"file_path":"style.css","content":"a {}"}"#)
+            case 1:
+                if seen.lastUser.hasPrefix("[Resuming]") { return .toolCall("view_image", #"{"file_path":"old.png"}"#) }
+                return .text(seen.lastUser == "Blue." ? "Thanks." : "GOAL_BLOCKED: which colour?")
+            default: return .text("Made it.\nGOAL_COMPLETE")
+            }
+        }
+        let task = transport.queueAdd("Tidy the notes")
+        transport.startQueue()
+        try await waitUntil("the question") { !transport.queueRunning && transport.queue.task(task.id)?.status == .blocked }
+        let vm = try XCTUnwrap(transport.sessions.first { $0.id == transport.queue.task(task.id)?.sessionID })
+        transport.send("Blue.", sessionID: vm.id)
+        try await waitUntil("the reply") { !vm.running && vm.entries.contains { $0.message?.text == "Thanks." } }
+        XCTAssertNil(vm.screenshotOffer, "not finished yet")
+        transport.resumeTask(task.id)
+        try await waitUntil("the offer") { !transport.queueRunning && vm.screenshotOffer != nil }
+        XCTAssertEqual(vm.screenshotOffer?.reason, .files(["style.css"]))
+    }
+
     func testAQueueTaskPickedBackUpDoesNotCountEverythingInItsFolder() async throws {
         try png().write(to: project.appendingPathComponent("old.png"))
         let vm = transport.newSession(cwd: project.path)
@@ -274,7 +302,7 @@ final class GoalScreenshotHostTests: XCTestCase {
         config.preset = PermissionPreset.fullAccess.rawValue
         FakeModelServer.reset { seen, _ in
             if seen.messages.first?["content"]?.hasPrefix("You are a focused subagent") == true {
-                return .slow(0.6, "Three places.")
+                return .slow(1, "Three places.")
             }
             if seen.lastUser.contains("Your background agents finished") { return .text("Noted the three places.") }
             switch seen.messages.filter({ $0["role"] == "tool" }).count {
@@ -305,6 +333,69 @@ final class GoalScreenshotHostTests: XCTestCase {
         transport.offerGoalScreenshot(vm, goal: "say hello on the front page", since: began, generation: goalRun)
         try await settle()
         XCTAssertNil(vm.screenshotOffer)
+    }
+
+    func testAMessageSentWhileTheChatCarriesOnByItselfDropsTheOffer() async throws {
+        config.preset = PermissionPreset.fullAccess.rawValue
+        FakeModelServer.reset { seen, _ in
+            if seen.messages.first?["content"]?.hasPrefix("You are a focused subagent") == true {
+                return .slow(1, "Three places.")
+            }
+            if seen.allUserText.contains("now the footer") { return .text("The footer too.") }
+            if seen.lastUser.contains("Your background agents finished") { return .slow(2, "Noted the three places.") }
+            switch seen.messages.filter({ $0["role"] == "tool" }).count {
+            case 0: return .toolCall("write_file", #"{"file_path":"index.html","content":"hello"}"#)
+            case 1: return .toolCall("agent", #"{"description":"look","prompt":"Look around","run_in_background":true}"#)
+            default: return .text("Made it.\nGOAL_COMPLETE")
+            }
+        }
+        let began = Date()
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("/goal say hello on the front page", sessionID: vm.id)
+        try await waitUntil("the chat to carry on") {
+            vm.running && vm.screenshotOffer != nil && vm.entries.contains {
+                $0.message?.role == .user && $0.message?.text.hasPrefix("🤖 Background agents finished") == true
+            }
+        }
+        let goalRun = vm.runGeneration - 1
+        XCTAssertTrue(transport.steer("thanks, now the footer", sessionID: vm.id))
+        XCTAssertNil(vm.screenshotOffer)
+        try await waitUntil("the reply") { !vm.running && vm.entries.contains { $0.message?.text == "The footer too." } }
+        XCTAssertNil(vm.screenshotOffer)
+        // Nor when it is worked out only now.
+        transport.offerGoalScreenshot(vm, goal: "say hello on the front page", since: began, generation: goalRun)
+        try await settle()
+        XCTAssertNil(vm.screenshotOffer)
+    }
+
+    func testCompactingKeepsTheOffer() async throws {
+        let vm = transport.newSession(cwd: project.path)
+        try await finishGoal("say hello on the front page", writing: "index.html", in: vm)
+        try await waitUntil("the offer") { vm.screenshotOffer != nil }
+        FakeModelServer.reset { _, _ in .text("The front page says hello.") }
+        transport.send("/compact", sessionID: vm.id)
+        try await waitUntil("the summary") { !vm.running && notes(vm).contains("Compacted ") }
+        XCTAssertEqual(vm.screenshotOffer?.reason, .files(["index.html"]))
+    }
+
+    func testForceStopDropsALateOffer() async throws {
+        FakeModelServer.reset { seen, _ in
+            seen.messages.last?["role"] == "tool" ? .slow(10, "too late")
+                : .toolCall("write_file", #"{"file_path":"index.html","content":"hello"}"#)
+        }
+        let began = Date()
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("/goal say hello on the front page", sessionID: vm.id)
+        try await waitUntil("the page") { FakeModelServer.seen.count >= 2 && !vm.fileEdits.isEmpty }
+        let letGo = vm.runGeneration
+        transport.forceStopSession(vm.id)
+        XCTAssertFalse(vm.running)
+        transport.offerGoalScreenshot(vm, goal: "say hello on the front page", since: began, generation: letGo)
+        try await settle()
+        XCTAssertNil(vm.screenshotOffer)
+        // (Only because of the run it is for: the page itself is something to offer.)
+        transport.offerGoalScreenshot(vm, goal: "say hello on the front page", since: began, generation: vm.runGeneration)
+        try await waitUntil("the offer") { vm.screenshotOffer != nil }
     }
 
     // MARK: Taking it
@@ -410,10 +501,19 @@ final class GoalScreenshotHostTests: XCTestCase {
         XCTAssertEqual(GoalScreenshot.keep(run.captures).map(\.name), ["2.png", "7.png"])
         capture("d", 4, 5)
         XCTAssertEqual(GoalScreenshot.keep(run.captures).map(\.name), ["2.png", "7.png", "4.png", "5.png"])
+        // Which page going back leads to isn't known: it is another one each time.
+        tool("n4", "browser_navigate", "back")
+        capture("e", 8)
+        tool("n5", "browser_navigate", "back")
+        capture("f", 9)
+        XCTAssertEqual(GoalScreenshot.keep(run.captures).map(\.name), ["4.png", "5.png", "8.png", "9.png"])
+        tool("n6", "browser_navigate", "reload")
+        capture("g", 10)
+        XCTAssertEqual(GoalScreenshot.keep(run.captures).map(\.name), ["4.png", "5.png", "8.png", "10.png"])
         // Another run's captures aren't its.
         vm.runGeneration &+= 1
-        capture("e", 6)
-        XCTAssertEqual(run.captures.count, 4)
+        capture("h", 6)
+        XCTAssertEqual(run.captures.count, 6)
         transport.shotRuns[vm.id] = nil
     }
 

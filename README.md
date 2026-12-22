@@ -470,9 +470,10 @@ see on the screen. The separate look at a picture and several of the rules below
   it, as a `/goal` does. **Settings ▸ General ▸ Cap how long a turn can run** sets one if you want it (worth
   having on a model you pay for by the token); the chat then pauses there, and "continue" carries on. A `/goal`
   or a queue task isn't held to it: it works in rounds of up to 100 steps, saving its progress after each, and goes
-  on by itself. A chat waiting for its background agents picks the work up again each time they finish (with a cap
-  set, three times at most, and not while it is paused). A run that only repeats itself, the same failing call or
-  the same look at the same files, is told so from the third time and stopped after 30 repeats; a goal that does it
+  on by itself. A chat waiting for its background agents picks the work up again each time they finish: three times
+  in a row at most when a cap is set or when they bring nothing new, and not while it is paused. A run that only
+  repeats itself, the same failing call or the same look at the same files, is told so from the third time and
+  stopped after 30 repeats (120 when the failure's numbers keep changing, which may be a wait); a goal that does it
   three rounds in a row pauses for you. Subagents keep their own limits (30 steps, or what their agent file says).
 - **Compaction keeps verified apart from claimed.** The summary marks each result as confirmed by a tool or
   only attempted, and says plainly when the task is still in progress, so a model doesn't come back from a

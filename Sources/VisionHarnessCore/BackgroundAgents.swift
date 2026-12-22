@@ -145,6 +145,9 @@ public final class BackgroundAgents: @unchecked Sendable {
         }
     }
 
+    /// The same jobs, without marking them seen.
+    public var waitingToReport: [Job] { lock.withLock { unreported.compactMap { jobs[$0] } } }
+
     /// Jobs that were taken for the main agent but never reached it (the request failed before the model
     /// saw them): announce them again with the next message. A stopped job is never announced, and a job
     /// is never queued twice.

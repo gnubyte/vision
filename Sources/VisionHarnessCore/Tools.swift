@@ -54,6 +54,9 @@ public struct ToolContext: Sendable {
     /// The chat whose background processes (`process_start` and friends) this run sees and owns: the root chat's
     /// id, which subagents inherit. Nil = processes that belong to no chat.
     public let processOwner: String?
+    /// Where a tool that works for a long time (a subagent) notes the files it changes as it goes, for the engine to
+    /// read when it stops waiting for the call. Set for each call; nil = nobody asks.
+    var filesSoFar: FilesSoFar?
 
     public init(workspace: URL, policy: PermissionPolicy,
                 client: any LLMClient, registry: ToolRegistry, depth: Int = 0,

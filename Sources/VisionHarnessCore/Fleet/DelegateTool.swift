@@ -85,7 +85,7 @@ public struct DelegateTool: ToolExecutor {
         }
 
         let parallel = min(max(JSONArgs.int(args, "max_parallel", default: Self.defaultParallel), 1), Self.maxTasks)
-        let traces = tasks.map { _ in AgentTool.AttemptTrace() }
+        let traces = tasks.map { _ in AgentTool.AttemptTrace(passingOnTo: context.filesSoFar) }
         let outcomes: [SubagentOutcome]
         do {
             outcomes = try await Self.runAll(tasks, traces: traces, parallel: parallel, context: context)

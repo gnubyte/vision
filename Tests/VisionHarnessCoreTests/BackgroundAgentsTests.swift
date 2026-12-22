@@ -206,6 +206,21 @@ final class BackgroundAgentsTests: XCTestCase {
         XCTAssertFalse(pool.hasUnreported)
     }
 
+    func testTheWaitingReportsCanBeLookedAtWithoutTakingThem() async {
+        let pool = BackgroundAgents()
+        guard case .success(let done) = pool.launch(description: "done", work: { (true, "report") }),
+              case .success(let long) = pool.launch(description: "long", work: {
+                  while !Task.isCancelled { try? await Task.sleep(nanoseconds: 10_000_000) }
+                  return (true, "")
+              }) else { return XCTFail("launch failed") }
+        _ = await pool.wait(done.id, timeout: 5)
+        for _ in 0..<2 { XCTAssertEqual(pool.waitingToReport.compactMap(\.report), ["report"], "only the finished one") }
+        XCTAssertEqual(pool.takeUnreported().map(\.id), [done.id], "still there to be taken")
+        XCTAssertTrue(pool.waitingToReport.isEmpty)
+        pool.stop(long.id)
+        XCTAssertTrue(pool.waitingToReport.isEmpty, "a stopped job is never announced")
+    }
+
     func testARunningJobIsNotRequeued() async {
         let pool = BackgroundAgents()
         guard case .success(let running) = pool.launch(description: "long", work: {

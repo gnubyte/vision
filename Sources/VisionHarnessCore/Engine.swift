@@ -397,6 +397,19 @@ public struct Engine: Sendable {
         func estimatedUse() -> Int {
             Int(Double(TokenEstimate.request(systemPrompt: systemPrompt, messages: messages)) * estimateScale)
         }
+        // Gives the model the reports of the background agents that have finished. One that failed is a failure like any
+        // other call's: a model that starts it again each time is going in circles.
+        func handOverReports() -> [BackgroundAgents.Job] {
+            let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents)
+            guard !reports.isEmpty else { return [] }
+            progress?.noteReports(reports)
+            progress?.update(messages)
+            for job in reports where job.status == .failed {
+                circles.note(ToolCall(id: job.id, name: AgentTool.name, arguments: JSONString(job.description)),
+                             output: job.report ?? "", failed: true)
+            }
+            return reports
+        }
         // Whether a compaction made room: the transcript is back under the trigger, or it fits the window and
         // the compaction freed a tenth of it. The second matters on a small window whose system prompt and tool
         // list alone sit near the trigger: there no compaction gets under it, yet each one still buys steps.
@@ -606,17 +619,16 @@ public struct Engine: Sendable {
             // A goal's verdict is already in: the blank after it is the end. Asking about it would only put another
             // reply over the verdict and send the goal round again.
             let concluded = blank && calls.isEmpty && GoalProtocol.status(of: lastReplyText) != .working
+            // Nothing came back in the middle of the work. (One that ran into the output limit before it wrote a word
+            // is told that instead, below.)
+            let wentSilent = calls.isEmpty && blank && ranTools && !concluded
+                && !FollowThrough.hitOutputLimit(finishReason) && Self.wasMidWork(messages)
 
-            // Nothing came back, in the middle of the work: ask again (the blank itself is left out of the transcript —
-            // some servers refuse an empty assistant turn). One that ran into the output limit before it wrote a word
-            // is told that instead, below.
-            if calls.isEmpty, blank, ranTools, !concluded, emptyRepliesInARow < FollowThrough.maxInARow,
-               !FollowThrough.hitOutputLimit(finishReason), Self.wasMidWork(messages) {
+            // Ask again (the blank itself is left out of the transcript — some servers refuse an empty assistant turn).
+            if wentSilent, emptyRepliesInARow < FollowThrough.maxInARow {
                 emptyRepliesInARow += 1
-                messages.append(LLMMessage(
-                    role: .user,
-                    content: "[Automatic message, not from the user: your last reply was empty. If the work is done, say in a sentence or two what you did and what the result is. If it isn't, carry on with the next step.]",
-                    imageSource: "empty reply"))
+                messages.append(LLMMessage(role: .user, content: FollowThrough.nudge(for: .silent),
+                                           imageSource: "empty reply"))
                 progress?.update(messages)
                 continue
             }
@@ -666,20 +678,21 @@ public struct Engine: Sendable {
                 if steering?.hasWaiting == true, iteration + 1 < stepLimit { continue }
                 // A background agent finished while this reply was being written: its report goes to the model now,
                 // or nothing would wake the chat again. (Not on the last step the budget allows either: taking a
-                // report marks it as seen, and no reply would follow.)
-                if iteration + 1 < stepLimit, backgroundAgents?.hasUnreported == true {
+                // report marks it as seen, and no reply would follow. Nor over a goal's verdict: the reply to the
+                // report would take its place and send the goal round again. The report waits for what comes next.)
+                if iteration + 1 < stepLimit, backgroundAgents?.hasUnreported == true,
+                   GoalProtocol.status(of: lastReplyText) == .working {
                     if blank, messages.last?.role == .assistant { messages.removeLast() }
-                    let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents)
-                    if !reports.isEmpty {
-                        progress?.noteReports(reports)
-                        progress?.update(messages)
-                        continue
-                    }
+                    if !handOverReports().isEmpty { continue }
                 }
+                let unfinished: FollowThrough.Gap? = wentSilent ? .silent : gap
+                // (The chat can go on from here, and some servers refuse an empty assistant turn: see above.)
+                if blank, unfinished != nil, messages.last?.role == .assistant { messages.removeLast() }
                 sink(.finished(usage: usage))
                 return RunResult(messages: messages, usage: usage, deniedCount: denied,
                                  finalText: finalText, lastPromptTokens: lastPromptTokens,
-                                 lastReplyText: lastReplyText, generation: meter.stats(), unfinished: gap)
+                                 lastReplyText: lastReplyText, generation: meter.stats(),
+                                 unfinished: unfinished)
             }
 
             // -- Tool turns --
@@ -716,7 +729,10 @@ public struct Engine: Sendable {
                 if !result.files.isEmpty {
                     sink(.filesChanged(result.files))
                 }
-                circles.note(call, output: resultOutput, failed: result.failed || resultOutput.hasPrefix("Error:"))
+                let failed = result.failed || resultOutput.hasPrefix("Error:")
+                // (The same subagent started once more is nothing new, though it has another number.)
+                circles.note(call, output: call.name == AgentTool.name ? resultOutput.filter { !$0.isNumber } : resultOutput,
+                             failed: failed)
                 if circles.sameFailureInARow >= 3 {
                     // (A command run again until something is up fails the same way each time, too.)
                     let waiting = call.name == RunShellCommandTool.name
@@ -755,8 +771,9 @@ public struct Engine: Sendable {
                     for await (index, result) in group { ordered[index] = result }
                     return ordered.map { $0 ?? ToolResult(output: "Error: tool produced no result.") }
                 }
-                if Task.isCancelled { throw CancellationError() }
+                // (Also when the user pressed Stop: what the subagents had changed by then stays changed.)
                 for (call, result) in zip(calls, results) { record(call, result) }
+                if Task.isCancelled { throw CancellationError() }
             }
 
             for call in calls where !sideBySide {
@@ -835,14 +852,11 @@ public struct Engine: Sendable {
                     imageSource: names))
                 progress?.update(messages)
             }
-            let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents)
-            if !reports.isEmpty {
-                progress?.noteReports(reports)
-                progress?.update(messages)
-            }
+            let reports = handOverReports()
             // The same results over and over with nothing new in between: with no step cap, this is what ends a run
-            // that will never finish. (Not over something the user or a background agent has just said.)
-            if circles.isStuck, reports.isEmpty, steering?.hasWaiting != true {
+            // that will never finish. (Not over something the user or a background agent has just said, unless that is
+            // only that it failed.)
+            if circles.isStuck, reports.allSatisfy({ $0.status == .failed }), steering?.hasWaiting != true {
                 sink(.finished(usage: usage))
                 return RunResult(messages: messages, usage: usage, deniedCount: denied,
                                  finalText: finalText, lastPromptTokens: lastPromptTokens,
@@ -1165,9 +1179,16 @@ public struct Engine: Sendable {
                                     args: JSONString,
                                     context: ToolContext,
                                     timeout: TimeInterval) async -> ToolResult {
-        await ToolWatchdog.run(timeout: timeout) {
-            await executor.execute(args: args, in: context)
+        // A call that is given up on doesn't return its files any more, but it has left them here.
+        let changed = FilesSoFar()
+        var context = context
+        context.filesSoFar = changed
+        let watched = context
+        var result = await ToolWatchdog.run(timeout: timeout) {
+            await executor.execute(args: args, in: watched)
         }
+        if result.files.isEmpty { result.files = changed.all }
+        return result
     }
 
     public static func preview(of call: ToolCall) -> String {
@@ -1184,7 +1205,8 @@ public struct Engine: Sendable {
         case "todo_write": return "update task list"
         // What it is a picture of, not what the agent wants to know about it.
         case "screenshot", "screen_watch":
-            return JSONArgs.string(call.arguments, "window") ?? JSONArgs.string(call.arguments, "area") ?? call.name
+            return ["window", "area"].compactMap { JSONArgs.string(call.arguments, $0) }
+                .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? call.name
         case "use_skill": return JSONArgs.string(call.arguments, "name") ?? call.name
         case "delegate":
             guard let tasks = JSONArgs.dictionary(call.arguments)["tasks"] as? [Any] else { return "parallel tasks" }

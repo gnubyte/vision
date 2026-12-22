@@ -121,11 +121,11 @@ final class FollowThroughEngineTests: XCTestCase {
 
     func testACommandThatKeepsFailingIsToldSoAndThenStopped() async throws {
         let make = ToolCall(id: "b", name: RunShellCommandTool.name, arguments: #"{"command":"make"}"#)
-        let result = try await run(Script(Array(repeating: Script.Turn(calls: [make]), count: 100)),
+        let result = try await run(Script(Array(repeating: Script.Turn(calls: [make]), count: 2 * CircleWatch.movingLimit)),
                                    iterations: nil, tools: [FailingCommand()])
         XCTAssertTrue(result.stalled, "an exit code is a failure, though the output doesn't start with Error:")
         let outputs = toolOutputs(result)
-        XCTAssertEqual(outputs.count, CircleWatch.limit + 1)
+        XCTAssertEqual(outputs.count, CircleWatch.movingLimit + 1, "its numbers change, so it gets longer")
         XCTAssertFalse(outputs[1].contains("times in a row"))
         XCTAssertTrue(outputs[2].contains("has now failed 3 times in a row"), outputs[2])
         XCTAssertTrue(outputs[2].contains("one command that loops until it's ready"), outputs[2])
@@ -183,7 +183,16 @@ final class FollowThroughEngineTests: XCTestCase {
         var watch = CircleWatch()
         let test = ToolCall(id: "1", name: "run_shell_command", arguments: #"{"command":"make test"}"#)
         for run in 0...CircleWatch.limit { watch.note(test, output: "failed in \(run).21s", failed: true) }
-        XCTAssertEqual(watch.sameFailureInARow, CircleWatch.limit + 1)
+        XCTAssertEqual(watch.sameFailureInARow, CircleWatch.limit + 1, "told that it is the same failure")
+        XCTAssertFalse(watch.isStuck, "but it may be a wait that is getting somewhere")
+        for run in CircleWatch.limit + 1...CircleWatch.movingLimit {
+            XCTAssertFalse(watch.isStuck, "\(run)")
+            watch.note(test, output: "failed in \(run).21s", failed: true)
+        }
+        XCTAssertTrue(watch.isStuck, "not for ever, though")
+        // The same to the letter is no wait.
+        watch.startOver()
+        for _ in 0...CircleWatch.limit { watch.note(test, output: "failed in 3.21s", failed: true) }
         XCTAssertTrue(watch.isStuck)
         watch.startOver()
         for line in 0...CircleWatch.limit {
@@ -290,12 +299,30 @@ final class FollowThroughEngineTests: XCTestCase {
         XCTAssertEqual(blankNotes(result), 3)
     }
 
+    func testAModelThatStaysBlankInTheMiddleOfTheWorkStoppedShort() async throws {
+        let blanks: [Script.Turn] = Array(repeating: .init(text: ""), count: FollowThrough.maxInARow + 1)
+        // After a step it said nothing about, and after one that announced the next.
+        for opening in ["", "Let me echo it."] {
+            let result = try await run(Script([.init(text: opening, calls: [echo])] + blanks))
+            XCTAssertEqual(blankNotes(result), FollowThrough.maxInARow)
+            XCTAssertEqual(result.unfinished, .silent, "the caller can say it stopped short")
+            XCTAssertFalse(result.hitIterationLimit)
+            XCTAssertEqual(result.messages.last?.role, .user, "some servers refuse an empty assistant turn")
+        }
+        // What it wrote beside its last call was the answer.
+        let concluded = try await run(Script([.init(text: "The echo works.", calls: [echo])] + blanks))
+        XCTAssertEqual(blankNotes(concluded), 0)
+        XCTAssertEqual(concluded.lastReplyText, "The echo works.")
+        XCTAssertNil(concluded.unfinished)
+    }
+
     func testABlankReplyAfterAGoalsVerdictEndsTheRun() async throws {
         var turns: [Script.Turn] = [.init(text: "All done.\nGOAL_COMPLETE", calls: [echo])]
         turns += work(1)
         turns.append(.init(text: ""))
         let result = try await run(Script(turns))
         XCTAssertEqual(blankNotes(result), 0, "asking again would put another reply over the verdict")
+        XCTAssertNil(result.unfinished)
         XCTAssertEqual(GoalProtocol.status(of: result.lastReplyText), .complete)
     }
 
@@ -373,6 +400,25 @@ final class FollowThroughEngineTests: XCTestCase {
         XCTAssertFalse(pool.hasUnreported)
     }
 
+    func testAnAgentThatFailsEachTimeItIsStartedIsACircle() async throws {
+        // It can't run at all (its data may only go to a private server, and there is none), and each start and each
+        // report has another number.
+        let start = ToolCall(id: "a", name: AgentTool.name,
+                             arguments: #"{"description":"audit","prompt":"p","run_in_background":true,"sensitive":true}"#)
+        let pool = BackgroundAgents()
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+        for calls in [[start], [ToolCall(id: "f", name: AgentTool.name, arguments: #"{"description":"audit","prompt":"p","sensitive":true}"#)]] {
+            let script = Script(Array(repeating: Script.Turn(calls: calls), count: 1_000))
+            let engine = Engine(client: script, registry: ToolRegistry(tools: [AgentTool()]), systemPrompt: "system",
+                                config: .init(maxIterations: nil, toolTimeout: 5, model: "m"), workspace: root,
+                                policy: PermissionPolicy(preset: .workspaceWrite, workspaceRoot: root),
+                                permissionGate: { _, _, _ in true }, backgroundAgents: pool)
+            let result = try await engine.run(messages: [], userText: "go") { _ in }
+            XCTAssertTrue(result.stalled)
+            XCTAssertLessThan(script.requests.count, 1_000)
+        }
+    }
+
     func testAReportNeverStacksOnABlankReply() async throws {
         let (result, _, _) = try await runWithAReport(Script([.init(text: ""), .init(text: "Noted.")]), iterations: nil)
         XCTAssertEqual(result.messages.map(\.role), [.user, .assistant])
@@ -386,6 +432,20 @@ final class FollowThroughEngineTests: XCTestCase {
         XCTAssertEqual(result.finalText, "The audit is running.")
         XCTAssertEqual(taken, [])
         XCTAssertTrue(pool.hasUnreported, "taking it would have lost it: no reply was left to read it")
+    }
+
+    func testAReportThatComesInWithAGoalsVerdictWaitsInThePool() async throws {
+        let verdicts: [(reply: String, status: GoalProtocol.Status)] = [
+            ("All done.\nGOAL_COMPLETE", .complete), ("GOAL_BLOCKED: the password", .blocked("the password")),
+        ]
+        for verdict in verdicts {
+            let script = Script([.init(text: verdict.reply), .init(text: "Noted the 3 flaky tests.")])
+            let (result, pool, taken) = try await runWithAReport(script, iterations: nil)
+            XCTAssertEqual(script.requests.count, 1)
+            XCTAssertEqual(GoalProtocol.status(of: result.lastReplyText), verdict.status, "no other reply took its place")
+            XCTAssertEqual(taken, [])
+            XCTAssertEqual(pool.waitingToReport.map(\.id), ["bg-1"], "for whatever comes after the goal")
+        }
     }
 
     // MARK: Cut off, and calls that couldn't be read

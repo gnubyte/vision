@@ -166,6 +166,10 @@ public enum VisualWork {
     /// folders of dependencies and build products are left out, and the look around is bounded (`walkEntries`,
     /// `walkSeconds`): it is only for an offer. Reads the disk, so not for the main thread.
     public static func made(since start: Date, in root: URL, limit: Int = 50) -> [String] {
+        made(since: start, in: root, limit: limit, entries: walkEntries)
+    }
+
+    static func made(since start: Date, in root: URL, limit: Int = 50, entries: Int) -> [String] {
         let base = root.standardizedFileURL.path
         // A link to a folder isn't walked into, so the walk starts from the folder itself.
         let folder = root.resolvingSymlinksInPath()
@@ -179,7 +183,7 @@ public enum VisualWork {
         var seen = 0
         while let url = walker.nextObject() as? URL {
             seen += 1
-            if seen > walkEntries || Date() > deadline { break }
+            if seen > entries || Date() > deadline { break }
             guard let values = try? url.resourceValues(forKeys: keys) else { continue }
             let name = url.lastPathComponent
             if values.isDirectory == true {
@@ -199,12 +203,19 @@ public enum VisualWork {
     private static let walkEntries = 20_000
     private static let walkSeconds: TimeInterval = 2
 
-    /// Whether `made` may go through this folder: not the whole disk, the home folder or one above it. Going through
-    /// those makes macOS ask the user about their photos, contacts and other apps' files.
+    /// Whether `made` may go through this folder: not the whole disk, the home folder or one above it, nor a library.
+    /// Going through those makes macOS ask the user about their photos, contacts and other apps' files. (Two places in
+    /// the user's library are all right: one app's support folder, because a chat without a project works in Vision's
+    /// own, and iCloud Drive.)
     static func mayWalk(_ path: String, home: String = NSHomeDirectory()) -> Bool {
         let folder = PermissionPolicy.withoutPrivate(path).lowercased()
         let own = PermissionPolicy.withoutPrivate(home).lowercased()
-        guard !folder.isEmpty, folder != "/", folder != "/users" else { return false }
+        func inside(_ parent: String) -> Bool { folder.hasPrefix(parent + "/") }
+        guard !folder.isEmpty, !["/", "/users", "/private", "/volumes", "/applications", "/library", "/system"].contains(folder),
+              !inside("/library"), !inside("/system") else { return false }
+        if folder == own + "/library" || inside(own + "/library") {
+            return inside(own + "/library/application support") || inside(own + "/library/mobile documents/com~apple~clouddocs")
+        }
         return folder != own && !own.hasPrefix(folder + "/")
     }
 

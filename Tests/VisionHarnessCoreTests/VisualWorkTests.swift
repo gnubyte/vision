@@ -152,6 +152,15 @@ final class VisualWorkTests: XCTestCase {
         XCTAssertEqual(VisualWork.made(since: .distantPast, in: root.url.appendingPathComponent("nowhere")), [])
     }
 
+    func testTheLookAroundEndsAfterSoManyEntries() throws {
+        let root = FleetTestDirectory("vision-made")
+        defer { root.remove() }
+        for number in 0..<10 { try root.write("shot\(number).png", "x") }
+        XCTAssertEqual(VisualWork.made(since: .distantPast, in: root.url).count, 10)
+        XCTAssertEqual(VisualWork.made(since: .distantPast, in: root.url, entries: 3).count, 3)
+        XCTAssertEqual(VisualWork.made(since: .distantPast, in: root.url, entries: 0), [])
+    }
+
     func testAFolderCalledTestIsLookedThroughWhenTheWorkIsInIt() throws {
         let root = FleetTestDirectory("vision-made")
         defer { root.remove() }
@@ -173,6 +182,17 @@ final class VisualWorkTests: XCTestCase {
             XCTAssertTrue(VisualWork.mayWalk(path, home: "/Users/sam"), path)
         }
         XCTAssertFalse(VisualWork.mayWalk("/private/var", home: "/var/home"), "above it, under its other name")
+        // The system's own folders, the one all disks are in, and the libraries, where other apps keep their files.
+        for path in ["/private", "/Volumes", "/Applications", "/Library", "/Library/Fonts", "/System", "/System/Library/Fonts",
+                     "/Users/sam/Library", "/users/sam/library/Mail", "/Users/sam/Library/Containers/com.apple.Notes/Data",
+                     "/Users/sam/Library/Application Support", "/Users/sam/Library/Mobile Documents",
+                     "/Users/sam/Library/Mobile Documents/com~apple~Pages/Documents"] {
+            XCTAssertFalse(VisualWork.mayWalk(path, home: "/Users/sam"), path)
+        }
+        for path in ["/Volumes/Work", "/Users/sam/Library/Application Support/Vision/chats/1",
+                     "/Users/sam/Library/Mobile Documents/com~apple~CloudDocs/site", "/Users/sam/Code/Library", "/Users/sam/Library2"] {
+            XCTAssertTrue(VisualWork.mayWalk(path, home: "/Users/sam"), path)
+        }
         for path in ["/", "/Users", NSHomeDirectory()] {
             XCTAssertEqual(VisualWork.made(since: .distantPast, in: URL(fileURLWithPath: path)), [], path)
         }

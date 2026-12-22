@@ -80,6 +80,24 @@ final class TurnEndHostTests: XCTestCase {
         notes(vm).components(separatedBy: "Background agents finished — reply to continue.").count - 1
     }
 
+    /// The chat starts one background agent, which finds it after `seconds`, and then says `last`, however often it is
+    /// asked.
+    private func lookInBackground(for seconds: TimeInterval = 1, then last: String) {
+        FakeModelServer.reset { seen, _ in
+            if seen.fromSubagent { return .slow(seconds, "Found it.") }
+            return seen.toolResults == 0 ? .toolCall("agent", inBackground) : .text(last)
+        }
+    }
+
+    /// Its background agents finish, and the chat asks the user to reply, once, instead of carrying on.
+    private func waitsForTheUser(_ vm: SessionVM, file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await waitUntil("the question") { !vm.running && askedToReply(vm) > 0 }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertFalse(vm.running, file: file, line: line)
+        XCTAssertEqual(automaticTurns(vm), 0, file: file, line: line)
+        XCTAssertEqual(askedToReply(vm), 1, file: file, line: line)
+    }
+
     /// What the plan card says last, for a turn that didn't get to its results; and how the prompt's row ended.
     private func endedEarly(_ vm: SessionVM) -> String? {
         guard let state = vm.turnPhase, state.phase != .results else { return nil }
@@ -136,6 +154,17 @@ final class TurnEndHostTests: XCTestCase {
         XCTAssertEqual(vm.turnPhase?.phase, .results)
     }
 
+    func testAModelThatStopsAnsweringInTheMiddleOfTheWorkSaysSo() async throws {
+        FakeModelServer.reset { seen, _ in seen.toolResults == 0 ? .toolCall("glob", #"{"pattern":"*.txt"}"#) : .text("") }
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("tidy the notes", sessionID: vm.id)
+        try await waitUntil("the note") {
+            !vm.running && notes(vm).contains("The model stopped answering in the middle of the work. Say “continue” to carry on.")
+        }
+        XCTAssertEqual(FakeModelServer.seen.count, 1 + FollowThrough.maxInARow + 1, "asked again before it gave up")
+        XCTAssertEqual(endedEarly(vm), "Stopped short: the model stopped answering in the middle of the work.")
+    }
+
     func testInAGoalTheNextRoundFollowsWithoutANote() async throws {
         FakeModelServer.reset { _, request in
             request <= FollowThrough.maxInARow + 1 ? .text("Let me look at the project first:") : .text("All tidy.\nGOAL_COMPLETE")
@@ -157,10 +186,16 @@ final class TurnEndHostTests: XCTestCase {
 
     // MARK: Background agents that finished
 
-    /// The chat hands out one background agent after another until `waves` have been started, then says it is done.
-    private func handOut(_ waves: Int, lastReplyTakes seconds: TimeInterval = 0) {
-        FakeModelServer.reset { seen, _ in
-            if seen.fromSubagent { return .slow(0.4, "Report.") }
+    /// The chat hands out one background agent after another until `waves` have been started, then says it is done. Each
+    /// brings something new (another number alone wouldn't be), unless `agents` says how they end: it gets the number
+    /// of the request. An agent takes a second longer than the chat's last reply, so that the chat is idle by then.
+    private func handOut(_ waves: Int, lastReplyTakes seconds: TimeInterval = 0,
+                         agents: (@Sendable (Int) -> FakeReply)? = nil) {
+        FakeModelServer.reset { seen, request in
+            if seen.fromSubagent {
+                if let agents { return agents(request) }
+                return .slow(seconds + 1, "Nothing in room " + String(repeating: "I", count: request) + ".")
+            }
             // (Not fresh: it answers the call that has just started one.)
             guard seen.fresh else { return .slow(seconds, "Started one.") }
             return seen.toolResults < waves ? .toolCall("agent", inBackground) : .text("All in.")
@@ -168,7 +203,7 @@ final class TurnEndHostTests: XCTestCase {
     }
 
     func testWithoutACapAChatCarriesOnUntilItIsDone() async throws {
-        handOut(7)
+        handOut(6)
         let vm = transport.newSession(cwd: project.path)
         transport.send("look everywhere", sessionID: vm.id)
         try await waitUntil("the last report", timeout: 60) { replied("All in.", in: vm) }
@@ -186,9 +221,29 @@ final class TurnEndHostTests: XCTestCase {
         XCTAssertEqual(askedToReply(vm), 1)
     }
 
+    func testAgentsThatKeepFailingAreFollowedAFewTimesOnly() async throws {
+        XCTAssertNil(config.turnStepCap)
+        handOut(20, agents: { _ in .slowHTTP(1, 400, #"{"error":{"message":"bad request","code":400}}"#) })
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("look everywhere", sessionID: vm.id)
+        try await waitUntil("the question", timeout: 60) { !vm.running && askedToReply(vm) > 0 }
+        XCTAssertTrue(vm.backgroundJobs.allSatisfy { $0.status == .failed })
+        XCTAssertEqual(automaticTurns(vm), AppTransport.maxAutoContinuations)
+        XCTAssertEqual(askedToReply(vm), 1)
+    }
+
+    func testAgentsThatSayTheSameAreFollowedAFewTimesOnly() async throws {
+        handOut(20, agents: { .slow(1, "Nothing there after \($0) s.") })
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("look everywhere", sessionID: vm.id)
+        try await waitUntil("the question", timeout: 60) { !vm.running && askedToReply(vm) > 0 }
+        XCTAssertEqual(automaticTurns(vm), 1 + AppTransport.maxAutoContinuations, "the first report was news")
+        XCTAssertEqual(askedToReply(vm), 1)
+    }
+
     func testAMessageSentWhileItWorksCountsAsTheUserBeingThere() async throws {
         config.turnStepCap = 50
-        handOut(6, lastReplyTakes: 0.2)
+        handOut(6, lastReplyTakes: 1)
         let vm = transport.newSession(cwd: project.path)
         transport.send("look everywhere", sessionID: vm.id)
         try await waitUntil("the last turn it may take by itself", timeout: 60) {
@@ -237,6 +292,118 @@ final class TurnEndHostTests: XCTestCase {
         transport.send("continue", sessionID: vm.id)
         try await waitUntil("the rest") { replied("Fixed the leak.", in: vm) }
         XCTAssertTrue(FakeModelServer.seen.last?.allUserText.contains("The leak is in the parser.") == true)
+    }
+
+    func testAGoalThatNeedsTheUserWaitsWhenItsAgentsFinish() async throws {
+        lookInBackground(then: "GOAL_BLOCKED: which colour?")
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("/goal paint the door", sessionID: vm.id)
+        try await waitUntil("the pause") { !vm.running && notes(vm).contains("⏸ Goal paused") }
+        try await waitsForTheUser(vm)
+        XCTAssertEqual(FakeModelServer.seen.filter { !$0.fromSubagent }.count, 2, "nor is the report put to the model")
+    }
+
+    func testATurnThatOnlyAnnouncedItsNextStepWaitsWhenItsAgentsFinish() async throws {
+        lookInBackground(for: 2, then: "Let me look at the project first:")
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("tidy the notes", sessionID: vm.id)
+        try await waitsForTheUser(vm)
+        XCTAssertTrue(notes(vm).contains("The agent said what it would do next but didn't do it."))
+    }
+
+    func testCompactingLeavesAPausedChatPaused() async throws {
+        lookInBackground(for: 3, then: "Let me look at the project first:")
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("tidy the notes", sessionID: vm.id)
+        try await waitUntil("the pause") { !vm.running && notes(vm).contains("but didn't do it") }
+        FakeModelServer.reset { _, _ in .text("The notes are still to be tidied.") }
+        XCTAssertTrue(transport.send("/compact", sessionID: vm.id))
+        try await waitUntil("the summary") { !vm.running && notes(vm).contains("Compacted ") }
+        try await waitsForTheUser(vm)
+    }
+
+    func testCompactingAfterAStopDoesNotStartTheWorkAgain() async throws {
+        // The agent finishes while the chat is writing, which the user then stops: its report is still waiting.
+        FakeModelServer.reset { seen, _ in
+            if seen.fromSubagent { return .text("Found it.") }
+            return seen.toolResults == 0 ? .toolCall("agent", inBackground) : .slow(30, "Started one.")
+        }
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("look for it", sessionID: vm.id)
+        try await waitUntil("the agent") {
+            vm.backgroundJobs.first?.status == .done && FakeModelServer.seen.contains { $0.toolResults == 1 }
+        }
+        transport.stopSession(vm.id)
+        try await waitUntil("the stop") { !vm.running && notes(vm).contains("Stopped.") }
+        FakeModelServer.reset { _, _ in .text("Still to be found.") }
+        transport.send("/compact", sessionID: vm.id)
+        try await waitUntil("the summary") { !vm.running && notes(vm).contains("Compacted ") }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(vm.running, "compacting isn't an answer")
+        XCTAssertEqual(automaticTurns(vm), 0)
+    }
+
+    func testAnAgentThatFinishesWhileTheChatIsCompactedStartsItAgain() async throws {
+        lookInBackground(for: 3, then: "Started one.")
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("look for it", sessionID: vm.id)
+        try await waitUntil("the first reply") { replied("Started one.", in: vm) }
+        FakeModelServer.reset { seen, _ in
+            seen.lastUser.contains("Your background agents finished") ? .text("It was found.") : .slow(6, "Looking for it.")
+        }
+        transport.send("/compact", sessionID: vm.id)
+        try await waitUntil("the agent") { vm.runningBackgroundJobs.isEmpty }
+        XCTAssertTrue(vm.running, "still being compacted")
+        try await waitUntil("the chat to carry on", timeout: 30) { replied("It was found.", in: vm) }
+        XCTAssertEqual(automaticTurns(vm), 1)
+        XCTAssertEqual(askedToReply(vm), 0)
+    }
+
+    func testAnInteractiveOnlyPlanDoesNotCarryOnWithoutTheUser() async throws {
+        config.activate(.init(kind: .openAICompat, name: "stub", baseURL: "http://stub.test/v1", model: "stub-model",
+                              interactiveOnly: true))
+        XCTAssertNotNil(config.interactiveOnlyMain)
+        lookInBackground(for: 2, then: "Started one.")
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("look for it", sessionID: vm.id)
+        try await waitsForTheUser(vm)
+    }
+
+    func testAReportTheTurnReadItselfNeedsNothingMore() async throws {
+        FakeModelServer.reset { seen, _ in
+            if seen.fromSubagent { return .slow(1, "Found it.") }
+            switch seen.toolResults {
+            case 0: return .toolCall("agent", inBackground)
+            case 1: return .toolCall("agent_status", #"{"id":"bg-1","wait_seconds":60}"#)
+            default: return .text("It was found.")
+            }
+        }
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("look for it", sessionID: vm.id)
+        try await waitUntil("the reply") { replied("It was found.", in: vm) && vm.runningBackgroundJobs.isEmpty }
+        XCTAssertTrue(FakeModelServer.seen.last?.messages.last?["content"]?.contains("Found it.") == true)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(automaticTurns(vm), 0)
+        XCTAssertEqual(askedToReply(vm), 0)
+    }
+
+    func testAReportWhoseTurnFailsGoesWithTheNextMessage() async throws {
+        FakeModelServer.reset { seen, _ in
+            if seen.fromSubagent { return .slow(2, "Found it.") }
+            if seen.lastUser.contains("Your background agents finished") {
+                return .http(400, #"{"error":{"message":"bad request","code":400}}"#)
+            }
+            if seen.lastUser.contains("Found it.") { return .text("It was found.") }
+            return seen.fresh ? .toolCall("agent", inBackground) : .text("Started one.")
+        }
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("look for it", sessionID: vm.id)
+        try await waitUntil("the failed turn") {
+            !vm.running && notes(vm).contains("Not delivered to the model: 🤖 Background agents finished")
+        }
+        transport.send("what did it say?", sessionID: vm.id)
+        try await waitUntil("the reply") { replied("It was found.", in: vm) }
+        XCTAssertTrue(FakeModelServer.seen.last?.lastUser.hasPrefix("what did it say?") == true)
     }
 
     func testWhatABackgroundAgentChangedIsAmongTheChatsChangedFiles() async throws {

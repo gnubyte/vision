@@ -161,25 +161,50 @@ final class CompactionTests: XCTestCase {
         return out
     }
 
-    func testAStepWhoseResultsFillTheWindowIsStillCompactedBefore() {
-        // Several big files read in the last step: they alone are more than the part that is kept.
+    /// What the engine adds after a step whose tools took a picture.
+    private let picture = LLMMessage(role: .user, content: "[Automatic message: 1 image(s) captured by view_image.]",
+                                     attachments: [MessageAttachment(kind: .image, name: "a.png", data: Data([1]))],
+                                     imageSource: "view_image")
+
+    /// Several big files read in the last step: they alone are more than the part that is kept.
+    private func turnWithABigLastStep() -> [LLMMessage] {
         var msgs = longTurn("Port the parser.", rounds: 6)
         let calls = (0..<4).map { ToolCall(id: "big\($0)", name: "echo", arguments: "{}") }
         msgs.append(.assistant("", calls: calls))
         for call in calls {
             msgs.append(.toolResult(id: call.id, name: "echo", output: String(repeating: "f", count: 13_000)))
         }
-        let used = TokenEstimate.request(systemPrompt: "", messages: msgs)
-        for assistantToo in [false, true] {
-            guard let plan = Compaction.plan(usedTokens: used, limit: 16_000, transcript: msgs,
-                                             allowAssistantBoundary: assistantToo) else {
-                XCTFail("the window is full and the older steps can go")
-                continue
+        return msgs
+    }
+
+    func testAStepWhoseResultsFillTheWindowIsStillCompactedBefore() {
+        // Also when the step ends on a picture: the results before it haven't been read yet.
+        for msgs in [turnWithABigLastStep(), turnWithABigLastStep() + [picture]] {
+            let used = TokenEstimate.request(systemPrompt: "", messages: msgs)
+            for assistantToo in [false, true] {
+                guard let plan = Compaction.plan(usedTokens: used, limit: 16_000, transcript: msgs,
+                                                 allowAssistantBoundary: assistantToo) else {
+                    XCTFail("the window is full and the older steps can go")
+                    continue
+                }
+                XCTAssertEqual(plan.toKeep, Array(msgs.dropFirst(13)), "the last step, whole")
+                XCTAssertEqual(plan.toKeep.first?.toolCalls?.count, 4)
+                XCTAssertEqual(plan.toSummarize.count, 13)
+                XCTAssertEqual(plan.request, "Port the parser.")
             }
-            XCTAssertEqual(plan.toKeep.map(\.role), [.assistant, .tool, .tool, .tool, .tool], "the last step, whole")
-            XCTAssertEqual(plan.toSummarize.count + plan.toKeep.count, msgs.count)
-            XCTAssertEqual(plan.request, "Port the parser.")
         }
+    }
+
+    func testAStepsPictureIsNotCutOffFromTheStep() {
+        var msgs: [LLMMessage] = [.user("Port the parser.")]
+        for _ in 0..<40 {
+            msgs += longTurn("", rounds: 1).dropFirst()
+            msgs.append(picture)
+        }
+        guard let plan = planned(msgs) else { return XCTFail("expected a plan") }
+        XCTAssertEqual(plan.toKeep.first?.role, .assistant, "not the picture, which is no message of the user's")
+        XCTAssertEqual(plan.toSummarize.last, picture)
+        XCTAssertEqual(plan.request, "Port the parser.")
     }
 
     // MARK: - The user's request, word for word
@@ -228,9 +253,59 @@ final class CompactionTests: XCTestCase {
 
     func testARequestReplacedByANewerOneIsStillShownToTheSummary() {
         let earlier = "Half of it is done.\n\n\(Compaction.requestHeader)\nPort the parser."
-        let msgs: [LLMMessage] = [.system(Compaction.summaryHeader + earlier), .user("continue"), .assistant("ok")]
-        let prompt = Compaction.summaryPrompt(for: msgs, budgetTokens: 1_000, request: "continue")
+        let msgs: [LLMMessage] = [.system(Compaction.summaryHeader + earlier), .user("Now the lexer."), .assistant("ok")]
+        let prompt = Compaction.summaryPrompt(for: msgs, budgetTokens: 1_000, request: "Now the lexer.")
         XCTAssertTrue(prompt.contains("User: Port the parser."), "nothing else would carry it")
+    }
+
+    func testARequestIsCarriedPastTheMessagesThatOnlySayToGoOn() {
+        let request = "Port the parser to Swift."
+        let steps = Array(longTurn("", rounds: 40).dropFirst())
+        // Further up in the transcript.
+        let asked = longTurn(request, rounds: 3) + [.assistant("Paused."), .user("Continue."), .assistant("Paused."), .user("yes")]
+        let gone = planned(asked + steps)?.request
+        XCTAssertEqual(gone, request + Compaction.goAheadMark + "Continue.\nyes", "a \u{201C}yes\u{201D} can change what was asked")
+        // In an earlier compaction's summary.
+        let earlier = "Half of it is done.\n\n\(Compaction.requestHeader)\n\(request)"
+        let compacted: [LLMMessage] = [.system(Compaction.summaryHeader + earlier), .user("continue")]
+        XCTAssertEqual(planned(compacted + steps)?.request, request + Compaction.goAheadMark + "continue")
+        // Once more: each go-ahead is there once, and the summary isn't shown the same request twice.
+        let again = "Nearly there.\n\n\(Compaction.requestHeader)\n\(gone ?? "")"
+        let twice = planned([.system(Compaction.summaryHeader + again), .user("yes"), .user("go on")] + steps)
+        XCTAssertEqual(twice?.request, request + Compaction.goAheadMark + "Continue.\nyes\ngo on")
+        let prompt = Compaction.summaryPrompt(for: twice?.toSummarize ?? [], budgetTokens: 10_000, request: twice?.request)
+        XCTAssertTrue(prompt.contains("Nearly there."))
+        XCTAssertFalse(prompt.contains(request))
+        // The kept tail begins with the go-ahead itself, which doesn't say what to go on with.
+        let paused = planned(longTurn(request, rounds: 40) + [.assistant("Paused."), .user("continue"), .assistant("On it.")])
+        XCTAssertEqual(paused?.toKeep.first, LLMMessage.user("continue"))
+        XCTAssertEqual(paused?.request, request)
+        // With nothing before it, it is all there is.
+        XCTAssertEqual(planned(longTurn("continue", rounds: 40))?.request, "continue")
+    }
+
+    func testWhatTheAppPutsInFrontOfAMessageIsNoPartOfTheRequest() {
+        let notes = Compaction.notesOpener + "\n\nLikes tea." + Compaction.contextEnd
+        let facts = Compaction.knowledgeOpener + " \u{2014} use these]\nThe parser is in C." + Compaction.contextEnd
+        for before in [notes, facts, notes + facts] {
+            XCTAssertEqual(planned(longTurn(before + "Port the parser.", rounds: 40))?.request, "Port the parser.", before)
+            XCTAssertTrue(Compaction.isGoAhead(.user(before + "continue")), before)
+        }
+        let own = "First part." + Compaction.contextEnd + "Second part."
+        XCTAssertEqual(planned(longTurn(own, rounds: 40))?.request, own, "a line the user drew is theirs")
+    }
+
+    func testWhatOnlySaysToGoOn() {
+        for text in ["continue", "Continue.", " go on\u{2026} ", "Yes, please!", "OK", "Keep going", "try again",
+                     "continue\n\n[Automatic message: a background agent finished. Not from the user.]\n\n## bg-1",
+                     "continue\n\n[Harness note, not from the user: capture it as a skill.]"] {
+            XCTAssertTrue(Compaction.isGoAhead(.user(text)), text)
+        }
+        for text in ["", "no", "stop", "Port the parser.", "continue with the lexer", "yes, but keep the comments", "Yes. Now the lexer.",
+                     "[Automatic message: a background agent finished.]"] {
+            XCTAssertFalse(Compaction.isGoAhead(.user(text)), text)
+        }
+        XCTAssertFalse(Compaction.isGoAhead(.user("continue", attachments: picture.attachments)), "the picture says something")
     }
 
     func testOnlyTheUsersOwnMessageIsTheRequest() {

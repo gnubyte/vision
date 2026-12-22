@@ -11,6 +11,8 @@ enum FakeReply: Sendable {
     case transport(URLError.Code)
     /// Answer `text` after `seconds` (lets a test stop a task mid-request).
     case slow(TimeInterval, String)
+    /// Refuse the request like `http`, after `seconds`.
+    case slowHTTP(TimeInterval, Int, String)
     /// Call one tool (name, JSON arguments).
     case toolCall(String, String)
     /// Answer with text that ran into the output limit.
@@ -85,6 +87,10 @@ final class FakeModelServer: URLProtocol, @unchecked Sendable {
                     + #"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"# + "\n\n" + "data: [DONE]\n\n")
         case .slow(let seconds, let t):
             let work = DispatchWorkItem { [weak self] in self?.respond(200, Self.sse(t)) }
+            pending = work
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: work)
+        case .slowHTTP(let seconds, let code, let body):
+            let work = DispatchWorkItem { [weak self] in self?.respond(code, body, contentType: "application/json") }
             pending = work
             DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: work)
         }
@@ -569,7 +575,8 @@ final class QueueRunnerTests: XCTestCase {
     func testBackgroundAgentFinishesAndTheIdleChatCarriesOn() async throws {
         FakeModelServer.reset { req, _ in
             if req.messages.first?["content"]?.hasPrefix("You are a focused subagent") == true {
-                return .slow(0.3, "Subagent report: 7 call sites.")
+                // (Long enough for the chat to be idle by then: a report that is there earlier joins the turn itself.)
+                return .slow(2, "Subagent report: 7 call sites.")
             }
             if req.lastUser.contains("Your background agents finished") {
                 return .text("Using the report: 7 call sites.")

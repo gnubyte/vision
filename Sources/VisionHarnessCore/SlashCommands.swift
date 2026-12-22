@@ -257,9 +257,11 @@ public enum GoalProtocol {
                 if trimmed.components(separatedBy: fence).count - 1 < 2 { inFence.toggle() }
             }
             if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") || inFence { continue }
-            let line = trimmed.replacingOccurrences(of: "*", with: "")
-                .replacingOccurrences(of: "`", with: "")
-                .trimmingCharacters(in: decoration)
+            let plain = trimmed.replacingOccurrences(of: "*", with: "").replacingOccurrences(of: "`", with: "")
+            var line = plain.trimmingCharacters(in: decoration)
+            // What the agent asks the user keeps its question mark: "GOAL_BLOCKED: which database?"
+            let upper = line.uppercased()
+            if plain.hasSuffix("?"), upper.contains(blockedMarker), !upper.hasSuffix(blockedMarker) { line += "?" }
             if !line.isEmpty { out.append(line) }
         }
         return out

@@ -19,6 +19,9 @@ import Foundation
 public struct CircleWatch: Sendable {
     /// How many repeats, with nothing new in between, end the run.
     static let limit = 30
+    /// The same for a failure whose numbers are different each time: that can be a hopeless command saying how long it
+    /// took, or a wait that is getting somewhere (45%, then 46%; a check still pending after another minute).
+    static let movingLimit = 4 * limit
     /// The instant calls must also have come back this often each, on average: reading 35 different files once more
     /// (after a compaction, say) is 35 repeats and no circle.
     static let perResult = 3
@@ -27,11 +30,15 @@ public struct CircleWatch: Sendable {
                                             "todo_write", "use_skill"]
 
     private var seen: Set<Int> = []
+    /// Failures as they were, numbers and all.
+    private var seenExactly: Set<Int> = []
     private var lastFailure: Int?
     /// How often the last call has failed the same way back to back; 0 when it worked.
     private(set) var sameFailureInARow = 0
-    /// Failures that only repeated earlier ones, since anything new happened.
+    /// Failures that only repeated earlier ones to the letter, since anything new happened.
     private(set) var repeats = 0
+    /// And those that were the same but for their numbers.
+    private var movingRepeats = 0
 
     /// How often each instant call has given the same result, since anything new happened or another tool ran.
     private var instantResults: [Int: Int] = [:]
@@ -42,7 +49,7 @@ public struct CircleWatch: Sendable {
     private(set) var sameResultTimes = 0
 
     var isStuck: Bool {
-        repeats >= Self.limit
+        repeats >= Self.limit || repeats + movingRepeats >= Self.movingLimit
             || (instantRepeats >= Self.limit && instantRepeats >= Self.perResult * instantResults.count)
     }
 
@@ -68,10 +75,13 @@ public struct CircleWatch: Sendable {
             sameFailureInARow = 0
             lastFailure = nil
         }
-        if isNew {
-            repeats = 0
-        } else if failed {
-            repeats += 1
+        if isNew { (repeats, movingRepeats) = (0, 0) }
+        if failed {
+            var exact = Hasher()
+            exact.combine(signature)
+            exact.combine(output)
+            let isNewExactly = seenExactly.insert(exact.finalize()).inserted
+            if !isNew { if isNewExactly { movingRepeats += 1 } else { repeats += 1 } }
         }
 
         let instant = Self.instantTools.contains(call.name)

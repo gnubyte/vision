@@ -115,8 +115,10 @@ final class SlashAndGoalTests: XCTestCase {
         XCTAssertEqual(GoalProtocol.status(of: "All green.\nGOAL COMPLETE"), .complete)
         XCTAssertEqual(GoalProtocol.status(of: "All green.\n<GOAL_COMPLETE>"), .complete)
         XCTAssertEqual(GoalProtocol.status(of: "Stuck.\n**GOAL_BLOCKED**: which database should I use?"),
-                       .blocked("which database should I use"))
+                       .blocked("which database should I use?"))
+        XCTAssertEqual(GoalProtocol.status(of: "Stuck.\n**GOAL_BLOCKED: which one?**"), .blocked("which one?"))
         XCTAssertEqual(GoalProtocol.status(of: "Stuck.\nGOAL_BLOCKED"), .blocked("The agent needs your input."))
+        XCTAssertEqual(GoalProtocol.status(of: "Stuck.\nGOAL_BLOCKED?"), .blocked("The agent needs your input."))
         // The last marker line wins.
         XCTAssertEqual(GoalProtocol.status(of: "GOAL_BLOCKED: need a key\nFound it in .env after all.\nGOAL_COMPLETE"), .complete)
         // Prose around the marker is not a marker.

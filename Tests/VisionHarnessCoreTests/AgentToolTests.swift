@@ -265,6 +265,25 @@ final class AgentToolGuardTests: XCTestCase {
         XCTAssertTrue(failed.report.contains("no key"), failed.report)
     }
 
+    // MARK: How it ended
+
+    func testASubagentThatStoppedShortSaysSo() async {
+        let work = ScriptedClient.Turn(calls: [writeCall("1", "page.html")])
+        let blank = ScriptedClient.Turn(text: "")
+        let silent = await AgentTool().execute(args: #"{"description":"scan","prompt":"p"}"#,
+                                               in: context(ScriptedClient(turns: [work, blank, blank, blank]), tools: [WriteFileTool()]))
+        XCTAssertTrue(silent.output.hasPrefix("Subagent 'scan' failed: It stopped answering before it was done."), silent.output)
+        XCTAssertTrue(silent.failed)
+        XCTAssertEqual(described(silent.files), ["page.html created"])
+
+        let announced = ScriptedClient.Turn(text: "Let me look at the project first:")
+        let talk = await AgentTool().execute(args: #"{"description":"scan","prompt":"p"}"#,
+                                             in: context(ScriptedClient(turns: [announced, announced, announced]), tools: []))
+        XCTAssertTrue(talk.output.hasPrefix("Subagent 'scan' finished."), talk.output)
+        XCTAssertTrue(talk.output.contains("[It ended here, without doing what it says last.]"), talk.output)
+        XCTAssertFalse(talk.failed)
+    }
+
     // MARK: What it changed
 
     private func writeCall(_ id: String, _ file: String) -> ToolCall {
@@ -304,6 +323,7 @@ final class AgentToolGuardTests: XCTestCase {
         XCTAssertEqual(described(result.files), ["page.html created"])
     }
 
+    /// (The tool's own answer. The engine doesn't wait for it: see `SubagentEngineTests`.)
     func testAStoppedSubagentStillSaysWhatItChanged() async throws {
         let waiting = FleetWaitingTool()
         let client = ScriptedClient(turns: [.init(calls: [writeCall("1", "page.html")]),
@@ -332,6 +352,16 @@ final class AgentToolGuardTests: XCTestCase {
         XCTAssertEqual(changed("ls -la"), [])
         XCTAssertEqual(changed("touch page.html", output: "Error: the command was stopped before it finished."), [])
         XCTAssertEqual(changed("touch page.html", tool: "process_start"), [])
+    }
+
+    func testAFileNamedWithACredentialIsNotPassedOn() throws {
+        let vault = CredentialVault(directory: root.folder("vault"), store: MemoryBlobStore())
+        _ = try vault.add(name: "API_KEY", value: "sk-live-abcdef123")
+        let ctx = ToolContext(workspace: root.url, policy: PermissionPolicy(preset: .workspaceWrite, workspaceRoot: root.url),
+                              client: ScriptedClient(turns: []), registry: ToolRegistry(tools: []), vault: vault)
+        let changed = AgentTool.changes(by: "run_shell_command", args: #"{"command":"touch sk-live-abcdef123.html page.html"}"#,
+                                        result: ToolResult(output: "(no output)"), in: ctx)
+        XCTAssertEqual(described(changed), ["page.html created"])
     }
 
     func testChangesToOneFileCountOnce() {

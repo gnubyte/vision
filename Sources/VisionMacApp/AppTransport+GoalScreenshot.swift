@@ -143,8 +143,11 @@ extension AppTransport {
         if tool.name.hasPrefix("browser_") {
             // A page is told from another by its address: the last one the browser was sent to. (Loading a page again
             // stays on it.)
-            target = vm.entries.last(where: { $0.tool?.name == "browser_navigate" && $0.tool?.preview != "reload" })?
-                .tool?.preview ?? target
+            // Which page going back or forward leads to isn't known here: each time counts as another one.
+            if let opened = vm.entries.last(where: { $0.tool?.name == "browser_navigate" && $0.tool?.preview != "reload" }),
+               let address = opened.tool?.preview {
+                target = ["back", "forward"].contains(address) ? "\(address)#\(opened.id)" : address
+            }
         }
         if tool.name == "browser_batch" {
             // Several steps in one call: each picture is a view of its own.

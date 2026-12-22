@@ -27,6 +27,9 @@ public enum FollowThrough {
         case unreadableToolCall
         /// It ran into the output-token limit.
         case cutOff
+        /// Nothing came back in the middle of the work, however often the model was asked. (Never found by `gap`: only
+        /// the engine knows that there was work.)
+        case silent
     }
 
     /// Follow-ups in a row (no tool call in between) before the run is allowed to end anyway. A blank reply in the
@@ -67,6 +70,8 @@ public enum FollowThrough {
             return "[Automatic message, not from the user: your last reply has a tool call written as text that could not be read, so nothing ran. Make the call again with the tool-calling format, arguments as one valid JSON object.]"
         case .cutOff:
             return "[Automatic message, not from the user: your last reply was cut off by the output-token limit. Carry on from where it stopped without repeating what you already wrote. If you were writing a tool call, send a smaller one (a big file in several parts). If you were repeating yourself, stop and take another approach.]"
+        case .silent:
+            return "[Automatic message, not from the user: your last reply was empty. If the work is done, say in a sentence or two what you did and what the result is. If it isn't, carry on with the next step.]"
         }
     }
 

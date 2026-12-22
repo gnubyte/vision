@@ -129,6 +129,12 @@ public enum Compaction {
             : min(max(Int(Double(limit) * keepFraction), minKeepTokens), maxKeepTokens)
         let minimum = force ? 2 : minSummarizable
 
+        // Where the kept tail may begin. What the harness wrote itself (the pictures a step's tools took, a background
+        // agent's report) belongs to the step before it.
+        func opens(_ m: LLMMessage, assistantToo: Bool) -> Bool {
+            (m.role == .user && m.imageSource == nil) || (assistantToo && m.role == .assistant)
+        }
+
         func split(assistantToo: Bool) -> Plan? {
             var tokens = 0
             var boundary: Int? = nil
@@ -136,7 +142,7 @@ public enum Compaction {
             while i >= 0 {
                 let m = transcript[i]
                 tokens += TokenEstimate.message(m)
-                if m.role == .user || (assistantToo && m.role == .assistant) { boundary = i }
+                if opens(m, assistantToo: assistantToo) { boundary = i }
                 if tokens >= keepBudget { break }
                 i -= 1
             }
@@ -145,7 +151,7 @@ public enum Compaction {
             // whole of a long turn and there would be nothing left to fold.)
             let nothingFits = boundary == nil && assistantToo
             if nothingFits || (force && (boundary ?? 0) == 0) {
-                boundary = transcript.lastIndex { $0.role == .user || (assistantToo && $0.role == .assistant) }
+                boundary = transcript.lastIndex { opens($0, assistantToo: assistantToo) }
             }
             guard let boundary, boundary > 0 else { return nil }
             let toSummarize = Array(transcript[0..<boundary])
@@ -172,25 +178,84 @@ public enum Compaction {
     /// How a message sent into a running turn starts (`SteeringInbox.header`, spelled out because the iPhone app is
     /// built without that file). It adds to the request, and doesn't replace it.
     static let steeringOpener = "[The user sent this while you were working."
+    /// How what the app puts in front of a message starts (facts from the knowledge packs that match it, Vision's own
+    /// notes for a person's chat), and what ends it.
+    public static let knowledgeOpener = "[From your knowledge packs"
+    public static let notesOpener = "What I keep in my own notes, for context:"
+    public static let contextEnd = "\n\n---\n\n"
+
+    /// Between a request and what the user wrote after it that only told the agent to go on: it can change what the
+    /// request means ("just tell me how you'd do it", then "go ahead").
+    static let goAheadMark = "\n\n[Then, after the agent's reply to that, the user wrote:]\n"
 
     /// The request the messages from `cut` on are working on, when the message that made it is before the cut: the
-    /// newest one the user wrote themselves. A transcript that no longer has one was compacted before, and that
-    /// summary carries it.
+    /// newest one the user wrote themselves, with any that only said to go on after it. A transcript that no longer has
+    /// one was compacted before, and that summary carries it.
     static func request(foldedBefore cut: Int, in transcript: [LLMMessage]) -> String? {
         let openers = automaticOpeners + [steeringOpener]
-        let index = transcript.lastIndex { m in
-            m.role == .user && m.imageSource == nil && !openers.contains { (m.content ?? "").hasPrefix($0) }
+        let own = transcript.indices.filter { i in
+            let m = transcript[i]
+            guard m.role == .user, m.imageSource == nil else { return false }
+            let said = words(of: m)
+            return !openers.contains { said.hasPrefix($0) }
         }
-        guard let index else {
-            return transcript[..<cut].last(where: isSummary).flatMap { parts(of: $0.content ?? "").request }
+        let made = own.last { !isGoAhead(transcript[$0]) }
+        // What only said to go on since then. (In the kept tail it speaks for itself.)
+        let after = own.filter { $0 > (made ?? -1) && $0 < cut }.map { words(of: transcript[$0]) }
+        if let made {
+            guard made < cut else { return nil }
+            let said = words(of: transcript[made])
+            return said.isEmpty ? nil : request(said, followedBy: after)
         }
-        guard index < cut else { return nil }
-        var words = transcript[index].content ?? ""
-        // What the engine joined to the message afterwards (a background agent's report) isn't the user's.
-        if let note = words.range(of: "\n\n[Automatic message") { words = String(words[..<note.lowerBound]) }
-        words = words.trimmingCharacters(in: .whitespacesAndNewlines)
-        return words.isEmpty ? nil : words
+        // Only go-aheads since the last compaction, or no message at all: its summary has what they were about.
+        if let earlier = transcript[..<cut].last(where: isSummary).flatMap({ parts(of: $0.content ?? "").request }) {
+            return request(earlier, followedBy: after)
+        }
+        return after.last
     }
+
+    /// `request` with the go-aheads after it, each once. One carried on from an earlier compaction may have some already.
+    private static func request(_ request: String, followedBy goAheads: [String]) -> String {
+        guard !goAheads.isEmpty else { return request }
+        let asked = withoutGoAheads(request)
+        var said = asked.count < request.count
+            ? request.dropFirst(asked.count + goAheadMark.count).components(separatedBy: "\n") : []
+        for words in goAheads where !said.contains(words) { said.append(words) }
+        return asked + goAheadMark + said.joined(separator: "\n")
+    }
+
+    private static func withoutGoAheads(_ request: String) -> String {
+        request.range(of: goAheadMark, options: .backwards).map { String(request[..<$0.lowerBound]) } ?? request
+    }
+
+    /// What the user wrote in a message, without what the harness put before it and after it (a background agent's
+    /// report, a hint to the agent).
+    private static func words(of message: LLMMessage) -> String {
+        var words = message.content ?? ""
+        for opener in [notesOpener, knowledgeOpener] where words.hasPrefix(opener) {
+            if let end = words.range(of: contextEnd) { words = String(words[end.upperBound...]) }
+        }
+        for opener in ["\n\n[Automatic message", "\n\n[Harness note"] {
+            if let note = words.range(of: opener) { words = String(words[..<note.lowerBound]) }
+        }
+        return words.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Whether a message only tells the agent to go on ("continue", as the app itself suggests after a pause): the
+    /// request is what the user had asked before it.
+    static func isGoAhead(_ message: LLMMessage) -> Bool {
+        guard message.attachments?.isEmpty != false else { return false }
+        let said = words(of: message)
+        guard said.count <= 40 else { return false }
+        let plain = said.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
+        return goAheads.contains(plain)
+    }
+    private static let goAheads: Set<String> = [
+        "continue", "please continue", "continue please", "go on", "please go on", "keep going", "please keep going",
+        "carry on", "please carry on", "resume", "proceed", "please proceed", "go", "go ahead", "please go ahead", "next",
+        "try again", "retry", "yes", "yes please", "yep", "yeah", "y", "sure", "ok", "okay", "ok go", "ok continue",
+        "okay continue", "yes continue", "yes go ahead", "do it",
+    ]
 
     /// A compaction summary taken apart: the model's note, and the request carried under it.
     static func parts(of summary: String) -> (note: String, request: String?) {
@@ -226,7 +291,8 @@ public enum Compaction {
             parts(of: String(($0.content ?? "").dropFirst(summaryHeader.count)))
         }
         let previous = earlier.map { $0.note }
-        let replaced = earlier.compactMap { $0.request }.filter { $0 != request }
+        let carried = request.map(withoutGoAheads)
+        let replaced = earlier.compactMap { $0.request }.filter { withoutGoAheads($0) != carried }
         let rest = messages.filter { !isSummary($0) }
         let previousChars = previous.reduce(0) { $0 + $1.count }
         func share(_ m: LLMMessage) -> Int { m.role == .user && m.imageSource == nil ? userShare : 1 }

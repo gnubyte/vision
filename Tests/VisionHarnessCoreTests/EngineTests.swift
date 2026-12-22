@@ -287,6 +287,17 @@ final class EngineTests: XCTestCase {
                                                 arguments: #"{"target":"release"}"#)), "release")
     }
 
+    func testABlankWindowOrAreaSaysNothingAboutAScreenshot() {
+        func preview(_ tool: String, _ arguments: String) -> String {
+            Engine.preview(of: ToolCall(id: "1", name: tool, arguments: arguments))
+        }
+        XCTAssertEqual(preview("screenshot", #"{"window":"","area":"1,2,3,4"}"#), "1,2,3,4")
+        XCTAssertEqual(preview("screen_watch", #"{"window":"  ","area":"1,2,3,4"}"#), "1,2,3,4")
+        XCTAssertEqual(preview("screenshot", #"{"window":"MyGame","area":""}"#), "MyGame")
+        XCTAssertEqual(preview("screenshot", #"{"window":"","area":" "}"#), "screenshot", "the whole screen")
+        XCTAssertEqual(preview("screen_watch", #"{"window":""}"#), "screen_watch")
+    }
+
     private func makeTempDirectory() throws -> URL {
         let url = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("vision-tests-\(UUID().uuidString)")
