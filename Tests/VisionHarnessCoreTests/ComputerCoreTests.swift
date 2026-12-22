@@ -95,8 +95,12 @@ final class ToolImageEngineTests: XCTestCase {
 
     func testNoVisionModelGetsTextInsteadOfImages() async throws {
         let client = ScriptedClient(turns: [.init(text: "", calls: [ToolCall(id: "c1", name: "screenshot", arguments: "{}")]), .init(text: "ok")])
-        let result = try await engine(client, vision: false).run(messages: [], userText: "look", sink: { _ in })
+        let shown = LockedList()
+        let result = try await engine(client, vision: false).run(messages: [], userText: "look", sink: { event in
+            if case .toolImages(let id, let images) = event { shown.add("\(id): \(images.count)") }
+        })
         XCTAssertNil(result.messages.first { $0.imageSource != nil })
+        XCTAssertEqual(shown.items, ["c1: 1"], "the user still sees what was captured")
         let tool = result.messages.first { $0.role == .tool }
         XCTAssertTrue(tool?.content?.contains("can't take images") ?? false)
     }
@@ -113,6 +117,8 @@ final class ToolImageEngineTests: XCTestCase {
         XCTAssertTrue(asked.items[0].contains("Screen access"))
         XCTAssertTrue(grants.has(.observe))
         XCTAssertFalse(grants.has(.control))
+        grants.revoke(.observe)
+        XCTAssertFalse(grants.has(.observe), "an approval lent for one run can be taken back")
     }
 
     func testDeclinedScreenAccessReturnsDenial() async throws {

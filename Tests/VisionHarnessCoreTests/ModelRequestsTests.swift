@@ -625,6 +625,7 @@ final class CompactionBudgetTests: XCTestCase {
         XCTAssertFalse(CompactionBudget(ceiling: 0).allowed)
         XCTAssertEqual(CompactionBudget.ceiling(steps: 100), 20)
         XCTAssertEqual(CompactionBudget.ceiling(steps: 10), 4)
+        XCTAssertEqual(CompactionBudget.ceiling(steps: nil), .max, "a run without a step cap compacts for as long as it helps")
     }
 
     func testToolResultsTakeOnlyTheirShareOfASmallWindow() {

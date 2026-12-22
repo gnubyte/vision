@@ -111,12 +111,34 @@ extension View {
     }
 }
 
-/// A picture at full size in a sheet, with Copy, Save… and Done.
+/// A picture at full size in a sheet, with Copy, Save… and Done. The sheet opens as large as the picture, as far as
+/// the screen has room for it.
 struct EnlargedImageSheet: View {
     let item: EnlargedImage
     let done: () -> Void
 
+    /// What the buttons, the spacing and the padding take beside the picture.
+    static let chrome = CGSize(width: 28, height: 70)
+    static let smallest = CGSize(width: 640, height: 420)
+
+    /// The sheet's size for a picture of `pixels`, on a screen with `screen` points to give: the picture's own size
+    /// when that fits (a pixel a point), scaled down to fit when it doesn't, never smaller than `smallest`.
+    static func size(for pixels: CGSize, on screen: CGSize) -> CGSize {
+        let room = CGSize(width: max(smallest.width, screen.width * 0.9) - chrome.width,
+                          height: max(smallest.height, screen.height * 0.85) - chrome.height)
+        let scale = min(1, room.width / max(1, pixels.width), room.height / max(1, pixels.height))
+        return CGSize(width: max(smallest.width, (pixels.width * scale + chrome.width).rounded()),
+                      height: max(smallest.height, (pixels.height * scale + chrome.height).rounded()))
+    }
+
+    private var fittedSize: CGSize {
+        let pixels = ImageSize.dimensions(of: item.data).map { CGSize(width: $0.width, height: $0.height) }
+        return Self.size(for: pixels ?? CGSize(width: 872, height: 570),
+                         on: (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame.size ?? CGSize(width: 1440, height: 860))
+    }
+
     var body: some View {
+        let fitted = fittedSize
         VStack(spacing: 10) {
             if let image = NSImage(data: item.data) {
                 Image(nsImage: image).resizable().scaledToFit()
@@ -130,7 +152,8 @@ struct EnlargedImageSheet: View {
             }
         }
         .padding(14)
-        .frame(minWidth: 640, idealWidth: 900, maxWidth: 1400, minHeight: 420, idealHeight: 640, maxHeight: 1000)
+        .frame(minWidth: Self.smallest.width, idealWidth: fitted.width, maxWidth: max(1400, fitted.width),
+               minHeight: Self.smallest.height, idealHeight: fitted.height, maxHeight: max(1000, fitted.height))
     }
 }
 

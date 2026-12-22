@@ -141,7 +141,9 @@ public final class RunProgress: @unchecked Sendable {
 
 
 public struct EngineConfig: Sendable {
-    public var maxIterations: Int
+    /// The most steps (model calls) one run may take. Nil: no cap — the run goes on until the model is done, the
+    /// user stops it, or an error ends it.
+    public var maxIterations: Int?
     public var toolTimeout: TimeInterval
     public var model: String
     public var temperature: Double?
@@ -151,7 +153,7 @@ public struct EngineConfig: Sendable {
     /// Nil disables in-run compaction.
     public var contextWindow: Int?
     /// The most times one run may compact, as a runaway guard (0 = never). Nil = automatic: a run keeps compacting
-    /// for as long as compacting works (see `CompactionBudget`), up to a fifth of its step budget.
+    /// for as long as compacting works (see `CompactionBudget`), up to a fifth of its step budget when it has one.
     public var maxCompactions: Int?
     /// Thinking level sent with every model call; nil = the provider default.
     public var thinking: ThinkingLevel?
@@ -187,7 +189,7 @@ public struct EngineConfig: Sendable {
     /// The server said how many pictures it really takes: the host remembers it for the route.
     public var onImageLimit: (@Sendable (Int) -> Void)?
 
-    public init(maxIterations: Int = 30, toolTimeout: TimeInterval = 300,
+    public init(maxIterations: Int? = 30, toolTimeout: TimeInterval = 300,
                 model: String, temperature: Double? = nil, maxOutputTokens: Int? = nil,
                 contextWindow: Int? = nil, maxCompactions: Int? = nil,
                 thinking: ThinkingLevel? = nil,
@@ -362,6 +364,7 @@ public struct Engine: Sendable {
         // what it did, instead of the run ending as if a blank were the answer.
         var ranTools = false
         var emptyReplies = 0
+        var emptyRepliesInARow = 0
         // A reply that stops short — it says what it will do next and calls nothing, writes its tool call as text
         // that didn't parse, or runs into the output limit — is asked to follow through rather than ending the run
         // (see `FollowThrough`), a bounded number of times.
@@ -424,7 +427,9 @@ public struct Engine: Sendable {
             sink(.steered(taken))
         }
 
-        for iteration in 0..<config.maxIterations {
+        // Without a cap the run ends when the model is done (or is stopped, or fails), however many steps that takes.
+        let stepLimit = config.maxIterations ?? Int.max
+        for iteration in 0..<stepLimit {
             if Task.isCancelled { throw CancellationError() }
             deliverSteering()
 
@@ -591,10 +596,11 @@ public struct Engine: Sendable {
             // Nothing came back, in the middle of the work, and the model has said nothing all run — or the last
             // thing it said was what it would do next: ask again (the blank itself is left out of the transcript —
             // some servers refuse an empty assistant turn).
-            if calls.isEmpty, ranTools, emptyReplies < 2,
+            if calls.isEmpty, ranTools, emptyRepliesInARow < 2, emptyReplies < FollowThrough.allowance(2, step: iteration),
                lastReplyText.isEmpty || FollowThrough.announcement(in: lastReplyText) != nil,
                text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 emptyReplies += 1
+                emptyRepliesInARow += 1
                 messages.append(LLMMessage(
                     role: .user,
                     content: "[Automatic message, not from the user: your last reply was empty. If the work is done, say in a sentence or two what you did and what the result is. If it isn't, carry on with the next step.]",
@@ -623,7 +629,8 @@ public struct Engine: Sendable {
             if calls.isEmpty {
                 // Stopped short of what it said it would do (or cut off, or a call that didn't parse): one more
                 // turn, asking for the call — or, if the work really is done, the result.
-                if followUpsInARow < FollowThrough.maxInARow, followUps < FollowThrough.maxPerRun,
+                if followUpsInARow < FollowThrough.maxInARow,
+                   followUps < FollowThrough.allowance(FollowThrough.maxPerRun, step: iteration),
                    let gap = FollowThrough.gap(in: text, finishReason: finishReason, workedWithTools: ranTools) {
                     followUps += 1
                     followUpsInARow += 1
@@ -643,7 +650,7 @@ public struct Engine: Sendable {
                 }
                 // The user wrote while this answer streamed: answer that too before the run ends. (Not on the last
                 // step the budget allows: the message then waits for the caller, who sends it as the next turn.)
-                if steering?.hasWaiting == true, iteration + 1 < config.maxIterations { continue }
+                if steering?.hasWaiting == true, iteration + 1 < stepLimit { continue }
                 sink(.finished(usage: usage))
                 return RunResult(messages: messages, usage: usage, deniedCount: denied,
                                  finalText: finalText, lastPromptTokens: lastPromptTokens,
@@ -653,6 +660,7 @@ public struct Engine: Sendable {
             // -- Tool turns --
             ranTools = true
             followUpsInARow = 0
+            emptyRepliesInARow = 0
             var toolImages: [(tool: String, images: [MessageAttachment])] = []
 
             // Everything that happens once a call has a result: todos, redaction, images, file
@@ -667,11 +675,12 @@ public struct Engine: Sendable {
                 let secrets = vault?.valuesForRedaction() ?? []
                 var resultOutput = secrets.isEmpty ? result.output : VaultPlaceholders.redact(result.output, values: secrets)
                 if !result.images.isEmpty {
+                    // The user sees what was captured even when the model can't.
+                    sink(.toolImages(id: call.id, images: result.images))
                     if config.visionEnabled {
                         toolImages.append((call.name, result.images))
-                        sink(.toolImages(id: call.id, images: result.images))
                     } else {
-                        resultOutput += "\n(\(result.images.count) image(s) not shown: the selected model can't take images. Use text tools — ui_tree, process_read, logs — instead.)"
+                        resultOutput += "\n(\(result.images.count) image(s) shown to the user but not to you: the selected model can't take images. Use text tools — ui_tree, process_read, logs — to check them yourself.)"
                     }
                 }
                 if !result.files.isEmpty {
@@ -1163,8 +1172,11 @@ struct CompactionBudget: Sendable {
     init(ceiling: Int) { self.ceiling = max(0, ceiling) }
 
     /// The automatic ceiling for a run of `steps` steps: a fifth of them, and never fewer than the four a run
-    /// always had.
-    static func ceiling(steps: Int) -> Int { max(4, steps / 5) }
+    /// always had. A run with no step cap has no ceiling either: only compactions that stop helping end it.
+    static func ceiling(steps: Int?) -> Int {
+        guard let steps else { return .max }
+        return max(4, steps / 5)
+    }
 
     var allowed: Bool { done < ceiling && fruitlessInARow < Self.fruitlessLimit }
 

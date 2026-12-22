@@ -61,6 +61,8 @@ public final class AppConfig {
         static let periscopeCapture = "periscope.capture.v1"
         static let periscopeFolder = "periscope.folder.v1"
         static let waitOutUsageLimits = "limits.waitOut.v1"
+        static let turnStepCap = "turn.stepCap.v1"
+        static let goalScreenshots = "goal.offerScreenshot.v1"
         static let knowledgeFolder = "knowledge.folder.v1"
         static let knowledgeDefaultPack = "knowledge.defaultPack.v1"
         static let knowledgeInChats = "knowledge.inChats.v1"
@@ -177,6 +179,19 @@ public final class AppConfig {
     /// When a provider answers 429 with a usage window (Kimi Code's five-hour limit and the like), wait until it
     /// resets and carry on by itself, instead of failing the turn.
     public var waitOutUsageLimits = true { didSet { save(waitOutUsageLimits, Keys.waitOutUsageLimits) } }
+
+    // How far one turn goes.
+    /// The most steps (a model call and the tools it asks for) one turn of a chat takes before it pauses for the
+    /// user. Nil, the default: no cap — it works until it is done, the user stops it or an error ends it, as a
+    /// `/goal` does. With a cap, a `/goal` or a queue task still carries on past it, in a new round.
+    public var turnStepCap: Int? { didSet { save(turnStepCap, Keys.turnStepCap) } }
+    /// What the cap starts at when it is switched on. (It was the fixed limit until 0.24. Work on the screen takes
+    /// two steps an action — act, then look — so a much smaller one pauses a GUI task after a few clicks.)
+    public static let suggestedTurnStepCap = 100
+    public static let turnStepCapRange = 5...10_000
+
+    /// When a goal finishes with something to look at, offer to take a screenshot of it.
+    public var offersGoalScreenshots = true { didSet { save(offersGoalScreenshots, Keys.goalScreenshots) } }
 
     // The plan panel.
     /// Whether the plan panel is showing (it follows whichever chat is selected).
@@ -657,6 +672,10 @@ public final class AppConfig {
         periscopeCapture = defaults.bool(forKey: Keys.periscopeCapture)
         periscopeFolder = defaults.string(forKey: Keys.periscopeFolder) ?? ""
         waitOutUsageLimits = defaults.object(forKey: Keys.waitOutUsageLimits) as? Bool ?? true
+        turnStepCap = (defaults.object(forKey: Keys.turnStepCap) as? Int).map {
+            min(max($0, Self.turnStepCapRange.lowerBound), Self.turnStepCapRange.upperBound)
+        }
+        offersGoalScreenshots = defaults.object(forKey: Keys.goalScreenshots) as? Bool ?? true
         knowledgeFolder = defaults.string(forKey: Keys.knowledgeFolder) ?? ""
         knowledgeDefaultPack = defaults.string(forKey: Keys.knowledgeDefaultPack) ?? "My Knowledge"
         knowledgeInChats = defaults.object(forKey: Keys.knowledgeInChats) as? Bool ?? true

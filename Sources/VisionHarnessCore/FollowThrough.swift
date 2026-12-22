@@ -11,7 +11,7 @@ import Foundation
 // an automatic follow-up asking for the call (or, if the work really is done, the result) instead of ending the run.
 // It is deliberately narrow: only the reply's closing words count, a question to the user or anything that hands the
 // turn back ("let me know", "if you'd like", "once you…") never does, and the engine asks at most `maxInARow` times in
-// a row and `maxPerRun` times per run. Nothing runs on the model's behalf: the follow-up only hands the turn back to
+// a row and `maxPerRun` times per hundred steps. Nothing runs on the model's behalf: the follow-up only hands the turn back to
 // it, and any call it then makes goes through the usual permission checks. (Qwen's live harness, a voice assistant,
 // declines to repair spoken promises at all — there a promise is not the user's authorization. Here the user has
 // already given the task.)
@@ -29,8 +29,13 @@ public enum FollowThrough {
 
     /// Follow-ups in a row (no tool call in between) before the run is allowed to end anyway.
     public static let maxInARow = 2
-    /// Follow-ups in one run.
+    /// Follow-ups in a run's first hundred steps, and in every hundred after that (see `allowance`).
     public static let maxPerRun = 6
+
+    /// How many automatic follow-ups a run may have had by `step`: `base` for every hundred steps. A chat has no step
+    /// cap by default, and a fixed count would end a run of thousands of steps early over a handful of stops that
+    /// each led to more work.
+    public static func allowance(_ base: Int, step: Int) -> Int { base * (1 + max(0, step) / 100) }
     /// Tags the automatic message (`LLMMessage.imageSource`), so it is never taken for the user's own words.
     public static let source = "follow-through"
 

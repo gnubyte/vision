@@ -29,7 +29,7 @@ final class FollowThroughEngineTests: XCTestCase {
         func listModels() async throws -> [String] { ["m"] }
     }
 
-    private func run(_ script: Script, iterations: Int = 12) async throws -> RunResult {
+    private func run(_ script: Script, iterations: Int? = 12) async throws -> RunResult {
         let root = URL(fileURLWithPath: NSTemporaryDirectory())
         let engine = Engine.autoApproving(client: script, registry: ToolRegistry(tools: [EchoTool()]),
                                           systemPrompt: "system",
@@ -61,6 +61,39 @@ final class FollowThroughEngineTests: XCTestCase {
         XCTAssertEqual(followUps(result).count, FollowThrough.maxInARow)
         XCTAssertEqual(result.finalText, "Let me check.")
         XCTAssertFalse(result.hitIterationLimit)
+    }
+
+    /// `count` steps that each call the tool with something different.
+    private func work(_ count: Int, from start: Int = 0) -> [Script.Turn] {
+        (start..<start + count).map { .init(calls: [ToolCall(id: "w\($0)", name: "echo", arguments: JSONString(#"{"text":"step \#($0)"}"#))]) }
+    }
+
+    func testWithoutAStepCapARunGoesOnUntilTheModelIsDone() async throws {
+        let result = try await run(Script(work(260) + [.init(text: "All 260 done.")]), iterations: nil)
+        XCTAssertEqual(result.finalText, "All 260 done.")
+        XCTAssertFalse(result.hitIterationLimit)
+        XCTAssertEqual(result.messages.filter { $0.role == .tool }.count, 260)
+    }
+
+    func testAStepCapStillPausesTheRun() async throws {
+        let result = try await run(Script(work(20)), iterations: 5)
+        XCTAssertTrue(result.hitIterationLimit)
+        XCTAssertEqual(result.messages.filter { $0.role == .tool }.count, 5)
+    }
+
+    /// Stops short now and then over a long run: each one led to more work, so none of them may end it.
+    func testALongRunIsFollowedThroughAsOftenAsItNeeds() async throws {
+        XCTAssertEqual(FollowThrough.allowance(6, step: 99), 6)
+        XCTAssertEqual(FollowThrough.allowance(6, step: 100), 12)
+        var turns: [Script.Turn] = []
+        for block in 0..<8 {
+            turns += work(30, from: block * 100)
+            turns.append(.init(text: "Now let me echo the next batch."))
+        }
+        turns += work(1, from: 9_000) + [.init(text: "Every batch is done.")]
+        let result = try await run(Script(turns), iterations: nil)
+        XCTAssertEqual(result.finalText, "Every batch is done.")
+        XCTAssertEqual(followUps(result).count, 8, "more than the six a hundred steps allow")
     }
 
     func testAConversationalPromiseBeforeAnyToolWorkEndsTheRun() async throws {

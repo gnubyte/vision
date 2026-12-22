@@ -75,9 +75,35 @@ public struct CompactionNote: Hashable, Sendable {
     }
 }
 
+/// Pictures of a goal's finished work, taken when the user asked to see it (see `GoalScreenshot`). They are kept on
+/// disk at the size they were captured (`AttachmentStore`), so the popup shows the real thing and the chat still has
+/// them after a relaunch.
+public struct WorkShots: Codable, Hashable, Sendable {
+    /// The goal they show the result of.
+    public var goal: String
+    public var pictures: [AttachmentReference]
+
+    public init(goal: String, pictures: [AttachmentReference]) {
+        self.goal = goal
+        self.pictures = pictures
+    }
+
+    /// The pictures as they are kept in the chat's log (the goal is the row's text).
+    public var stored: String? {
+        (try? JSONEncoder().encode(pictures)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// Read back from a log row; nil when it holds no pictures.
+    public init?(goal: String?, stored: String?) {
+        guard let stored, let pictures = try? JSONDecoder().decode([AttachmentReference].self, from: Data(stored.utf8)),
+              !pictures.isEmpty else { return nil }
+        self.init(goal: goal ?? "", pictures: pictures)
+    }
+}
+
 /// One row of the transcript.
 ///
-/// Messages, tool calls, todo snapshots, and compaction markers share one
+/// Messages, tool calls, todo snapshots, screenshots of finished work and compaction markers share one
 /// ordered list so a tool call renders exactly where it happened — between the
 /// assistant text that preceded it and the text that followed.
 public struct ChatEntry: Identifiable, Hashable, Sendable {
@@ -86,6 +112,7 @@ public struct ChatEntry: Identifiable, Hashable, Sendable {
         case tool(ToolActivity)
         case todos([TodoItem])
         case compaction(CompactionNote)
+        case shots(WorkShots)
     }
 
     public let id: String
@@ -110,6 +137,11 @@ public struct ChatEntry: Identifiable, Hashable, Sendable {
 
     public var compaction: CompactionNote? {
         if case .compaction(let note) = kind { return note }
+        return nil
+    }
+
+    public var shots: WorkShots? {
+        if case .shots(let shots) = kind { return shots }
         return nil
     }
 }
@@ -305,6 +337,19 @@ public final class SessionVM: Identifiable {
     /// The saved progress of this chat's last unfinished `/goal` (rounds, plan steps, last summary), written
     /// every round and kept until the goal completes; `/goal-resume` restarts from it.
     public var goalCheckpoint: GoalCheckpoint?
+    /// After a goal that finished with something to look at: the offer above the composer to take a picture of it
+    /// (see `AppTransport.offerGoalScreenshot`). Gone when the user answers it or the chat starts on something else.
+    /// Not kept across launches.
+    public var screenshotOffer: ScreenshotOffer?
+    public struct ScreenshotOffer: Hashable, Sendable {
+        public var goal: String
+        public var reason: VisualWork.Reason
+
+        public init(goal: String, reason: VisualWork.Reason) {
+            self.goal = goal
+            self.reason = reason
+        }
+    }
     /// What the sensitive-data shield masked before sending, by the assistant entry it belongs to (a chip on that
     /// turn). Counts only — never the values.
     public var masked: [String: ShieldReport] = [:]
@@ -507,6 +552,12 @@ public final class SessionVM: Identifiable {
         var index = entries.endIndex
         while index > entries.startIndex, entries[index - 1].message?.steer == .waiting { index -= 1 }
         return index
+    }
+
+    /// Show the pictures of a goal's finished work.
+    public func appendShots(_ shots: WorkShots, at: Date = .now) {
+        entries.insert(ChatEntry(at: at, kind: .shots(shots)), at: insertionIndex)
+        updatedAt = .now
     }
 
     // MARK: Messages sent while the agent works

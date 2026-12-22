@@ -406,6 +406,9 @@ struct GuardianSettings: View {
             case .compaction(let note):
                 return .init(kind: "compaction", text: note.summary, toolName: nil, argSummary: "\(note.removed)",
                              output: nil, isError: false, at: entry.at)
+            case .shots(let shots):
+                return .init(kind: "shots", text: shots.goal, toolName: nil, argSummary: nil,
+                             output: shots.stored, isError: false, at: entry.at)
             }
         }
         return Chat(id: vm.id, title: vm.title, cwd: vm.cwd, rows: rows)
@@ -439,6 +442,10 @@ struct GuardianSettings: View {
             case "compaction":
                 entries.append(ChatEntry(at: at, kind: .compaction(
                     .init(removed: Int(row.argSummary ?? "") ?? 0, summary: row.text ?? "", at: at))))
+            case "shots":
+                if let shots = WorkShots(goal: row.text, stored: row.output) {
+                    entries.append(ChatEntry(at: at, kind: .shots(shots)))
+                }
             default: break
             }
         }

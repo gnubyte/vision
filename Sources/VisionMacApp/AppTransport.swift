@@ -166,7 +166,9 @@ public final class AppTransport {
     @ObservationIgnored private var awakeActivity: NSObjectProtocol?
     @ObservationIgnored private var watchingAwake = false
     @ObservationIgnored private var keepAwakeCheck: Task<Void, Never>?
-    @ObservationIgnored private var runTasks: [String: Task<Void, Never>] = [:] {
+    /// The runs taking a picture of a finished goal, by chat (see AppTransport+GoalScreenshot).
+    @ObservationIgnored var shotRuns: [String: ShotRun] = [:]
+    @ObservationIgnored var runTasks: [String: Task<Void, Never>] = [:] {
         // Every run ends by clearing its entry: whatever was waiting for that chat to be idle looks again.
         didSet { if !idleWaiters.isEmpty { wakeIdleWaiters() } }
     }
@@ -285,6 +287,8 @@ public final class AppTransport {
         /// Whether a Periscope engine is running (it adds the periscope tool), and the knowledge folders.
         var periscope = false
         var knowledge: [String] = []
+        /// The turn cap from Settings (nil: none).
+        var turnStepCap: Int? = nil
     }
 
     /// Everything about skills one turn needs: what exists, what's on, and the prompt text.
@@ -437,12 +441,6 @@ public final class AppTransport {
         let sorted = sessions.sorted { $0.updatedAt > $1.updatedAt }
         if !sorted.elementsEqual(sessions, by: ===) { sessions = sorted }
     }
-
-    /// Steps one turn of a chat may take before it pauses for the user ("continue"). Work on the screen costs two
-    /// steps an action — act, then look — so the engine's own default of 30 paused a GUI task after about a dozen
-    /// clicks, which read as the model giving up. A run that goes in circles is still caught by the repeated-failure
-    /// note, and Stop ends any run.
-    static let chatStepLimit = 100
 
     public static let defaultSystemPrompt = """
     You are a capable coding agent running inside a native macOS app, working in the user's project folder.
@@ -668,6 +666,7 @@ public final class AppTransport {
         fileLedgers[id] = nil
         vaultGrants[id] = nil
         steeringInboxes[id] = nil
+        shotRuns[id] = nil
         steerSaves[id] = nil
         rosters[id] = nil
         agentQueuedCount[id] = nil
@@ -1540,7 +1539,8 @@ public final class AppTransport {
 
     /// A turn ended: record it for Periscope (unjudged until the person reacts).
     func periscopeRecord(_ vm: SessionVM, profile: ProviderProfile, result: RunResult) {
-        guard periscopeRecords(vm, profile: profile) else { return }
+        // (A turn that only photographs finished work is no example of anything to learn.)
+        guard shotRuns[vm.id] == nil, periscopeRecords(vm, profile: profile) else { return }
         let capture = periscopeCapture(for: vm)
         let title = vm.title, model = profile.model, route = profile.displayName
         let transcript = result.messages, answer = result.finalText
@@ -1702,6 +1702,9 @@ public final class AppTransport {
         vm.running = true
         vm.stopping = false
         vm.runGeneration &+= 1
+        // The chat is on to something else: an offer to picture the last goal's result has passed.
+        vm.screenshotOffer = nil
+        dropStaleShotRun(vm)
         cancelNaming(vm.id, onlyIfAsking: true)
         if turn { log.updateMeta(vm.id) { $0.turnStartedAt = .now } }
         reconcileKeepAwake()
@@ -2083,6 +2086,10 @@ public final class AppTransport {
                 let removed = Int(row.argSummary ?? "") ?? 0
                 entries.append(ChatEntry(at: row.at, kind: .compaction(
                     .init(removed: removed, summary: row.text ?? "", at: row.at))))
+            case "shots":
+                if let shots = WorkShots(goal: row.text, stored: row.output) {
+                    entries.append(ChatEntry(at: row.at, kind: .shots(shots)))
+                }
             default: break
             }
         }
@@ -2125,7 +2132,7 @@ public final class AppTransport {
             case .tool(let activity):
                 let head = "\(activity.name)(\(activity.preview))"
                 pendingTools.append("- \(head) → \(activity.summary ?? (activity.isOk == false ? "failed" : "ok"))")
-            case .todos:
+            case .todos, .shots:
                 continue
             case .compaction(let note):
                 // A compacted transcript starts from its summary: everything
@@ -2300,7 +2307,8 @@ public final class AppTransport {
                                                                only: integrations))
         let registry = builtins.adding(extra)
 
-        var engineConfig = EngineConfig(maxIterations: Self.chatStepLimit,
+        // (No cap unless the user set one: a chat works until it's done.)
+        var engineConfig = EngineConfig(maxIterations: config.turnStepCap,
                                         model: model,
                                         temperature: (client as? any ProviderClient)?.profile.temperature,
                                         maxOutputTokens: (client as? any ProviderClient)?.profile.maxOutputTokens,
@@ -2801,7 +2809,7 @@ public final class AppTransport {
         return fresh
     }
 
-    private func grants(for sessionID: String) -> ComputerGrants {
+    func grants(for sessionID: String) -> ComputerGrants {
         if let existing = computerGrants[sessionID] { return existing }
         let fresh = ComputerGrants()
         computerGrants[sessionID] = fresh
@@ -3298,7 +3306,7 @@ public final class AppTransport {
 
     /// The same, hashed and written on a background thread: a prompt that carries pictures or PDFs is megabytes,
     /// and keeping them used to hold up the main thread as the message was sent.
-    private func keepOffMain(_ items: [MessageAttachment]) async -> [AttachmentReference]? {
+    func keepOffMain(_ items: [MessageAttachment]) async -> [AttachmentReference]? {
         guard !items.isEmpty else { return nil }
         let store = attachments
         return await Task.detached(priority: .userInitiated) { items.map { store.reference($0) } }.value
@@ -3517,7 +3525,7 @@ public final class AppTransport {
         return failures
     }
 
-    private func runTurn(_ vm: SessionVM, text: String, attachments: [MessageAttachment] = [],
+    func runTurn(_ vm: SessionVM, text: String, attachments: [MessageAttachment] = [],
                          goal: String? = nil, modelText: String? = nil, resumingGoal: Bool = false) async {
         let sessionID = vm.id
         // (A naming request already talking to the model stops: it never runs beside the chat's own turn.)
@@ -3783,6 +3791,7 @@ public final class AppTransport {
                             notice("✅ Goal complete after \(round) round\(round == 1 ? "" : "s") — elapsed \(Date().timeIntervalSince(goalStartedAt).formattedDuration).")
                         }
                         checkpointEnd = nil
+                        offerGoalScreenshot(vm, goal: goal, since: goalStartedAt, generation: generation)
                         return .complete
                     case .blocked(let why):
                         if !auto {
@@ -4280,7 +4289,8 @@ public final class AppTransport {
                             devices: deviceBlock(for: vm), integrations: config.configuredIntegrations,
                             waitsOutUsageLimits: config.waitOutUsageLimits,
                             periscope: PeriscopeEngine.discover() != nil,
-                            knowledge: config.knowledgeRoots.map(\.path) + [config.knowledgeDefaultPack])
+                            knowledge: config.knowledgeRoots.map(\.path) + [config.knowledgeDefaultPack],
+                            turnStepCap: config.turnStepCap)
         if let previous = engineKeys[sessionID], previous.profile.model != profile.model {
             vm.note("The server is now serving `\(profile.model)` (was `\(previous.profile.model)`) — switched to it, \(window.formatted())-token window.")
         }
@@ -4373,8 +4383,8 @@ public final class AppTransport {
         if result.deniedCount > 0 {
             vm.note("\(result.deniedCount) tool call(s) were denied.")
         }
-        if result.hitIterationLimit, vm.goal == nil {
-            vm.note("Paused after \(engine.config.maxIterations) steps. Say “continue” to keep going, or use `/goal` for long tasks.")
+        if result.hitIterationLimit, vm.goal == nil, let cap = engine.config.maxIterations {
+            vm.note("Paused after \(cap) steps, the turn cap in Settings ▸ General. Say “continue” to keep going, or turn the cap off there to let chats run until they're done.")
         }
         if vm.isAgent, vm.person == nil, config.agentSavesSkills {
             // A long turn is the moment a procedure is worth writing down.
@@ -4531,6 +4541,8 @@ public final class AppTransport {
                            output: output, isError: !ok, edits: edits)
 
         case .toolImages(let id, let images):
+            // A picture of a finished goal is kept as it was captured, not as the small copy the card shows.
+            collectShots(vm, toolID: id, images: images)
             // The small copies are made off the main thread: decoding and re-encoding a Retina screenshot takes tens
             // of milliseconds, which every chat on screen would feel each time a background agent took one.
             Task { [weak vm] in
@@ -5887,6 +5899,8 @@ public final class AppTransport {
             // The removed count rides in argSummary so a reloaded divider still
             // says how much was folded away.
             return ("compaction", note.summary, "compaction", String(note.removed), nil, false)
+        case .shots(let shots):
+            return ("shots", shots.goal, nil, nil, shots.stored, false)
         }
     }
 

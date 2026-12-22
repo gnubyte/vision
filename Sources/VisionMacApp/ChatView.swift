@@ -670,6 +670,8 @@ private struct ChatComposer: View {
                 GoalBanner(goal: goal, session: session)
             } else if let checkpoint = session.goalCheckpoint, !session.running {
                 GoalResumeBanner(checkpoint: checkpoint, session: session)
+            } else if let offer = session.screenshotOffer, !session.running {
+                ScreenshotOfferBanner(offer: offer, session: session)
             }
             // Always here, and nothing while no subagent runs: only the bar reads the subagents, which change with
             // every one of their tool calls, so those redraw the bar and not the composer.
@@ -1421,6 +1423,8 @@ private struct EntryRow: View, Equatable {
             CollapsedTodoCard(items: items)
         case .compaction(let note):
             CompactionCard(note: note)
+        case .shots(let shots):
+            WorkShotsCard(shots: shots)
         }
     }
 }
