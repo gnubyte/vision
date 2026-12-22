@@ -302,7 +302,8 @@ final class NewChatTests: XCTestCase {
     }
 
     func testAnAutomationsChatStays() async throws {
-        FakeModelServer.reset { _, _ in .slow(0.3, "Done.") }
+        // (An automation works until its goal is met.)
+        FakeModelServer.reset { _, _ in .slow(0.3, "Done.\nGOAL_COMPLETE") }
         transport.runAutomation(Automation(name: "Nightly", prompt: "Check", schedule: .once(at: .now)))
         let run = try XCTUnwrap(transport.sessions.first)
         let used = usedChat()
