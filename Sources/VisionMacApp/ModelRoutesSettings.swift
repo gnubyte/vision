@@ -489,16 +489,18 @@ struct RouteRow: View {
     private var extras: some View {
         let takesSubagents = provider.isEnabled && config.allowsSubagents(provider)
         if takesSubagents || provider.kind == .bedrock {
-            HStack(alignment: .top, spacing: 8) {
-                if takesSubagents { SubagentControls(provider: provider, edit: edit) }
+            // Two lines: beside the subagents' model, "Change…" would read as changing that one.
+            VStack(alignment: .leading, spacing: 6) {
                 if provider.kind == .bedrock {
-                    Button("Change…") { model.showBedrockGuide(page: .model, route: provider) }
-                        .controlSize(.small)
-                        .help("Pick another Amazon Bedrock model or Region, or sign in with another AWS account.")
-                    Button("Sign in") { model.showBedrockGuide(page: .signIn, route: provider) }
-                        .controlSize(.small)
-                        .help("Sign in to AWS again — for when the sign-in has run out.")
+                    HStack(spacing: 8) {
+                        Button("Change…") { model.showBedrockGuide(page: .model, route: provider) }
+                            .help("Pick another Amazon Bedrock model or Region, or sign in with another AWS account.")
+                        Button("Sign in") { model.showBedrockGuide(page: .signIn, route: provider) }
+                            .help("Sign in to AWS again — for when the sign-in has run out.")
+                    }
+                    .controlSize(.small)
                 }
+                if takesSubagents { SubagentControls(provider: provider, edit: edit) }
             }
         }
     }

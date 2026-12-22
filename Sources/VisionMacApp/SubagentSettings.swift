@@ -103,7 +103,7 @@ struct SubagentControls: View {
         let served = model.transport.knownModels(of: provider)
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Text("Subagents:").font(.caption).foregroundStyle(.secondary)
+                Text("Subagents:").font(.caption).foregroundStyle(.secondary).fixedSize()
                 Picker("Subagents at a time", selection: Binding(
                     get: { config.subagentLimit(provider) },
                     set: { config.setSubagentParallel(provider.routeID, $0) })) {
@@ -138,7 +138,7 @@ struct SubagentControls: View {
         let current = AppConfig.otherSubagentModel(of: provider)
         let same = leads ? "Same model as the chat" : "Same model"
         return HStack(spacing: 8) {
-            Text("on").font(.caption).foregroundStyle(.secondary)
+            Text("on").font(.caption).foregroundStyle(.secondary).fixedSize()
             Menu {
                 Picker("The model subagents use", selection: Binding(
                     get: { current ?? "" },
