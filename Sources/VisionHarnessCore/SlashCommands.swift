@@ -114,6 +114,9 @@ public enum GoalProtocol {
     /// gives up and reports it. Each failed round is retried after a pause.
     public static let maxConsecutiveErrors = 5
 
+    /// How many rounds in a row may end going in circles (`RunResult.stalled`) before the goal stops for the user.
+    public static let maxStalledRounds = 3
+
     public enum Status: Equatable, Sendable {
         case working
         case complete
@@ -179,9 +182,10 @@ public enum GoalProtocol {
     """
 
     public static func continuationAuto(_ goal: String, round: Int, hitIterationLimit: Bool,
-                                        error: String? = nil, markerMisplaced: Bool = false) -> String {
+                                        error: String? = nil, markerMisplaced: Bool = false,
+                                        stalled: Bool = false) -> String {
         continuation(goal, round: round, hitIterationLimit: hitIterationLimit, error: error,
-                     markerMisplaced: markerMisplaced) +
+                     markerMisplaced: markerMisplaced, stalled: stalled) +
         """
 
         Reminder: unattended run — decide and move on; only `\(blockedMarker)` stops it.
@@ -189,13 +193,17 @@ public enum GoalProtocol {
     }
 
     public static func continuation(_ goal: String, round: Int, hitIterationLimit: Bool,
-                                    error: String? = nil, markerMisplaced: Bool = false) -> String {
+                                    error: String? = nil, markerMisplaced: Bool = false,
+                                    stalled: Bool = false) -> String {
         let why: String
         if markerMisplaced {
             why = "Your last reply mentioned \(completeMarker)/\(blockedMarker) but not as its final line, so it did not count. "
                 + "If the goal is done, reply with a short summary ending in a line that contains only \(completeMarker)."
         } else if let error {
             why = "The previous round was cut short by an error (\(error.prefix(300))). Check what state things are in and carry on."
+        } else if stalled {
+            why = "The last round was stopped because the same calls kept failing the same way. Don't make them again: "
+                + "look at the real state of things and go at it another way."
         } else if hitIterationLimit {
             why = "You were cut off mid-work by the per-turn step limit. Pick up exactly where you left off."
         } else {

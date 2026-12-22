@@ -202,8 +202,10 @@ public enum GoalScreenshot {
         \(ways.joined(separator: "\n"))
 
         Look at each capture. If it is blank, still loading, covered by something or not the finished work, put that \
-        right and capture the same thing again: the newest capture of each view is the one the user gets. One view is \
-        usually enough; take up to \(limit) different ones only when the work has that many worth seeing.
+        right and capture it again. The user gets the newest capture of each window, page address or device, up to \
+        \(limit) in all, so leave each one showing the work at its best. One is usually enough. Capture the whole \
+        window or what the tab shows, not a part of the screen and not a full-length page. Take the pictures \
+        yourself, not through a subagent: only your own reach the user.
 
         Change none of the work itself. If the picture shows something wrong, say so and leave it for the user to \
         decide. Stop anything you started only for this. Then say in one or two sentences what the picture shows. If \
@@ -214,7 +216,7 @@ public enum GoalScreenshot {
     /// One capture the run made.
     public struct Capture: Sendable {
         public var tool: String
-        /// What it was of, as its tool card says it (a window's name, a file).
+        /// What it was of: a window's name, a part of the screen ("x,y,w,h"), a page's address, a device, a file.
         public var target: String
         public var picture: MessageAttachment
 
@@ -225,16 +227,31 @@ public enum GoalScreenshot {
         }
     }
 
-    /// The captures worth keeping: the newest of each view (an earlier try at the same thing was blank, or still
-    /// loading), at most `limit`, in the order they were taken. A picture file the agent opened counts only when it
-    /// captured nothing live: next to a real capture it is usually a mock-up it compared with.
-    public static func keep(_ captures: [Capture]) -> [MessageAttachment] {
-        let live = captures.filter { $0.tool != "view_image" }
+    /// The newest capture of each view, newest `limit` of them, in the order they were taken: an earlier try at the
+    /// same thing was blank, or still loading.
+    public static func newest(_ captures: [Capture], limit: Int) -> [Capture] {
         var seen: Set<String> = []
-        var kept: [MessageAttachment] = []
-        for capture in (live.isEmpty ? captures : live).reversed() where kept.count < limit {
-            if seen.insert(capture.tool + "\u{0}" + capture.target).inserted { kept.append(capture.picture) }
+        var kept: [Capture] = []
+        for capture in captures.reversed() where kept.count < limit {
+            if seen.insert(capture.tool + "\u{0}" + capture.target).inserted { kept.append(capture) }
         }
         return kept.reversed()
+    }
+
+    /// The captures worth keeping (see `newest`). The run's last one says which kind to go by: picture files the
+    /// agent opened are the result when it ended on one (a render, or a page it could only draw to a file), and
+    /// otherwise a mock-up it compared with. A part of the screen is a look at some detail, and counts only when
+    /// nothing whole was captured.
+    public static func keep(_ captures: [Capture]) -> [MessageAttachment] {
+        let files = captures.last?.tool == "view_image"
+        let sameKind = captures.filter { ($0.tool == "view_image") == files }
+        let whole = sameKind.filter { !isPartOfScreen($0.target) }
+        return newest(whole.isEmpty ? sameKind : whole, limit: limit).map(\.picture)
+    }
+
+    /// Whether a capture's target is an area of the screen ("100, 200, 800, 600").
+    static func isPartOfScreen(_ target: String) -> Bool {
+        let parts = target.split(separator: ",", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts.allSatisfy { Double($0.trimmingCharacters(in: .whitespaces)) != nil }
     }
 }

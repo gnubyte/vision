@@ -43,16 +43,21 @@ extension AppTransport {
     func offerGoalScreenshot(_ vm: SessionVM, goal: String, since start: Date, generation: Int) {
         guard config.offersGoalScreenshots, captureMeans(for: vm).any else { return }
         let base = vm.workspaceURL
-        // (Newest first and only as far back as the goal goes: a long chat isn't walked whole.)
-        let edits = vm.fileEdits.reversed().prefix { $0.at >= start }.filter { $0.edit.operation != .deleted }
-        let files = edits.reversed().prefix(300).map { record -> String in
+        // The files it changed last, each once. (From the newest back, and only as far as the goal goes: a long chat
+        // isn't walked whole.)
+        var files: [String] = []
+        var known: Set<String> = []
+        for record in vm.fileEdits.reversed().prefix(while: { $0.at >= start }) {
+            if files.count == 300 { break }
+            guard record.edit.operation != .deleted, known.insert(record.edit.path).inserted else { continue }
             let path = record.edit.path
-            return path.hasPrefix("/") ? path : base?.appendingPathComponent(path).path ?? path
+            files.append(path.hasPrefix("/") ? path : base?.appendingPathComponent(path).path ?? path)
         }
-        let tools = Array(vm.entries.reversed().prefix { $0.at >= start }.compactMap { $0.tool?.name }.reversed())
+        let changed = Array(files.reversed())
+        let tools = Array(vm.entries.reversed().prefix(while: { $0.at >= start }).compactMap { $0.tool?.name }.reversed())
         Task { [weak self, weak vm] in
             let reason = await Task.detached(priority: .utility) {
-                VisualWork.reason(goal: goal, files: files, tools: tools, contents: AppTransport.startOfFile)
+                VisualWork.reason(goal: goal, files: changed, tools: tools, contents: AppTransport.startOfFile)
             }.value
             guard let self, let vm, let reason, sessions.contains(where: { $0 === vm }),
                   isCurrentRun(vm, generation) else { return }
@@ -94,6 +99,7 @@ extension AppTransport {
         let run = ShotRun(generation: vm.runGeneration &+ 1, lent: lent)
         shotRuns[vm.id] = run
         let request = GoalScreenshot.request(goal: offer.goal, means: means)
+        vm.screenshotOffer = nil   // taken up (it comes back if nothing is captured)
         runTasks[vm.id] = Task {
             await runTurn(vm, text: GoalScreenshot.prompt, modelText: request)
             await finishShotRun(run, offer: offer, in: vm)
@@ -104,10 +110,24 @@ extension AppTransport {
     /// Keep what the capturing run's tools captured, at full size (`apply` hands every tool's pictures here).
     func collectShots(_ vm: SessionVM, toolID: String, images: [MessageAttachment]) {
         guard let run = shotRuns[vm.id], run.generation == vm.runGeneration,
-              let tool = vm.entries.last(where: { $0.id == toolID })?.tool,
-              // (Watching the screen gives several frames: the last is how it ended up.)
-              let picture = images.last(where: { $0.kind == .image }) else { return }
-        run.captures.append(.init(tool: tool.name, target: tool.preview, picture: picture))
+              let tool = vm.entries.last(where: { $0.id == toolID })?.tool else { return }
+        let pictures = images.filter { $0.kind == .image }
+        var target = tool.preview
+        if tool.name.hasPrefix("browser_") {
+            // A page is told from another by its address: the last one the browser was sent to.
+            target = vm.entries.last(where: { $0.tool?.name == "browser_navigate" })?.tool?.preview ?? target
+        }
+        if tool.name == "browser_batch" {
+            // Several steps in one call: each picture is a view of its own.
+            for (index, picture) in pictures.enumerated() {
+                run.captures.append(.init(tool: tool.name, target: "\(target)#\(index)", picture: picture))
+            }
+        } else if let picture = pictures.last {
+            // (Watching the screen gives several frames: the last is how it ended up.)
+            run.captures.append(.init(tool: tool.name, target: target, picture: picture))
+        }
+        // Full-size pictures: what an earlier try showed isn't held on to.
+        run.captures = GoalScreenshot.newest(run.captures, limit: 3 * GoalScreenshot.limit)
     }
 
     /// The chat has begun another run while a capturing one was still on its books (Force Stop let it go): take back
@@ -133,8 +153,8 @@ extension AppTransport {
         let kept = (await keepOffMain(pictures) ?? []).filter { $0.path != nil }
         guard sessions.contains(where: { $0 === vm }) else { return }
         guard !kept.isEmpty else {
-            // Not over whatever the chat has begun since.
-            guard !vm.running else { return }
+            // Not over whatever the chat has gone on to since (after a Force Stop this can come much later).
+            guard !vm.running, isCurrentRun(vm, run.generation) else { return }
             vm.screenshotOffer = offer
             // (After an error or a Stop the chat already says what happened.)
             if !stopped, vm.entries.last?.message?.role == .assistant {

@@ -176,13 +176,17 @@ public struct ToolResult: Sendable {
     /// hands them to the model in a follow-up message: chat-completion tool
     /// messages are text-only, so images ride on an attached user message.
     public var images: [MessageAttachment]
+    /// The same pictures at the size they were captured, when `images` holds smaller copies made for the model
+    /// (one for one). Only the user is shown these.
+    public var originals: [MessageAttachment]
 
     public init(output: String, files: [FileChange] = [], todos: [TodoItem]? = nil,
-                images: [MessageAttachment] = []) {
+                images: [MessageAttachment] = [], originals: [MessageAttachment] = []) {
         self.output = output
         self.files = files
         self.todos = todos
         self.images = images
+        self.originals = originals
     }
 }
 

@@ -14,7 +14,8 @@ public enum EngineEvent: Sendable {
     /// A tool call finished. `summary` is a one-line headline; `output` is the
     /// full (already length-capped) result the UI reveals on demand.
     case toolFinished(id: String, name: String, ok: Bool, summary: String, output: String)
-    /// Images a tool produced (screenshots, frames); the UI shows them on the tool card.
+    /// Images a tool produced (screenshots, frames); the UI shows them on the tool card. At the size they were
+    /// captured when the tool kept that (`ToolResult.originals`): the model's copies are smaller.
     case toolImages(id: String, images: [MessageAttachment])
     /// Files a tool created, modified, or deleted — the editor reloads on these.
     case filesChanged([FileChange])
@@ -61,10 +62,9 @@ public struct RunResult: Sendable {
     /// when the model wrote its conclusion alongside a last tool call and then
     /// ended with an empty message, this still carries the conclusion.
     public let lastReplyText: String
-    /// True when the run was ended for going in circles (the same call with the
-    /// same result, over and over) rather than for finishing. A subagent whose
-    /// run stalled reports it as a failure. (Nothing in this engine sets it
-    /// yet: the repeat detector is a separate piece of the engine.)
+    /// True when the run was ended for going in circles (the same failing calls,
+    /// over and over, see `CircleWatch`) rather than for finishing. A subagent
+    /// whose run stalled reports it as a failure.
     public let stalled: Bool
     /// Tokens, decode speed and timing over the run's model calls, for the reply's footer. Nil when no call
     /// finished.
@@ -161,8 +161,8 @@ public struct EngineConfig: Sendable {
     /// older ones are replaced by a short note so a long debugging session
     /// doesn't fill the window with stale pictures.
     public var maxToolImageMessages: Int
-    /// False when the model can't take images: tool images are dropped and the
-    /// tool result says so, so the agent falls back to text (logs, ui_tree).
+    /// False when the model can't take images: tool images go to the user only,
+    /// and the tool result says so, so the agent falls back to text (logs, ui_tree).
     public var visionEnabled: Bool
     /// How model calls that fail transiently (timeouts, server down, overloaded)
     /// are retried. Standard: indefinitely, with backoff, until cancelled.
@@ -356,9 +356,8 @@ public struct Engine: Sendable {
         var compactions = CompactionBudget(ceiling: config.maxCompactions ?? CompactionBudget.ceiling(steps: config.maxIterations))
         // The same failing call made again and again (the same edit that doesn't match, the same command that
         // fails): after the third identical failure in a row the result says so, which is usually what it takes
-        // for a model to change course instead of spending the whole step budget.
-        var repeatedFailure = ""
-        var repeatedFailures = 0
+        // for a model to change course. One that never does is stopped (see `CircleWatch`).
+        var circles = CircleWatch()
         // A model that has been working with tools and then sends back nothing at all (reasoning only, or a tool
         // call so malformed it didn't parse) hasn't finished: it is asked once or twice to carry on or to say
         // what it did, instead of the run ending as if a blank were the answer.
@@ -421,8 +420,7 @@ public struct Engine: Sendable {
             guard !taken.isEmpty else { return }
             messages.append(steeringMessage(for: taken))
             // A new instruction is progress: the same call failing before it is not "again" after it.
-            repeatedFailure = ""
-            repeatedFailures = 0
+            circles.startOver()
             progress?.update(messages)
             sink(.steered(taken))
         }
@@ -676,26 +674,21 @@ public struct Engine: Sendable {
                 var resultOutput = secrets.isEmpty ? result.output : VaultPlaceholders.redact(result.output, values: secrets)
                 if !result.images.isEmpty {
                     // The user sees what was captured even when the model can't.
-                    sink(.toolImages(id: call.id, images: result.images))
+                    sink(.toolImages(id: call.id, images: result.originals.isEmpty ? result.images : result.originals))
                     if config.visionEnabled {
                         toolImages.append((call.name, result.images))
                     } else {
-                        resultOutput += "\n(\(result.images.count) image(s) shown to the user but not to you: the selected model can't take images. Use text tools — ui_tree, process_read, logs — to check them yourself.)"
+                        // (A subagent's captures reach nobody: only the chat's own are on its cards.)
+                        let whose = config.depth == 0 ? "shown to the user but not to you" : "captured but not shown to you"
+                        resultOutput += "\n(\(result.images.count) image(s) \(whose): the selected model can't take images. Use text tools — ui_tree, process_read, logs — to check them yourself.)"
                     }
                 }
                 if !result.files.isEmpty {
                     sink(.filesChanged(result.files))
                 }
-                if resultOutput.hasPrefix("Error:") {
-                    let signature = call.name + "\u{0}" + call.arguments.raw + "\u{0}" + resultOutput
-                    repeatedFailures = signature == repeatedFailure ? repeatedFailures + 1 : 1
-                    repeatedFailure = signature
-                    if repeatedFailures >= 3 {
-                        resultOutput += "\n\n[This exact call has now failed \(repeatedFailures) times in a row with the same error. Making it again will not help: change the approach (re-read the file, use different arguments or another tool), or tell the user what is in the way.]"
-                    }
-                } else {
-                    repeatedFailure = ""
-                    repeatedFailures = 0
+                circles.note(call, output: resultOutput, failed: resultOutput.hasPrefix("Error:"))
+                if circles.sameFailureInARow >= 3 {
+                    resultOutput += "\n\n[This exact call has now failed \(circles.sameFailureInARow) times in a row with the same error. Making it again will not help: change the approach (re-read the file, use different arguments or another tool), or tell the user what is in the way.]"
                 }
                 // The start and the end, with the gap marked — never the end alone, which dropped the top of a
                 // file or the first search hits without saying so.
@@ -742,6 +735,7 @@ public struct Engine: Sendable {
                 // oversized call again; say what happened instead, and run nothing.
                 if finishReason == "length", call.id == calls.last?.id, Self.argumentsWereCutOff(call.arguments.raw) {
                     let msg = "Error: this tool call was cut off by the output-token limit before its arguments were complete, so nothing ran. Send a smaller call: write a large file in several parts, or use edit to change a file instead of rewriting it."
+                    circles.note(call, output: msg, failed: true)
                     messages.append(.toolResult(id: call.id, name: call.name, output: msg))
                     progress?.update(messages)
                     sink(.toolFinished(id: call.id, name: call.name, ok: false,
@@ -764,6 +758,7 @@ public struct Engine: Sendable {
                 if !ok {
                     denied += 1
                     let msg = "Permission denied: \(denyReason). Do not retry the same action; tell the user what you wanted to do and why, and stop."
+                    circles.note(call, output: msg, failed: true)
                     messages.append(.toolResult(id: call.id, name: call.name, output: msg))
                     progress?.update(messages)
                     sink(.toolFinished(id: call.id, name: call.name, ok: false,
@@ -781,6 +776,7 @@ public struct Engine: Sendable {
                     arguments = JSONString(raw)
                 case .refused(let msg):
                     if Task.isCancelled { throw CancellationError() }
+                    circles.note(call, output: msg, failed: true)
                     messages.append(.toolResult(id: call.id, name: call.name, output: msg))
                     progress?.update(messages)
                     sink(.toolFinished(id: call.id, name: call.name, ok: false,
@@ -809,6 +805,14 @@ public struct Engine: Sendable {
             if !reports.isEmpty {
                 progress?.noteReports(reports)
                 progress?.update(messages)
+            }
+            // The same failures over and over with nothing new in between: with no step cap, this is what ends a run
+            // that will never finish. (Not over something the user or a background agent has just said.)
+            if circles.isStuck, reports.isEmpty, steering?.hasWaiting != true {
+                sink(.finished(usage: usage))
+                return RunResult(messages: messages, usage: usage, deniedCount: denied,
+                                 finalText: finalText, lastPromptTokens: lastPromptTokens,
+                                 lastReplyText: lastReplyText, stalled: true, generation: meter.stats())
             }
         }
 
@@ -1126,6 +1130,9 @@ public struct Engine: Sendable {
         case "web_fetch": return JSONArgs.string(call.arguments, "url") ?? call.name
         case "list_directory": return JSONArgs.string(call.arguments, "path") ?? call.name
         case "todo_write": return "update task list"
+        // What it is a picture of, not what the agent wants to know about it.
+        case "screenshot", "screen_watch":
+            return JSONArgs.string(call.arguments, "window") ?? JSONArgs.string(call.arguments, "area") ?? call.name
         case "use_skill": return JSONArgs.string(call.arguments, "name") ?? call.name
         case "delegate":
             guard let tasks = JSONArgs.dictionary(call.arguments)["tasks"] as? [Any] else { return "parallel tasks" }

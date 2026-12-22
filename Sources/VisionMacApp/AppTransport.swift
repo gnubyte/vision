@@ -287,8 +287,8 @@ public final class AppTransport {
         /// Whether a Periscope engine is running (it adds the periscope tool), and the knowledge folders.
         var periscope = false
         var knowledge: [String] = []
-        /// The turn cap from Settings (nil: none).
-        var turnStepCap: Int? = nil
+        /// The most steps one run takes (nil: no cap), see `stepCap(for:)`.
+        var stepCap: Int? = nil
     }
 
     /// Everything about skills one turn needs: what exists, what's on, and the prompt text.
@@ -441,6 +441,16 @@ public final class AppTransport {
         let sorted = sessions.sorted { $0.updatedAt > $1.updatedAt }
         if !sorted.elementsEqual(sessions, by: ===) { sessions = sorted }
     }
+
+    /// The most steps one run of the engine takes. A chat has no cap unless the user set one: it works until it's
+    /// done. A goal has no cap either, but it works in rounds: between two of them its progress is saved (what a
+    /// crash or a Stop resumes from) and the goal is put in front of the model again, so a round stays short enough
+    /// for that to happen, and the next one follows by itself.
+    func stepCap(for vm: SessionVM) -> Int? {
+        guard vm.goal != nil else { return config.turnStepCap }
+        return min(config.turnStepCap ?? Self.goalRoundSteps, Self.goalRoundSteps)
+    }
+    static let goalRoundSteps = 100
 
     public static let defaultSystemPrompt = """
     You are a capable coding agent running inside a native macOS app, working in the user's project folder.
@@ -2307,8 +2317,7 @@ public final class AppTransport {
                                                                only: integrations))
         let registry = builtins.adding(extra)
 
-        // (No cap unless the user set one: a chat works until it's done.)
-        var engineConfig = EngineConfig(maxIterations: config.turnStepCap,
+        var engineConfig = EngineConfig(maxIterations: stepCap(for: vm),
                                         model: model,
                                         temperature: (client as? any ProviderClient)?.profile.temperature,
                                         maxOutputTokens: (client as? any ProviderClient)?.profile.maxOutputTokens,
@@ -2972,6 +2981,11 @@ public final class AppTransport {
             vm.note("Your first message is still waiting above the box: send it in your checkout, try the worktree again, or edit it.")
             return false
         }
+        // The screenshot's own prompt sent again (Try Again after an error, or recalled): take it, rather than send
+        // the bare words.
+        if text == GoalScreenshot.prompt, attachments.isEmpty, folders.isEmpty, vm.screenshotOffer != nil {
+            return takeGoalScreenshot(vm)
+        }
         autoContinuations[sessionID] = 0
         // Writing in the chat is looking at it.
         if vm.unseenError { vm.unseenError = false }
@@ -3586,8 +3600,8 @@ public final class AppTransport {
             } else {
                 let result = try await turn(vm, generation: generation, modelText: modelText ?? text, displayText: text,
                                             attachments: attachments, kept: kept)
-                // Cut off by the step limit: mid-work, whatever it said — not finished.
-                finished = !result.hitIterationLimit
+                // Cut off by the step limit, or stopped going in circles: mid-work, whatever it said — not finished.
+                finished = !result.hitIterationLimit && !result.stalled
             }
             // The engine run ended: validate what happened. Only a turn that
             // got as far as executing validates; a stopped one is closed out.
@@ -3734,6 +3748,7 @@ public final class AppTransport {
         var round = state.round
         var kickedOff = false        // the kickoff reached the model's transcript
         var hitLimit = false
+        var stalledInARow = 0        // rounds stopped for going in circles
         var lastError: String? = nil
         var errorsInARow = 0
         var emptyInARow = 0          // rounds with no reply at all
@@ -3765,9 +3780,9 @@ public final class AppTransport {
             } else {
                 modelText = auto
                     ? GoalProtocol.continuationAuto(goal, round: round, hitIterationLimit: hitLimit, error: lastError,
-                                                    markerMisplaced: markerMisplaced)
+                                                    markerMisplaced: markerMisplaced, stalled: stalledInARow > 0)
                     : GoalProtocol.continuation(goal, round: round, hitIterationLimit: hitLimit, error: lastError,
-                                                markerMisplaced: markerMisplaced)
+                                                markerMisplaced: markerMisplaced, stalled: stalledInARow > 0)
                 displayText = lastError == nil ? "↻ round \(round): keep going" : "↻ round \(round): recover and keep going"
             }
 
@@ -3783,15 +3798,29 @@ public final class AppTransport {
                 // A message the user sent while the round ended outranks its verdict: they asked for more (or for
                 // something else), so the goal goes another round, which reads the message first.
                 let steered = steeringInboxes[vm.id]?.hasWaiting == true
-                // A run cut off by the step limit is mid-work whatever it said.
-                if !result.hitIterationLimit, !steered {
+                // A round that went in circles gets another go at it; several in a row need the user.
+                stalledInARow = result.stalled ? stalledInARow + 1 : 0
+                if stalledInARow >= GoalProtocol.maxStalledRounds, !steered {
+                    let why = "the same calls kept failing the same way for \(stalledInARow) rounds"
+                    if !auto {
+                        notice("⏸ Goal paused after \(Date().timeIntervalSince(goalStartedAt).formattedDuration) — \(why).\nSay what to try instead, then send `/goal-resume` to pick it back up.")
+                    }
+                    checkpointEnd = (.blocked, why)
+                    return .blocked(why)
+                }
+                // A run cut off by the step limit, or stopped going in circles, is mid-work whatever it said.
+                let cutOff = result.hitIterationLimit || result.stalled
+                if !cutOff, !steered {
                     switch GoalProtocol.status(of: result.lastReplyText) {
                     case .complete:
                         if !auto {
                             notice("✅ Goal complete after \(round) round\(round == 1 ? "" : "s") — elapsed \(Date().timeIntervalSince(goalStartedAt).formattedDuration).")
                         }
                         checkpointEnd = nil
-                        offerGoalScreenshot(vm, goal: goal, since: goalStartedAt, generation: generation)
+                        // (All of the goal's work counts, also what it did before it was stopped and resumed. A
+                        // queue task's chat holds nothing but the task.)
+                        let began = resumeFrom?.startedAt ?? (auto && resuming ? .distantPast : goalStartedAt)
+                        offerGoalScreenshot(vm, goal: goal, since: began, generation: generation)
                         return .complete
                     case .blocked(let why):
                         if !auto {
@@ -3804,10 +3833,10 @@ public final class AppTransport {
                     }
                 }
                 // Named the marker but not where it counts: ask for it plainly.
-                markerMisplaced = !steered && !result.hitIterationLimit && GoalProtocol.mentionsMarker(result.lastReplyText)
+                markerMisplaced = !steered && !cutOff && GoalProtocol.mentionsMarker(result.lastReplyText)
                 // A model that keeps answering with nothing gets a growing
                 // pause between rounds instead of a hot loop.
-                if result.lastReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !result.hitIterationLimit {
+                if result.lastReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !cutOff {
                     emptyInARow += 1
                     if emptyInARow >= 2 {
                         try await Task.sleep(nanoseconds: UInt64(max(0, goalErrorBackoff(emptyInARow - 1)) * 1_000_000_000))
@@ -4290,7 +4319,7 @@ public final class AppTransport {
                             waitsOutUsageLimits: config.waitOutUsageLimits,
                             periscope: PeriscopeEngine.discover() != nil,
                             knowledge: config.knowledgeRoots.map(\.path) + [config.knowledgeDefaultPack],
-                            turnStepCap: config.turnStepCap)
+                            stepCap: stepCap(for: vm))
         if let previous = engineKeys[sessionID], previous.profile.model != profile.model {
             vm.note("The server is now serving `\(profile.model)` (was `\(previous.profile.model)`) — switched to it, \(window.formatted())-token window.")
         }
@@ -4384,7 +4413,12 @@ public final class AppTransport {
             vm.note("\(result.deniedCount) tool call(s) were denied.")
         }
         if result.hitIterationLimit, vm.goal == nil, let cap = engine.config.maxIterations {
-            vm.note("Paused after \(cap) steps, the turn cap in Settings ▸ General. Say “continue” to keep going, or turn the cap off there to let chats run until they're done.")
+            vm.note("Paused after \(cap) steps, the turn cap in Settings ▸ General. " + (config.turnStepCap == nil
+                ? "It is off now: say “continue” to carry on until it's done."
+                : "Say “continue” to keep going, or turn the cap off there to let chats run until they're done."))
+        }
+        if result.stalled, vm.goal == nil {
+            vm.note("Stopped: the same calls kept failing the same way, with nothing new in between. Say what to try instead, or “continue” to let it try again.")
         }
         if vm.isAgent, vm.person == nil, config.agentSavesSkills {
             // A long turn is the moment a procedure is worth writing down.
@@ -4541,7 +4575,7 @@ public final class AppTransport {
                            output: output, isError: !ok, edits: edits)
 
         case .toolImages(let id, let images):
-            // A picture of a finished goal is kept as it was captured, not as the small copy the card shows.
+            // A picture of a finished goal is kept as it was captured, not as the small copy the tool card shows.
             collectShots(vm, toolID: id, images: images)
             // The small copies are made off the main thread: decoding and re-encoding a Retina screenshot takes tens
             // of milliseconds, which every chat on screen would feel each time a background agent took one.

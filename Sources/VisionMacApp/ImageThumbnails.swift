@@ -120,29 +120,54 @@ struct EnlargedImageSheet: View {
     /// What the buttons, the spacing and the padding take beside the picture.
     static let chrome = CGSize(width: 28, height: 70)
     static let smallest = CGSize(width: 640, height: 420)
+    /// What it opens at for a small picture, which is then shown larger than it is.
+    static let usual = CGSize(width: 900, height: 640)
 
-    /// The sheet's size for a picture of `pixels`, on a screen with `screen` points to give: the picture's own size
-    /// when that fits (a pixel a point), scaled down to fit when it doesn't, never smaller than `smallest`.
-    static func size(for pixels: CGSize, on screen: CGSize) -> CGSize {
-        let room = CGSize(width: max(smallest.width, screen.width * 0.9) - chrome.width,
-                          height: max(smallest.height, screen.height * 0.85) - chrome.height)
-        let scale = min(1, room.width / max(1, pixels.width), room.height / max(1, pixels.height))
-        return CGSize(width: max(smallest.width, (pixels.width * scale + chrome.width).rounded()),
-                      height: max(smallest.height, (pixels.height * scale + chrome.height).rounded()))
+    /// How the sheet opens for one picture.
+    struct Fit: Equatable {
+        var size: CGSize
+        /// A picture so tall that fitting it whole would leave a sliver (a full-length page): shown as wide as there
+        /// is room for, and scrolled.
+        var scrolls: Bool
     }
 
-    private var fittedSize: CGSize {
-        let pixels = ImageSize.dimensions(of: item.data).map { CGSize(width: $0.width, height: $0.height) }
-        return Self.size(for: pixels ?? CGSize(width: 872, height: 570),
-                         on: (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame.size ?? CGSize(width: 1440, height: 860))
+    /// The sheet for a picture of `pixels`, on a screen with `screen` points to give: the picture's own size when
+    /// that fits (a pixel a point), as large as fits when it doesn't, and never smaller than `usual` if that fits.
+    static func fit(_ pixels: CGSize, on screen: CGSize) -> Fit {
+        let most = CGSize(width: max(smallest.width, screen.width * 0.9), height: max(smallest.height, screen.height * 0.85))
+        let room = CGSize(width: most.width - chrome.width, height: most.height - chrome.height)
+        let wide = min(1, room.width / max(1, pixels.width))
+        let tall = min(1, room.height / max(1, pixels.height))
+        let scrolls = tall < wide / 2
+        let scale = scrolls ? wide : min(wide, tall)
+        return Fit(size: CGSize(
+            width: max(min(usual.width, most.width), (pixels.width * scale + chrome.width).rounded()),
+            height: min(most.height, max(min(usual.height, most.height), (pixels.height * scale + chrome.height).rounded()))),
+                   scrolls: scrolls)
+    }
+
+    private var pixels: CGSize {
+        ImageSize.dimensions(of: item.data).map { CGSize(width: $0.width, height: $0.height) } ?? CGSize(width: 872, height: 570)
     }
 
     var body: some View {
-        let fitted = fittedSize
+        let pixels = self.pixels
+        let fit = Self.fit(pixels, on: (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame.size
+                           ?? CGSize(width: 1440, height: 860))
+        let fitted = fit.size
         VStack(spacing: 10) {
             if let image = NSImage(data: item.data) {
-                Image(nsImage: image).resizable().scaledToFit()
-                    .imageMenu(.data(item.data), name: item.name)
+                if fit.scrolls {
+                    ScrollView(.vertical) {
+                        Image(nsImage: image).resizable().scaledToFit()
+                            .frame(maxWidth: pixels.width)
+                            .imageMenu(.data(item.data), name: item.name)
+                            .frame(maxWidth: .infinity)
+                    }
+                } else {
+                    Image(nsImage: image).resizable().scaledToFit()
+                        .imageMenu(.data(item.data), name: item.name)
+                }
             }
             HStack {
                 Button("Copy") { ImageClipboard.copy(item.data) }

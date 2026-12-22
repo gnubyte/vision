@@ -134,10 +134,28 @@ final class GoalScreenshotHostTests: XCTestCase {
         try await waitUntil("the offer") { transport.sessions.contains { $0.screenshotOffer != nil } }
     }
 
+    func testAResumedGoalCountsWhatItDidBeforeItWasStopped() async throws {
+        let vm = transport.newSession(cwd: project.path)
+        FakeModelServer.reset { seen, _ in
+            seen.messages.last?["role"] == "tool" ? .slow(10, "too late")
+                : .toolCall("write_file", #"{"file_path":"index.html","content":"hello"}"#)
+        }
+        transport.send("/goal say hello on the front page", sessionID: vm.id)
+        try await waitUntil("the page") { FakeModelServer.seen.count >= 2 && !vm.fileEdits.isEmpty }
+        transport.stopSession(vm.id)
+        try await waitUntil("the stop") { !vm.running && vm.goalCheckpoint != nil }
+        try await settle()
+        XCTAssertNil(vm.screenshotOffer, "not finished yet")
+        FakeModelServer.reset { _, _ in .text("It was all there already.\nGOAL_COMPLETE") }
+        transport.send("/goal-resume", sessionID: vm.id)
+        try await waitUntil("the offer") { !vm.running && vm.screenshotOffer != nil }
+        XCTAssertEqual(vm.screenshotOffer?.reason, .files(["index.html"]))
+    }
+
     // MARK: Taking it
 
     func testTheScreenshotIsTakenShownAndKept() async throws {
-        let picture = png()
+        let picture = png(2400, 1500)   // larger than the copy the model gets
         try picture.write(to: project.appendingPathComponent("page.png"))
         let vm = transport.newSession(cwd: project.path)
         try await finishGoal("say hello on the front page", writing: "index.html", in: vm)
@@ -193,6 +211,54 @@ final class GoalScreenshotHostTests: XCTestCase {
         XCTAssertFalse(transport.grants(for: vm.id).has(.observe))
     }
 
+    func testTryAgainAfterAnErrorTakesTheScreenshot() async throws {
+        try png().write(to: project.appendingPathComponent("page.png"))
+        let vm = transport.newSession(cwd: project.path)
+        try await finishGoal("say hello on the front page", writing: "index.html", in: vm)
+        try await waitUntil("the offer") { vm.screenshotOffer != nil }
+        FakeModelServer.reset { _, _ in .http(400, #"{"error":"no"}"#) }
+        XCTAssertTrue(transport.takeGoalScreenshot(vm))
+        try await waitUntil("the error") { !vm.running && vm.screenshotOffer != nil }
+
+        // What Try Again sends is the bubble's text: it takes the screenshot, not just the words to the model.
+        FakeModelServer.reset { seen, _ in
+            seen.messages.contains { ($0["content"] ?? "").contains("Loaded page.png") } ? .text("The finished page.")
+                : .toolCall("view_image", #"{"file_path":"page.png"}"#)
+        }
+        XCTAssertTrue(transport.send(GoalScreenshot.prompt, sessionID: vm.id))
+        try await waitUntil("the pictures") { !vm.running && vm.entries.last?.shots != nil }
+        XCTAssertTrue(FakeModelServer.seen.first?.lastUser.contains("FINISHED GOAL:") == true)
+    }
+
+    func testPagesAreToldApartByTheirAddress() {
+        let vm = transport.newSession(cwd: project.path)
+        let run = ShotRun(generation: vm.runGeneration, lent: false)
+        transport.shotRuns[vm.id] = run
+        func tool(_ id: String, _ name: String, _ preview: String) {
+            vm.entries.append(ChatEntry(id: id, kind: .tool(ToolActivity(name: name, preview: preview))))
+        }
+        func capture(_ id: String, _ bytes: UInt8...) {
+            tool(id, bytes.count > 1 ? "browser_batch" : "browser_screenshot", "browser")
+            transport.collectShots(vm, toolID: id, images: bytes.map {
+                MessageAttachment(kind: .image, name: "\($0).png", data: Data([$0]))
+            })
+        }
+        tool("n1", "browser_navigate", "http://localhost/")
+        capture("a", 1)
+        capture("b", 2)   // the same page again: the first was still loading
+        tool("n2", "browser_navigate", "http://localhost/cart")
+        capture("c", 3)
+        XCTAssertEqual(GoalScreenshot.keep(run.captures).map(\.name), ["2.png", "3.png"])
+        XCTAssertEqual(run.captures.count, 2, "what was replaced isn't held on to")
+        capture("d", 4, 5)
+        XCTAssertEqual(GoalScreenshot.keep(run.captures).map(\.name), ["2.png", "3.png", "4.png", "5.png"])
+        // Another run's captures aren't its.
+        vm.runGeneration &+= 1
+        capture("e", 6)
+        XCTAssertEqual(run.captures.count, 4)
+        transport.shotRuns[vm.id] = nil
+    }
+
     func testStoppingTheRunKeepsTheOfferAndTakesBackScreenAccess() async throws {
         let vm = transport.newSession(cwd: project.path)
         try await finishGoal("say hello on the front page", writing: "index.html", in: vm)
@@ -223,14 +289,20 @@ final class GoalScreenshotHostTests: XCTestCase {
     // MARK: The popup
 
     func testThePopupOpensAsLargeAsThePictureAndTheScreenAllow() {
-        let roomy = EnlargedImageSheet.size(for: CGSize(width: 1600, height: 1000), on: CGSize(width: 2560, height: 1400))
-        XCTAssertEqual(roomy, CGSize(width: 1628, height: 1070), "its own size, with the buttons under it")
-        let laptop = EnlargedImageSheet.size(for: CGSize(width: 1600, height: 1000), on: CGSize(width: 1440, height: 860))
-        XCTAssertLessThanOrEqual(laptop.width, 1440 * 0.9)
-        XCTAssertLessThanOrEqual(laptop.height, 860 * 0.85)
-        XCTAssertGreaterThan(laptop.width, 1000, "still well over the size it has in the chat")
-        XCTAssertEqual(EnlargedImageSheet.size(for: CGSize(width: 64, height: 48), on: CGSize(width: 1440, height: 860)),
-                       EnlargedImageSheet.smallest)
+        let screen = CGSize(width: 1440, height: 860)
+        let roomy = EnlargedImageSheet.fit(CGSize(width: 1600, height: 1000), on: CGSize(width: 2560, height: 1400))
+        XCTAssertEqual(roomy, .init(size: CGSize(width: 1628, height: 1070), scrolls: false), "its own size, with the buttons under it")
+        let laptop = EnlargedImageSheet.fit(CGSize(width: 2400, height: 1500), on: screen)
+        XCTAssertLessThanOrEqual(laptop.size.width, screen.width * 0.9 + 1)
+        XCTAssertLessThanOrEqual(laptop.size.height, screen.height * 0.85 + 1)
+        XCTAssertGreaterThan(laptop.size.width, 1000, "still well over the size it has in the chat")
+        XCTAssertFalse(laptop.scrolls)
+        XCTAssertEqual(EnlargedImageSheet.fit(CGSize(width: 64, height: 48), on: screen).size, EnlargedImageSheet.usual)
+        // A full-length page is as wide as there is room for, and scrolls.
+        let page = EnlargedImageSheet.fit(CGSize(width: 1440, height: 6000), on: screen)
+        XCTAssertTrue(page.scrolls)
+        XCTAssertGreaterThan(page.size.width, 1200)
+        XCTAssertLessThanOrEqual(page.size.height, screen.height * 0.85 + 1)
     }
 
     // MARK: The turn cap
@@ -276,6 +348,34 @@ final class GoalScreenshotHostTests: XCTestCase {
         try await waitUntil("the goal") { !vm.running && notes(vm).contains("✅ Goal complete after 3 rounds") }
         XCTAssertEqual(toolCalls(vm), 12)
         XCTAssertFalse(notes(vm).contains("Paused after"))
+    }
+
+    func testAGoalWithoutACapStillWorksInRounds() async throws {
+        // Its progress is saved between rounds, so a crash hours in doesn't lose them all.
+        work(130, then: "All done.\nGOAL_COMPLETE")
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("/goal look around", sessionID: vm.id)
+        try await waitUntil("the goal", timeout: 60) { !vm.running && notes(vm).contains("✅ Goal complete after 2 rounds") }
+        XCTAssertEqual(toolCalls(vm), 130)
+        XCTAssertFalse(notes(vm).contains("Paused after"))
+    }
+
+    func testAChatThatOnlyRepeatsAFailureStopsAndSaysSo() async throws {
+        FakeModelServer.reset { _, _ in .toolCall("read_file", #"{"file_path":"gone.txt"}"#) }
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("read gone.txt", sessionID: vm.id)
+        try await waitUntil("the stop", timeout: 60) { !vm.running && notes(vm).contains("the same calls kept failing the same way") }
+        XCTAssertEqual(toolCalls(vm), CircleWatch.limit + 1)
+    }
+
+    func testAGoalThatKeepsGoingInCirclesPausesForTheUser() async throws {
+        FakeModelServer.reset { _, _ in .toolCall("read_file", #"{"file_path":"gone.txt"}"#) }
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("/goal read gone.txt", sessionID: vm.id)
+        try await waitUntil("the pause", timeout: 60) { !vm.running && notes(vm).contains("⏸ Goal paused") }
+        XCTAssertEqual(toolCalls(vm), (CircleWatch.limit + 1) * GoalProtocol.maxStalledRounds)
+        XCTAssertNotNil(vm.goalCheckpoint, "it can be resumed")
+        XCTAssertTrue(FakeModelServer.seen.contains { $0.lastUser.contains("go at it another way") })
     }
 
     func testTheSettingsAreKept() {

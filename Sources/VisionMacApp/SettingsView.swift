@@ -65,7 +65,7 @@ private struct TurnCapSetting: View {
                 Text("Cap how long a turn can run")
                 Text(model.config.turnStepCap == nil
                      ? "Off: a chat works until it's done, or you press Stop."
-                     : "The chat pauses there, and “continue” carries on. A /goal or a queue task keeps going past it.")
+                     : "From the next message, the chat pauses there and “continue” carries on. A /goal or a queue task keeps going past it.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -78,8 +78,13 @@ private struct TurnCapSetting: View {
                     Text("Steps per turn")
                     TextField("Steps per turn", value: Binding(
                         get: { cap },
-                        set: { model.config.turnStepCap = min(max($0, AppConfig.turnStepCapRange.lowerBound),
-                                                              AppConfig.turnStepCapRange.upperBound) }),
+                        set: {
+                            // (A number still being typed is committed as the field goes away: not after the cap
+                            // was switched off.)
+                            guard model.config.turnStepCap != nil else { return }
+                            model.config.turnStepCap = min(max($0, AppConfig.turnStepCapRange.lowerBound),
+                                                           AppConfig.turnStepCapRange.upperBound)
+                        }),
                               format: .number)
                         .labelsHidden()
                         .multilineTextAlignment(.trailing)

@@ -70,7 +70,7 @@ final class VisualWorkTests: XCTestCase {
     func testTheRequestNamesOnlyTheToolsTheChatHas() {
         let all = GoalScreenshot.request(goal: "ship the page", means: .init(screen: true, browser: true, device: true))
         for word in ["FINISHED GOAL: ship the page", "`screenshot`", "`browser_screenshot`", "`device_screenshot`", "`view_image`",
-                     "Change none of the work itself"] {
+                     "Change none of the work itself", "not through a subagent"] {
             XCTAssertTrue(all.contains(word), word)
         }
         let web = GoalScreenshot.request(goal: "g", means: .init(screen: false, browser: true, device: false))
@@ -94,10 +94,20 @@ final class VisualWorkTests: XCTestCase {
         XCTAssertTrue(GoalScreenshot.keep([]).isEmpty)
     }
 
-    func testAPictureFileCountsOnlyWithoutALiveCapture() {
-        XCTAssertEqual(GoalScreenshot.keep([shot("view_image", "mockup.png", 1), shot("browser_screenshot", "browser_screenshot", 2)])
-            .map(\.name), ["2.png"])
+    func testTheLastCaptureSaysWhetherPictureFilesAreTheResult() {
+        XCTAssertEqual(GoalScreenshot.keep([shot("view_image", "mockup.png", 1), shot("browser_screenshot", "http://localhost", 2)])
+            .map(\.name), ["2.png"], "a mock-up it compared with")
         XCTAssertEqual(GoalScreenshot.keep([shot("view_image", "icon.png", 1)]).map(\.name), ["1.png"])
+        XCTAssertEqual(GoalScreenshot.keep([shot("screenshot", "Safari", 1), shot("view_image", "page.png", 2)]).map(\.name),
+                       ["2.png"], "the window came out blank, so it drew the page to a file")
+    }
+
+    func testALookAtAPartOfTheScreenIsNotAView() {
+        let crops = (1...5).map { shot("screenshot", "\($0), 0, 100, 40", UInt8($0)) }
+        XCTAssertEqual(GoalScreenshot.keep([shot("screenshot", "MyApp", 9)] + crops).map(\.name), ["9.png"])
+        XCTAssertEqual(GoalScreenshot.keep(crops).count, GoalScreenshot.limit, "unless there is nothing else")
+        XCTAssertTrue(GoalScreenshot.isPartOfScreen("10,20,300.5,40"))
+        XCTAssertFalse(GoalScreenshot.isPartOfScreen("Notes, Mail, Maps, Music"))
     }
 
     func testAtMostAFewPicturesAreKept() {

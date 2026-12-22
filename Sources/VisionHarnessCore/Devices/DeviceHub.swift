@@ -16,6 +16,8 @@ public struct DeviceShot: Sendable {
     public var device: DeviceInfo
     public var png: Data
     public var geometry: DeviceScreenGeometry
+    /// The whole picture, when `png` was shrunk.
+    public var original: Data? = nil
 }
 
 /// Where a tap goes.
@@ -482,7 +484,8 @@ public actor DeviceHub {
         let geometry = DeviceScreenGeometry(shotWidth: shot.width, shotHeight: shot.height,
                                             deviceWidth: size.width, deviceHeight: size.height)
         self.geometry[device.id] = geometry
-        return .success(DeviceShot(device: device, png: png, geometry: geometry))
+        return .success(DeviceShot(device: device, png: png, geometry: geometry,
+                                   original: shot.width < size.width ? full : nil))
     }
 
     /// The screen for the Device pane, at full size. It changes nothing the agent relies on.

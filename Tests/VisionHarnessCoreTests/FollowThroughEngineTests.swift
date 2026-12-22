@@ -81,6 +81,35 @@ final class FollowThroughEngineTests: XCTestCase {
         XCTAssertEqual(result.messages.filter { $0.role == .tool }.count, 5)
     }
 
+    func testARunThatOnlyRepeatsItsFailuresIsStopped() async throws {
+        // The same call that can't work, with the same look at the file in between, for ever.
+        let stuck = (0..<200).map { step in
+            Script.Turn(calls: [step % 2 == 0 ? ToolCall(id: "s\(step)", name: "no_such_tool", arguments: "{}")
+                                              : ToolCall(id: "s\(step)", name: "echo", arguments: #"{"text":"hi"}"#)])
+        }
+        let result = try await run(Script(stuck), iterations: nil)
+        XCTAssertTrue(result.stalled)
+        XCTAssertFalse(result.hitIterationLimit)
+        XCTAssertEqual(result.messages.filter { $0.role == .tool && $0.name == "no_such_tool" }.count, CircleWatch.limit + 1)
+    }
+
+    func testWaitingAndTryingNewThingsAreNotGoingInCircles() {
+        var watch = CircleWatch()
+        let poll = ToolCall(id: "1", name: "process_read", arguments: "{}")
+        for _ in 0..<500 { watch.note(poll, output: "still building", failed: false) }
+        XCTAssertFalse(watch.isStuck, "a call that works the same way each time is how a build is waited for")
+        for attempt in 0..<500 {
+            watch.note(ToolCall(id: "2", name: "edit", arguments: #"{"try":\#(attempt)}"#), output: "Error: no match", failed: true)
+        }
+        XCTAssertFalse(watch.isStuck, "each of those was something new")
+        XCTAssertEqual(watch.sameFailureInARow, 1)
+        for _ in 0...CircleWatch.limit { watch.note(poll, output: "Error: gone", failed: true) }
+        XCTAssertTrue(watch.isStuck)
+        XCTAssertEqual(watch.sameFailureInARow, CircleWatch.limit + 1)
+        watch.startOver()
+        XCTAssertFalse(watch.isStuck, "the user said something: worth another try")
+    }
+
     /// Stops short now and then over a long run: each one led to more work, so none of them may end it.
     func testALongRunIsFollowedThroughAsOftenAsItNeeds() async throws {
         XCTAssertEqual(FollowThrough.allowance(6, step: 99), 6)

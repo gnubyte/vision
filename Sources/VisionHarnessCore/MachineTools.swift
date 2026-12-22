@@ -91,12 +91,25 @@ enum ImagePipeline {
     /// (JPEG stays JPEG, anything else becomes PNG). When ImageIO can't read it,
     /// the file's own bytes come back, as before.
     static func prepare(imageAt url: URL, longEdge: Int, reencode: Bool = false) -> Data? {
+        capture(imageAt: url, longEdge: longEdge, reencode: reencode)?.model
+    }
+
+    /// The biggest original kept beside the model's copy.
+    static let largestOriginal = 40 * 1024 * 1024
+
+    /// The same, with the file's own bytes when the model's copy is smaller than the picture: what the user is
+    /// shown. Nil when they are the same size, in a format whose size can't be read from its header, or huge.
+    static func capture(imageAt url: URL, longEdge: Int, reencode: Bool = false) -> (model: Data, original: Data?)? {
         // Read, not mapped: the bytes can outlive the file (they ride in the chat), and a mapped file
         // that is later truncated takes the app down when they're touched.
-        guard let original = try? Data(contentsOf: url) else { return nil }
-        let chosen = downscale(original, longEdge: longEdge, reencode: reencode) ?? original
-        guard chosen.count > 32 else { return nil }
-        return chosen
+        guard let full = try? Data(contentsOf: url) else { return nil }
+        let model = downscale(full, longEdge: longEdge, reencode: reencode) ?? full
+        guard model.count > 32 else { return nil }
+        guard full.count <= largestOriginal, let was = ImageSize.dimensions(of: full),
+              let now = ImageSize.dimensions(of: model), max(was.width, was.height) > max(now.width, now.height) else {
+            return (model, nil)
+        }
+        return (model, full)
     }
 
     /// Nil when the data isn't an image ImageIO can read, or can't be encoded.
@@ -231,13 +244,14 @@ public struct ScreenshotTool: ToolExecutor {
         let file = tempPNG("shot")
         captureArgs.append(file.path)
         let result = await runBinary("/usr/sbin/screencapture", captureArgs, timeout: 20)
-        guard result.status == 0,
-              let data = ImagePipeline.prepare(pngAt: file, longEdge: 1600) else {
-            try? FileManager.default.removeItem(at: file)
+        let captured = result.status == 0 ? ImagePipeline.capture(imageAt: file, longEdge: 1600, reencode: true) : nil
+        try? FileManager.default.removeItem(at: file)
+        guard let captured else {
             let why = String(decoding: result.err, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             let reason = result.status == 0 ? "capture produced no image" : "screencapture exit \(result.status): \(why.prefix(200))"
             return .init(output: "Error: \(reason).\nIf nothing was captured: System Settings → Privacy & Security → Screen Recording — enable Vision, then relaunch it.")
         }
+        let data = captured.model
         let note = Self.string(args, "description")
         var output = "Captured \(what) (\(data.count / 1024) KB)\(note.map { " — looking for: \($0)" } ?? ""). It is shown below; describe what you see before deciding the next step."
         let size = ImageSize.dimensions(of: data)
@@ -250,7 +264,8 @@ public struct ScreenshotTool: ToolExecutor {
         }
         let picture = MessageAttachment(kind: .image, name: "screenshot-\(what.prefix(30).replacingOccurrences(of: " ", with: "-")).png", data: data)
         output += await Self.separateLook(args, picture: picture, size: size, in: context)
-        return .init(output: output, images: [picture])
+        return .init(output: output, images: [picture],
+                     originals: captured.original.map { [MessageAttachment(kind: .image, name: picture.name, data: $0)] } ?? [])
     }
 
     /// With a `question`: the answer of a separate look at the picture (see `PictureQuestion`), as a paragraph to
@@ -940,20 +955,22 @@ public struct ViewImageTool: ToolExecutor {
         // Read and downscale in this process; the user's file is only read. Off the
         // cooperative pool, so a file on a stalled network volume holds a GCD
         // thread rather than one of the few threads every chat shares.
-        let data: Data? = await withCheckedContinuation { continuation in
+        let loaded: (model: Data, original: Data?)? = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: ImagePipeline.prepare(imageAt: url, longEdge: 1600))
+                continuation.resume(returning: ImagePipeline.capture(imageAt: url, longEdge: 1600))
             }
         }
-        guard let data else {
+        guard let loaded else {
             return .init(output: "Error: cannot read \(url.path).")
         }
+        let data = loaded.model
         let picture = MessageAttachment(kind: .image, name: ImagePipeline.attachmentName(url.lastPathComponent, for: data),
                                         data: data)
         let size = ImageSize.dimensions(of: data)
         let look = await ScreenshotTool.separateLook(args, picture: picture, size: size, in: context)
         return .init(output: "Loaded \(url.lastPathComponent) (\(data.count / 1024) KB\(size.map { ", \($0.width)×\($0.height) px" } ?? "")).\(look)",
-                     images: [picture])
+                     images: [picture],
+                     originals: loaded.original.map { [MessageAttachment(kind: .image, name: url.lastPathComponent, data: $0)] } ?? [])
     }
 }
 

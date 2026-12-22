@@ -468,8 +468,9 @@ see on the screen. The separate look at a picture and several of the rules below
 - **Room to finish.** A chat turn has no step cap: it works until it is done, you press Stop, or an error ends
   it, as a `/goal` does. **Settings ▸ General ▸ Cap how long a turn can run** sets one if you want it (worth
   having on a model you pay for by the token); the chat then pauses there, and "continue" carries on. A `/goal`
-  or a queue task keeps going past the cap, in a new round. Subagents keep their own limits (30 steps, or what
-  their agent file says).
+  or a queue task works in rounds of up to 100 steps (or your cap), saving its progress after each, and goes on by
+  itself. A run that only repeats the same failing calls is stopped after 30 repeats, and says so; a goal that does
+  it three rounds in a row pauses for you. Subagents keep their own limits (30 steps, or what their agent file says).
 - **Compaction keeps verified apart from claimed.** The summary marks each result as confirmed by a tool or
   only attempted, and says plainly when the task is still in progress, so a model doesn't come back from a
   compaction believing it has finished.
@@ -823,9 +824,10 @@ including in the middle of one long tool-heavy turn.
 
 When a `/goal` or a queue task finishes and there is something to look at, the chat offers a picture of it above
 the message box: **Take Screenshot**. The agent opens the finished work — the page, the app, the game, the phone
-simulator — captures it, tries again if the picture is blank or still loading, and shows it in the chat. Click the
-picture for the full-size version in a popup, with **Copy** and **Save…**; right-click works too. The pictures are
-kept with the chat (`…/Vision/attachments`), so they are still there after a relaunch.
+simulator — captures it, tries again if the picture is blank or still loading, and shows it in the chat: the newest
+picture of each window, page address or device, four at most. Click one for the full-size version in a popup, as
+large as your screen allows, with **Copy** and **Save…**; right-click works too. The pictures are kept with the chat
+at the size they were captured (`…/Vision/attachments`), so they are still there, and still sharp, after a relaunch.
 
 - **When it offers.** The goal changed something you can see (a page, a stylesheet, a SwiftUI or React view, a Godot
   scene, a picture), it worked with an app, a web page or a phone, or its own words were about something visible. A
