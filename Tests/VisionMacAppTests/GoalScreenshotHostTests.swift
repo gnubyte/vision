@@ -511,7 +511,12 @@ final class GoalScreenshotHostTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(shots.pictures.first?.url)), try Data(contentsOf: video))
         XCTAssertNotEqual(shots.pictures.first?.path, video.path, "the chat has a copy of its own")
         let call = try XCTUnwrap(vm.entries.last { $0.tool?.name == "record_video" }?.tool)
-        XCTAssertEqual(call.clips, shots.pictures, "the call's own card plays it too")
+        // The call's own card plays it too: the same clip, from where the chat's takes are kept (see `WorkFiles`), which can be
+        // cleared out without the finished work losing its video.
+        XCTAssertEqual(call.clips.map(\.name), ["demo.mp4"])
+        let take = try XCTUnwrap(call.clips.first?.url)
+        XCTAssertEqual(try Data(contentsOf: take), try Data(contentsOf: video))
+        XCTAssertNotEqual(take.path, shots.pictures.first?.path)
         XCTAssertTrue(call.images.isEmpty)
         XCTAssertTrue(transport.transcriptMarkdown(of: vm).contains("Video of demo.mp4:"))
 
