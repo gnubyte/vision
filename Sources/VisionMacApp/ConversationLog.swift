@@ -42,6 +42,14 @@ public struct LogItemRow: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Whether a chat has anything in its stored timeline (`ConversationLog.storedRows`).
+enum StoredRows: Sendable {
+    case empty
+    case present
+    /// Its file can't be read, so nobody can tell.
+    case unknown
+}
+
 /// Stored session metadata.
 public struct LogSession: Identifiable, Hashable, Codable, Sendable {
     public var id: String
@@ -357,6 +365,8 @@ public final class ConversationLog {
     private var sweepNext: Set<String> = []
     /// Chats whose file was there but unreadable: set aside before the next write, never written over.
     private var setAsideNext: Set<String> = []
+    /// Chats whose file couldn't be read when it was asked for: what they hold isn't known (see `storedRows`).
+    private var unread: Set<String> = []
     /// File writes happen here, in order, off the main thread.
     private let io = DispatchQueue(label: "vision.ConversationLog.io", qos: .utility)
     private let slots = WriteSlots()
@@ -520,9 +530,36 @@ public final class ConversationLog {
         if let read = Self.readRows(at: url, sessionID: id) { return read }
         // There but not readable: it is moved aside before this chat is next written, never written over.
         // (Only for a chat still here: nothing is written for one that is gone.)
-        if rows[id] != nil, FileManager.default.fileExists(atPath: url.path) { setAsideNext.insert(id) }
+        if rows[id] != nil, FileManager.default.fileExists(atPath: url.path) {
+            setAsideNext.insert(id)
+            unread.insert(id)
+        }
         return nil
     }
+
+    /// Whether the chat has a stored timeline, without loading one: from memory when it is there, else from a look at
+    /// its file. A chat that isn't here, or whose file couldn't be read, is `.unknown`, never `.empty`.
+    func storedRows(_ id: String) -> StoredRows {
+        guard rows[id] != nil, !unread.contains(id) else { return .unknown }
+        if let held = itemsInMemory(id) { return held.isEmpty ? .empty : .present }
+        return Self.storedRows(at: fileURL(id))
+    }
+
+    /// The same from the file alone, off the main thread too. A chat nobody used has at most a small file with its
+    /// details and no rows, so a bigger one is taken to have some without reading it.
+    nonisolated static func storedRows(at url: URL) -> StoredRows {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: ChatBlobs.directory(forChatFile: url).path) { return .present }
+        guard fm.fileExists(atPath: url.path) else { return .empty }
+        guard let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int else { return .unknown }
+        guard size < emptyFileLimit else { return .present }
+        guard let data = try? Data(contentsOf: url),
+              let file = try? JSONDecoder().decode(SessionFile.self, from: data) else { return .unknown }
+        return file.items.isEmpty && (file.sealed ?? []).isEmpty ? .empty : .present
+    }
+
+    /// More than a chat's details ever take.
+    private nonisolated static let emptyFileLimit = 64 * 1024
 
     public func recordItem(_ id: String, kind: String, text: String?,
                            toolName: String?, argSummary: String?, output: String?,
@@ -588,6 +625,7 @@ public final class ConversationLog {
         lastWrittenBytes[id] = nil
         sweepNext.remove(id)
         setAsideNext.remove(id)
+        unread.remove(id)
     }
 
     /// Replace a session's stored items wholesale. Used after a turn so the

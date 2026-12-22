@@ -55,6 +55,15 @@ final class GitWorktreesTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: ref.worktreePath + "/README.md"))
     }
 
+    func testTheRepositoryOfAWorktreeIsKnownByItsPath() async throws {
+        let ref = try await git.create(from: repo, title: "Add Search")
+        XCTAssertEqual(GitWorktrees.repository(ofWorktree: URL(fileURLWithPath: ref.worktreePath))?.path, repo.path)
+        // By name alone: neither folder has to be there.
+        XCTAssertEqual(GitWorktrees.repository(ofWorktree: URL(fileURLWithPath: "/code/app-worktrees/x"))?.path, "/code/app")
+        XCTAssertNil(GitWorktrees.repository(ofWorktree: URL(fileURLWithPath: "/code/app")))
+        XCTAssertNil(GitWorktrees.repository(ofWorktree: URL(fileURLWithPath: "/code/-worktrees/x")))
+    }
+
     func testASecondWorktreeWithTheSameTitleGetsItsOwnName() async throws {
         _ = try await git.create(from: repo, title: "Same")
         let second = try await git.create(from: repo, title: "Same")

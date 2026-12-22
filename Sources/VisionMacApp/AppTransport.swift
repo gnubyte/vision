@@ -14,12 +14,23 @@ public final class AppTransport {
 
     public private(set) var sessions: [SessionVM] = []
     public var selectedID: String? {
-        // Moving to another chat writes what the one left behind still had waiting.
+        // Moving to another chat writes what the one left behind still had waiting, or lets it go when it was a new
+        // chat nobody used. Every way of leaving a chat comes through here.
         didSet {
-            if let oldValue, oldValue != selectedID { log.flush(oldValue) }
-            if oldValue != selectedID, selectedID != nil { onSelectionChanged?() }
+            guard oldValue != selectedID else { return }
+            if let oldValue, !letGoIfUnused(oldValue) { log.flush(oldValue) }
+            if selectedID != nil {
+                nothingOpenOnPurpose = false
+                onSelectionChanged?()
+            }
         }
     }
+    /// Nothing is selected because the user went from a new chat to a screen without one (see `leaveNothingOpen`), and
+    /// not because no chat was ever opened: the queue doesn't put its next task's chat there.
+    @ObservationIgnored var nothingOpenOnPurpose = false
+    /// A new chat nobody used goes when the user leaves it, and at the next launch (see AppTransport+NewChats). The app
+    /// turns this on; without it a chat stays until it is archived or deleted.
+    @ObservationIgnored var letsUnusedChatsGo = false
     /// Told when another chat is selected, however it was (the app moves to the mode whose screen draws it).
     @ObservationIgnored public var onSelectionChanged: (() -> Void)?
     public var banner: String? {
@@ -103,7 +114,7 @@ public final class AppTransport {
     /// fetch to one per few minutes of work, not one per message).
     @ObservationIgnored private var lastGitSyncAt: [String: Date] = [:]
     /// Chats where the user (or a prompt) declined the automatic git sync.
-    @ObservationIgnored private var gitSyncDeclined: Set<String> = []
+    @ObservationIgnored var gitSyncDeclined: Set<String> = []
     /// Each chat's unfinished `/goal` progress on disk (see `GoalCheckpoint`).
     @ObservationIgnored let goalCheckpoints: GoalCheckpointStore
     /// The auto-merge running now: merges go one at a time, since worktree chats share their main checkout.
@@ -171,7 +182,12 @@ public final class AppTransport {
     @ObservationIgnored private var mobileProjectCache: [String: (at: Date, projects: [MobileProject])] = [:]
     @ObservationIgnored private var fileLedgers: [String: FileLedger] = [:]
     /// Messages sent into a running turn, per chat (see `steer`).
-    @ObservationIgnored private var steeringInboxes: [String: SteeringInbox] = [:]
+    @ObservationIgnored var steeringInboxes: [String: SteeringInbox] = [:]
+    /// Chats whose message is on its way back to the box, while the pictures it carried are being kept
+    /// (see `returnToBox`).
+    @ObservationIgnored var returningToBox: Set<String> = []
+    /// How many answers are on their way to a chat that aren't runs of its own (see `awaitAnswer`).
+    @ObservationIgnored var awaitedAnswers: [String: Int] = [:]
     /// Per chat, bumped each time the copy on disk of what waits in its turn is asked to change (see `keepWaitingSteers`).
     @ObservationIgnored private var steerSaves: [String: Int] = [:]
     /// When each kind of save failure was last put in the banner (see `reportSaveFailure`).
@@ -258,7 +274,7 @@ public final class AppTransport {
     /// Stop can never clobber the state of the run that replaced it.
     @ObservationIgnored private var queueGeneration = 0
     /// Sessions working a queue task right now; values are the task id.
-    @ObservationIgnored private var queueSessions: [String: String] = [:]
+    @ObservationIgnored var queueSessions: [String: String] = [:]
     /// After this many tasks in a row fail on errors (not on the model's own
     /// verdict), the queue pauses instead of burning through the rest.
     static let queueMaxErroredTasks = 3
@@ -328,8 +344,8 @@ public final class AppTransport {
     @ObservationIgnored public var onFilesChanged: (([FileChange]) -> Void)?
     /// True while the model server is switching models (Spark swapper).
     @ObservationIgnored var isServerSwitching: (() -> Bool)?
-    /// Handles `/swap [model]`.
-    @ObservationIgnored var onSwapCommand: ((String?, SessionVM) -> Void)?
+    /// Handles `/swap [model]`; the chat has its answer when this returns.
+    @ObservationIgnored var onSwapCommand: (@MainActor (String?, SessionVM) async -> Void)?
     /// The agent's `model_server` tool: whether any Spark Swapper box is connected, what a request would do (for
     /// the permission prompt), and carrying one out.
     @ObservationIgnored var modelServerConfigured: (() -> Bool)?
@@ -642,6 +658,9 @@ public final class AppTransport {
                 try? FileManager.default.removeItem(at: own)
             }
         }
+        // What was typed in it goes with it. (A new chat's waits for the next one: that isn't kept with the chat.)
+        if boxesInUse[id] != nil { saveBox(for: id) }
+        dropBox(id)
         resolveAllGates(for: id, with: false)
         runTasks[id]?.cancel()
         runTasks[id] = nil
@@ -676,6 +695,11 @@ public final class AppTransport {
                 noteOpened(next)
             }
         }
+    }
+
+    /// Take chats out of the list. (Whoever calls this has let go of what they held.)
+    func removeFromList(_ ids: Set<String>) {
+        sessions.removeAll { ids.contains($0.id) }
     }
 
     /// Let go of everything this class holds for a chat that has left the sidebar (deleted or archived): first stop
@@ -720,6 +744,9 @@ public final class AppTransport {
         agentSkillNudge.remove(id)
         guardianChatRoute[id] = nil
         heldMasks[id] = nil
+        returningToBox.remove(id)
+        awaitedAnswers[id] = nil
+        forgetBox(id)
         recentlyOpened.removeAll { $0 == id }
     }
 
@@ -942,7 +969,12 @@ public final class AppTransport {
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.flushQueue(wait: true) }
+            MainActor.assumeIsolated {
+                self?.flushQueue(wait: true)
+                // What was typed in the last moment, before its autosave.
+                self?.saveBoxes()
+                AppTransport.waitForDraftWrites()
+            }
         }
     }
 
@@ -1278,7 +1310,8 @@ public final class AppTransport {
             follow = !(selected?.running ?? false) || selectedID == sessionID
         } else {
             follow = selectedID == nil
-                || (selectedID == queueFollowedSession && !(selected?.running ?? false))
+                ? !nothingOpenOnPurpose
+                : selectedID == queueFollowedSession && !(selected?.running ?? false)
         }
 
         queue.start(taskID, sessionID: sessionID)
@@ -3162,7 +3195,12 @@ public final class AppTransport {
 
         case .swap(let arg):
             if let onSwapCommand {
-                onSwapCommand(arg, vm)
+                // It asks the servers before it answers, and one that is off takes seconds.
+                awaitAnswer(in: vm)
+                Task {
+                    await onSwapCommand(arg, vm)
+                    answerCame(in: vm)
+                }
             } else {
                 vm.note("Model switching isn't available.", role: .error)
             }
@@ -4242,6 +4280,9 @@ public final class AppTransport {
         Self.draftIO.async { try? FileManager.default.removeItem(at: url) }
     }
 
+    /// What a chat says whose first message never went out.
+    static let waitingSendNotice = "Not sent: the app quit while the worktree for your message was being made. It is back in the box."
+
     /// At launch: first messages that were still waiting on their worktree when the app quit go back into their chats'
     /// boxes, ahead of anything the draft held.
     private func restoreWaitingSends() {
@@ -4249,10 +4290,13 @@ public final class AppTransport {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: draftsDirectory.path) else { return }
         for name in names where name.hasSuffix(suffix) {
             let id = String(name.dropLast(suffix.count))
-            if sessions.contains(where: { $0.id == id }),
+            if let vm = sessions.first(where: { $0.id == id }),
                let text = try? String(contentsOf: waitingSendURL(id), encoding: .utf8), !text.isEmpty {
                 let draft = savedDraft(id)
                 saveDraft(id, draft.isEmpty ? text : text + "\n\n" + draft)
+                // Said in the chat, which is then a used one: it stays, with its message, rather than going as an
+                // empty chat does.
+                recordNote(Self.waitingSendNotice, in: vm)
             }
             forgetWaitingSend(id)
         }
@@ -4305,7 +4349,10 @@ public final class AppTransport {
         // ahead of the move (`ConversationLog.releaseForArchive`).
         guard let vm = sessions.first(where: { $0.id == id }), !vm.running else { return }
         let wasAgent = vm.isAgent
-        // (Its pinned skills stay with its id: a chat brought back from the archive has them again.)
+        // (What was typed in it and its pinned skills stay with its id: a chat brought back from the archive has them
+        // again.)
+        boxReturned(vm)
+        if boxesInUse[id] != nil { saveBox(for: id) } else { writeBox(id) }
         forgetSessionState(id)
         queue.detachSession(id)
         archive.archive(id, from: log, reason: reason)
@@ -5115,7 +5162,8 @@ public final class AppTransport {
     // MARK: - Drafts
 
     /// Persist an unsent prompt so a restart (or an accidental window close)
-    /// never loses typing. Called debounced from the composer.
+    /// never loses typing. `sessionID` is a chat's id, or the key new chats share (see PromptBox.swift, which the
+    /// composer goes through).
     ///
     /// The file is written on a queue of its own (in order), not on the main thread: sending a message clears the
     /// draft, and that write was part of the send. Until a write lands, `savedDraft` answers from memory.
@@ -5153,6 +5201,22 @@ public final class AppTransport {
         let url = draftsDirectory.appendingPathComponent("\(sessionID).txt")
         return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
     }
+
+    /// When what is kept under `key` was last changed (long ago when nothing is).
+    func unsentDate(_ key: String) -> Date {
+        if heldBoxes[key]?.unsaved == true || draftsInFlight[key] != nil { return .now }
+        let file = draftsDirectory.appendingPathComponent("\(key).txt").path
+        return (try? FileManager.default.attributesOfItem(atPath: file))?[.modificationDate] as? Date ?? .distantPast
+    }
+
+    /// The prompt boxes in memory, by where they are kept: a chat's id, or the key the new chats of one mode and
+    /// project share (see PromptBox.swift).
+    @ObservationIgnored var heldBoxes: [String: HeldBox] = [:]
+    /// Which of them each chat uses, from when its composer first opened.
+    @ObservationIgnored var boxesInUse: [String: String] = [:]
+    /// How many composers show each chat: one for the selected chat, for a moment still the one before it, and for a
+    /// moment two for the same chat (code mode changing its layout).
+    @ObservationIgnored var composers: [String: Int] = [:]
 
     /// Drafts handed to the writer and not yet on disk, by chat.
     @ObservationIgnored private var draftsInFlight: [String: (text: String, generation: UInt64)] = [:]

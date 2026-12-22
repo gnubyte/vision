@@ -23,15 +23,17 @@ extension AppTransport {
     /// kept (off the main thread) — the box shows them as cards and sends them as pictures again.
     func returnToBox(_ text: String, attachments items: [MessageAttachment], in vm: SessionVM) {
         guard !items.isEmpty else {
-            if !text.isEmpty { vm.returnedDraft = text }
+            handBack(text, to: vm)
             return
         }
         let store = attachments
-        Task { [weak vm] in
+        // Until it is back, the chat isn't an unused one that may go.
+        returningToBox.insert(vm.id)
+        Task { [weak self, weak vm] in
             let kept = await Task.detached(priority: .userInitiated) { items.map { store.reference($0) } }.value
-            guard let vm else { return }
-            let back = ComposerLinks.recallText(text, attachments: kept)
-            if !back.isEmpty { vm.returnedDraft = back }
+            guard let self, let vm else { return }
+            self.returningToBox.remove(vm.id)
+            self.handBack(ComposerLinks.recallText(text, attachments: kept), to: vm)
         }
     }
 

@@ -36,6 +36,39 @@ enum WorkspaceMode: String, CaseIterable, Identifiable {
         }
     }
 
+    /// What opens on moving here from `old`, `left` being where the chat on screen was left and `chatsLeftAt` where the
+    /// chats were (the same, unless that is an Agent thread or nothing). A new chat nobody used goes when its mode is
+    /// left, so where one was, there is a new one again. `plainInChat`: Chat mode was last left on a new chat without a
+    /// project, although one was open.
+    func opens(from old: WorkspaceMode, left: SideLeft?, chatsLeftAt: SideLeft?, plainInChat: Bool = false) -> ModeOpens {
+        // Coming from a side with chats of its own (or none), what the chats were left at counts.
+        let fromElsewhere = old == .agent || old == .automations
+        let chats = fromElsewhere ? chatsLeftAt : left
+        switch self {
+        case .agent:
+            return .agentThread
+        case .automations:
+            // Its own screen: nothing new waits behind it.
+            if chats == .newChat { return .nothing }
+        case .chat:
+            // (The one with what was typed there, also after a new chat in Code mode took its place.)
+            if chats == .newChat { return .newChat(plain: plainInChat) }
+        case .code:
+            // (Code mode's new chats are always about the project.)
+            if chats == .newChat { return .newChat(plain: false) }
+        }
+        guard old == .agent else { return .whatIsOpen }
+        if case .chat(let id) = chats { return .chat(id) }
+        return .chat(nil)
+    }
+
+    /// At launch, whether to go on with the new chat that comes up when nobody used it. One without a project stays, in
+    /// its own mode: the latest project is open again by then, and a new chat in that would leave what was typed in this
+    /// one out of sight. Any other makes way for this mode's new chat in the project (which may well be the same one).
+    func goesOnWithNewChat(isAgent: Bool, inCode: Bool, hasProject: Bool) -> Bool {
+        !isAgent && !hasProject && inCode == (self == .code)
+    }
+
     var icon: String {
         switch self {
         case .chat: "bubble.left.and.bubble.right"
@@ -44,6 +77,25 @@ enum WorkspaceMode: String, CaseIterable, Identifiable {
         case .automations: "clock.badge.checkmark"
         }
     }
+}
+
+/// Where one side of the app was left: the chats (Chat and Code mode), or the Agent threads.
+enum SideLeft: Equatable, Sendable {
+    case chat(String)
+    /// A new chat nobody had used.
+    case newChat
+}
+
+/// What a mode shows when it comes up.
+enum ModeOpens: Equatable, Sendable {
+    /// The chat on screen, or the mode's own screen.
+    case whatIsOpen
+    case agentThread
+    /// This chat, or the newest one when it is gone (or nil).
+    case chat(String?)
+    /// `plain`: without a project, although one is open.
+    case newChat(plain: Bool)
+    case nothing
 }
 
 enum SettingsTab: Hashable { case general, themes, models, spark, guardian, skills, computer, plugins, editor, automations, integrations }
@@ -91,9 +143,11 @@ final class AppModel {
         }
     }
     /// Where each side left off, so moving between Agent mode and the chats
-    /// comes back to the same conversation.
-    @ObservationIgnored private var lastChatID: String?
-    @ObservationIgnored private var lastAgentID: String?
+    /// comes back to the same conversation (or to a new one).
+    @ObservationIgnored private var chatsLeftAt: SideLeft?
+    @ObservationIgnored private var agentLeftAt: SideLeft?
+    /// Chat mode was last left on a new chat without a project, although one was open.
+    @ObservationIgnored private var plainInChat = false
     /// Set while the mode changes on the way to a particular chat: the mode change then picks no chat of its own
     /// (the last one of that side, or a new Agent thread) on the way to the one asked for.
     @ObservationIgnored private var openingChosenChat = false
@@ -182,6 +236,8 @@ final class AppModel {
         // Bedrock routes sign their requests with credentials the AWS CLI exports for their profile.
         AWSAccounts.install()
         transport = AppTransport(config: config)
+        // A new chat nobody used goes when the user leaves it (see AppTransport+NewChats).
+        transport.letsUnusedChatsGo = true
         spark = SparkController(config: config, transport: transport)
         // Guardian's shared state: prompts on submit, turn durations for the
         // multitenant ETA cache, and the transport back-reference for the
@@ -215,7 +271,8 @@ final class AppModel {
             vault.valuesForRedaction().map(\.value) + Integration.allCases.compactMap { integrationKeys.key(for: $0) }
         })
         ProviderClients.shield = policy
-        mode = WorkspaceMode(rawValue: config.lastMode) ?? .chat
+        // (What it opens on is settled below, once the project is open again.)
+        moveMode(to: WorkspaceMode(rawValue: config.lastMode) ?? .chat)
         showWizard = !config.wizardCompleted || !config.isConfigured
         if IsolatedRun.defaults.bool(forKey: LegacySettingsImport.noticePendingKey) {
             renameNotice = LaunchMigration.renameNotice
@@ -240,9 +297,7 @@ final class AppModel {
         // Read Aloud says in the banner when an ElevenLabs voice failed and the system voice took over.
         SpeechReader.shared.onNotice = { [weak transport] message in transport?.note(message) }
         transport.isServerSwitching = { spark.isSwitchingMainModel }
-        transport.onSwapCommand = { arg, vm in
-            Task { @MainActor in await spark.handleCommand(arg, in: vm) }
-        }
+        transport.onSwapCommand = { arg, vm in await spark.handleCommand(arg, in: vm) }
         transport.modelServerConfigured = { spark.isConfigured }
         transport.modelServerDescribe = { request in spark.describe(request) }
         transport.modelServerPerform = { request in await spark.perform(request) }
@@ -313,6 +368,11 @@ final class AppModel {
         if let recent = config.liveRecentProjects.first {
             openProject(recent, activateSession: false)
         }
+        // Left on a new chat nobody had used: a new one again, with what was typed there.
+        if mode == .chat || mode == .code, let open = newChatOnScreen {
+            let inCode = open.historyBucket == .code
+            if !mode.goesOnWithNewChat(isAgent: open.isAgent, inCode: inCode, hasProject: !open.isPlain) { newChat() }
+        }
 
         // An interrupted task queue (crash, restart, quit) resumes automatically;
         // one the user deliberately stopped does not.
@@ -326,6 +386,8 @@ final class AppModel {
         transport.onSelectionChanged = { [weak self] in
             Task { @MainActor in self?.followSelectionIntoItsMode() }
         }
+        // New chats an earlier run left behind and nobody used go, in the background.
+        transport.removeLeftoverNewChats()
     }
 
     private func refreshFleetRoutes() {
@@ -515,10 +577,14 @@ final class AppModel {
     }
 
     func closeProject() {
+        // A new chat nobody has used belongs to the project it was opened in: it goes with it, and one without a
+        // project takes its place.
+        let isNewHere = newChatOnScreen.map { !$0.isAgent && $0.workspaceURL != nil } ?? false
         project = nil
         additionalProjects = []
         transport.adoptProject(nil)
         code.close()
+        if isNewHere { newChat() }
     }
 
     func forgetProject(_ url: URL) {
@@ -674,14 +740,21 @@ final class AppModel {
         }
     }
 
+    /// A new chat in the open project (in Agent mode, a new thread), selected. When the one on screen is a new one
+    /// already, that is it — unless the prompt has to start empty (`emptyBox`, voice input), which takes a fresh one.
     @discardableResult
-    func newChat() -> SessionVM {
-        if mode == .agent { return newAgentThread() }
-        let session = transport.newSession(cwd: mode == .code ? newCodeChatFolder : project?.path)
+    func newChat(emptyBox: Bool = false) -> SessionVM {
+        if mode == .agent { return newAgentThread(emptyBox: emptyBox) }
         // Chat mode keeps its own history: a conversation, even about a project.
-        transport.setBucket(mode == .code ? .code : .chat, of: session)
+        let session = transport.openNewChat(cwd: mode == .code ? newCodeChatFolder : project?.path,
+                                            bucket: mode == .code ? .code : .chat, emptyBox: emptyBox)
         transport.ensureContextProbe()
         return session
+    }
+
+    /// The chat on screen, when it is a new one nobody has used.
+    private var newChatOnScreen: SessionVM? {
+        transport.selected.flatMap { transport.isUnused($0) ? $0 : nil }
     }
 
     // MARK: - Guardian's models and people
@@ -751,33 +824,65 @@ final class AppModel {
 
     private func modeChanged(from old: WorkspaceMode) {
         guard old != mode else { return }
-        if mode == .agent {
-            lastChatID = transport.selected.flatMap { $0.isAgent ? nil : $0.id } ?? lastChatID
-            refreshGuardianIfStale()
-        } else if old == .agent {
-            lastAgentID = transport.selected.flatMap { $0.isAgent ? $0.id : nil } ?? lastAgentID
+        let left = whereLeft
+        if let open = transport.selected {
+            if open.isAgent { agentLeftAt = left } else { chatsLeftAt = left }
         }
+        if old == .chat {
+            plainInChat = left == .newChat && project != nil && transport.selected?.workspaceURL == nil
+        }
+        if mode == .agent { refreshGuardianIfStale() }
         // On the way to a particular chat, that chat is selected next: no stop at another one first. Stopping there
         // read it in, counted it as opened (which could let the chat asked for go from memory, to be read from disk
         // again) and, in Agent mode with no thread yet, made an empty one.
         guard !openingChosenChat else { return }
         // Code mode shows the project's files: catch up with a project opened while it wasn't on screen.
         if mode == .code, let project, code.root != project { code.open(root: project) }
-        if mode == .agent {
+        switch mode.opens(from: old, left: left, chatsLeftAt: chatsLeftAt, plainInChat: plainInChat) {
+        case .whatIsOpen:
+            break
+        case .agentThread:
             enterAgentMode()
-        } else if old == .agent {
+        case .chat(let id):
             let chats = transport.sessions.filter { !$0.isAgent }
-            select(chats.first { $0.id == lastChatID }?.id ?? chats.first?.id)
+            let back = chats.first { $0.id == id } ?? chats.first
+            if mode == .automations {
+                // Behind the Automations screen, ready for the way back. (`select` would leave for the chat's mode.)
+                transport.selectedID = back?.id
+                if let back {
+                    transport.hydrateAsync(back)
+                    transport.noteOpened(back)
+                }
+            } else {
+                select(back?.id)
+            }
+        case .newChat(let plain):
+            if plain { newPlainChat() } else { newChat() }
+        case .nothing:
+            transport.leaveNothingOpen()
         }
+    }
+
+    /// Where the chat on screen is being left.
+    private var whereLeft: SideLeft? {
+        guard let open = transport.selected else { return nil }
+        guard transport.isUnused(open) else { return .chat(open.id) }
+        return .newChat
     }
 
     private func enterAgentMode() {
         let threads = transport.sessions.filter(\.isAgent)
-        if let back = threads.first(where: { $0.id == lastAgentID }) ?? threads.first(where: { $0.person == nil }) {
-            select(back.id)
-        } else {
-            newAgentThread()
+        var back = threads.first { $0.person == nil }
+        switch agentLeftAt {
+        case .chat(let id):
+            if let last = threads.first(where: { $0.id == id }) { back = last }
+        case .newChat:
+            // It went when Agent mode was left: a new one again.
+            back = nil
+        case nil:
+            break
         }
+        if let back { select(back.id) } else { newAgentThread() }
         refreshGuardianIfStale()
     }
 
@@ -806,7 +911,9 @@ final class AppModel {
     }
 
     @discardableResult
-    func newAgentThread(person: GuardianPerson? = nil) -> SessionVM {
+    func newAgentThread(person: GuardianPerson? = nil, emptyBox: Bool = false) -> SessionVM {
+        // A new thread is on screen already: that is it.
+        if person == nil, !emptyBox, let open = newChatOnScreen, open.isAgent { return open }
         let session = transport.newSession(cwd: agentFolder.path)
         session.isAgent = true
         session.person = person
@@ -817,6 +924,7 @@ final class AppModel {
             $0.kind = "agent"
             $0.person = person
         }
+        if emptyBox { transport.startWithEmptyBox(session) }
         transport.ensureContextProbe()
         return session
     }
@@ -824,8 +932,8 @@ final class AppModel {
     /// A regular conversation — no project, even while one is open.
     @discardableResult
     func newPlainChat() -> SessionVM {
-        mode = .chat
-        let session = transport.newSession(cwd: nil)
+        moveMode(to: .chat)
+        let session = transport.openNewChat(cwd: nil, bucket: .chat)
         transport.ensureContextProbe()
         return session
     }
@@ -864,6 +972,11 @@ final class AppModel {
                folders: [String] = []) -> Bool {
         transport.steer(text, sessionID: session.id, attachments: attachments, folders: folders)
     }
+
+    /// Empty the prompt box (Session ▸ Clear Prompt; the eraser beside Send does the same). Counted, so the composer on
+    /// screen takes each one and one asked for with no composer is over.
+    func clearPrompt() { clearPromptRequests &+= 1 }
+    private(set) var clearPromptRequests = 0
 
     /// Steps the composer's prompt history should take (positive: older), for a caller other than the keyboard (the
     /// screenshot mode). ChatView takes them and sets this back to nil.

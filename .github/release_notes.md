@@ -51,6 +51,18 @@ xattr -d com.apple.quarantine /Applications/Vision.app
 - **The bar above the composer** no longer says subagents wait for a server while
   they work on the only one there is.
 
+**New chats and the prompt box**
+
+- **A new chat you do nothing in goes away** when you leave it, and empty ones
+  from before are cleared at launch. A chat with anything in it stays.
+- **The prompt box keeps what you typed**, separately for each chat. In a new
+  chat it is kept for the mode and project you are in, and waits in your next
+  new chat there, after a relaunch too. It never shows up in another project.
+- **Clear it in one click.** The eraser beside Send wipes the text, pictures,
+  files and folders. **⌥⌘⌫** does the same, and **⌘Z** brings the text back.
+- **Agent Mode to Automations works again.** ⌘4 from Agent Mode used to land in
+  Chat or Code.
+
 **Model Workshop**
 
 - **It asks Periscope what a model can do** instead of going by a list. With a

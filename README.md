@@ -511,7 +511,8 @@ see on the screen. The separate look at a picture and several of the rules below
 ### Sturdier app
 
 - **Nothing typed is lost.** A prompt the app couldn't take stays in the box; drafts are saved when you switch
-  chats; attachments stay with their chat. A failed turn has **Try Again** and **Edit and Resend** under it.
+  chats (see [New chats and unsent text](#new-chats-and-unsent-text)); attachments wait with them. A failed turn
+  has **Try Again** and **Edit and Resend** under it.
 - **Unsaved editor changes ask first** — when another project opens, the project closes, or the app quits
   (Save All / Discard / Cancel) — and survive a rename.
 - **Save failures are said out loud**: a chat, the task queue, a draft or the automations that couldn't be
@@ -729,6 +730,23 @@ down), the time to the first token, and the whole turn. The token count is the s
 (`usage.completion_tokens`, asked for in the stream where the server supports it); a `~` marks an estimate from
 the text when it reports none. Both are kept in the chat's file. A chat from an older build shows no time rather
 than a wrong one.
+
+### New chats and unsent text
+
+**A new chat you do nothing in doesn't stay.** It goes when you leave it: for another chat, another mode or another
+project. Pressing **New Chat** again keeps the one you have, and empty "New chat" rows from earlier are cleared away
+at the next launch. Anything done in a chat keeps it: a message, a goal, a queued task, a name you gave it, a folder
+you added, a worktree, a setting changed for it. So does a file in its own folder.
+
+**What you typed is kept without the chat.** Each chat keeps its own unsent text. In a new chat the text belongs to
+where you typed it, the mode (Chat, Code, Agent) and the project, and is there again in your next new chat there,
+after a relaunch too. It never shows up in another project (a worktree the app made counts as its repository).
+Pictures, files and folders wait with it; after a relaunch they are lines with their paths. A chat started by voice
+begins with an empty box, and the text waits for the next one.
+
+**The eraser** beside Send wipes the box clean in one click: text, pictures, files, folders and the saved copy. It
+shows whenever something is in the box, and **Session ▸ Clear Prompt** (⌥⌘⌫) does the same. **⌘Z** brings the text
+back.
 
 ### Voice input and reading aloud
 
@@ -1089,7 +1107,7 @@ loopback only.
 Closing the window doesn't quit the app: the task queue, automations, background agents, and the
 API server keep working (Settings ▸ General can turn this off). The brain in the menu bar (filled while
 anything works) opens the launcher below and brings the window back; so does clicking the dock icon.
-Unsent prompts are drafted to disk every couple of seconds, so even a force-quit loses nothing typed.
+Unsent prompts are saved to disk as soon as you pause typing, so even a force-quit loses next to nothing.
 
 ### The menu-bar launcher
 
@@ -1472,6 +1490,8 @@ VisionMacApp/              SwiftUI
   VisionMacApp.swift       @main, menus, root split view, toolbar
   AppModel.swift           project, mode, sheets
   AppTransport.swift       engine per session, events → timeline, plugins, context
+  AppTransport+NewChats.swift  new chats nobody used: what counts as used, and when they go
+  PromptBox.swift          unsent text and cards: per chat, and per mode and project for new chats
   SessionVM.swift          one ordered timeline of messages, tool calls, and todos
   ConversationLog.swift    per-session JSON transcripts
   AutomationsView.swift    the calendar, the library, and the editor

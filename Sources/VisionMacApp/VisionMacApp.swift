@@ -46,7 +46,8 @@ struct VisionMacApp: App {
                     // Voice input's `.newChat` target (the menu bar, Siri) opens chats through the model.
                     DictationController.shared.openNewChat = { [model] in
                         if model.mode == .automations { model.mode = .chat }
-                        model.select(model.newChat().id)
+                        // (With an empty prompt: what is said isn't sent along with something left unsent before.)
+                        model.select(model.newChat(emptyBox: true).id)
                     }
                     if Snapshot.isActive { await Snapshot.drive(model) }
                 }
@@ -235,6 +236,10 @@ struct AppCommands: Commands {
             Button("Stop All Agents") { model.stopAll() }
                 .keyboardShortcut(".", modifiers: [.command, .shift])
                 .disabled(!model.transport.anyWorkRunning)
+            // ⌘Z in the prompt brings the text back.
+            Button("Clear Prompt") { model.clearPrompt() }
+                .keyboardShortcut(.delete, modifiers: [.command, .option])
+                .disabled(model.selectedSession == nil || model.mode == .automations)
             Divider()
             Button("Memory & Skills…") { model.showMemoryAndSkills = true }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
