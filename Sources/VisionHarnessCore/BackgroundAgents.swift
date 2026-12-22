@@ -277,7 +277,8 @@ public struct AgentStatusTool: ToolExecutor {
             return ToolResult(output: "\(job.id) “\(job.description)” is still running (\(job.elapsed.formattedDuration)). Carry on with other work, or wait with wait_seconds.")
         case .done, .failed, .stopped:
             pool.markReported(job.id)
-            return ToolResult(output: "\(job.id) “\(job.description)” \(job.status.rawValue) after \(job.elapsed.formattedDuration).\n\n\(job.report ?? "(no report)")")
+            return ToolResult(output: "\(job.id) “\(job.description)” \(job.status.rawValue) after \(job.elapsed.formattedDuration).\n\n\(job.report ?? "(no report)")",
+                              failed: job.status == .failed)
         }
     }
 }

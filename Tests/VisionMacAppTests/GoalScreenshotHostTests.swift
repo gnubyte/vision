@@ -335,6 +335,47 @@ final class GoalScreenshotHostTests: XCTestCase {
         XCTAssertNil(vm.screenshotOffer)
     }
 
+    func testAPageMadeOnlyAfterTheVerdictIsOfferedToo() async throws {
+        config.preset = PermissionPreset.fullAccess.rawValue
+        let page = #"{"file_path":"signup.html","content":"hello"}"#
+        // By a background agent that was still working when the model called the goal finished, or by the chat itself
+        // with what the agent found.
+        for byTheAgent in [true, false] {
+            FakeModelServer.reset { seen, _ in
+                if seen.messages.first?["content"]?.hasPrefix("You are a focused subagent") == true {
+                    guard byTheAgent else { return .slow(1, "The last field was missing.") }
+                    // (Not before the verdict is in.)
+                    switch seen.messages.filter({ $0["role"] == "tool" }).count {
+                    case 0: return .toolCall("run_shell_command", #"{"command":"sleep 1"}"#)
+                    case 1: return .toolCall("write_file", page)
+                    default: return .text("The last field was missing.")
+                    }
+                }
+                if seen.allUserText.contains("Your background agents finished") {
+                    return byTheAgent || !seen.fresh ? .text("Noted.") : .toolCall("write_file", page)
+                }
+                return seen.fresh ? .toolCall("agent", #"{"description":"rest","prompt":"The rest","run_in_background":true}"#)
+                    : .text("The rest is under way.\nGOAL_COMPLETE")
+            }
+            let vm = transport.newSession(cwd: project.path)
+            transport.send("/goal finish the accounts work", sessionID: vm.id)
+            try await waitUntil("the verdict") { !vm.running && notes(vm).contains("✅ Goal complete") }
+            XCTAssertNil(vm.screenshotOffer)
+            try await waitUntil("the chat to carry on") {
+                !vm.running && vm.entries.contains { $0.message?.text == "Noted." }
+            }
+            try await waitUntil("the offer") { vm.screenshotOffer != nil }
+            XCTAssertEqual(vm.screenshotOffer?.goal, "finish the accounts work")
+
+            // Not Now is an answer: what comes later doesn't ask again.
+            transport.dismissScreenshotOffer(vm)
+            transport.reconsiderGoalScreenshot(vm)
+            try await settle()
+            XCTAssertNil(vm.screenshotOffer)
+            try FileManager.default.removeItem(at: project.appendingPathComponent("signup.html"))
+        }
+    }
+
     func testAMessageSentWhileTheChatCarriesOnByItselfDropsTheOffer() async throws {
         config.preset = PermissionPreset.fullAccess.rawValue
         FakeModelServer.reset { seen, _ in

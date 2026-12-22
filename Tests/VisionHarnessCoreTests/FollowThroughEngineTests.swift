@@ -307,7 +307,7 @@ final class FollowThroughEngineTests: XCTestCase {
             XCTAssertEqual(blankNotes(result), FollowThrough.maxInARow)
             XCTAssertEqual(result.unfinished, .silent, "the caller can say it stopped short")
             XCTAssertFalse(result.hitIterationLimit)
-            XCTAssertEqual(result.messages.last?.role, .user, "some servers refuse an empty assistant turn")
+            XCTAssertEqual(result.messages.last, .assistant("(No reply.)"), "some servers refuse an empty turn, or two user ones")
         }
         // What it wrote beside its last call was the answer.
         let concluded = try await run(Script([.init(text: "The echo works.", calls: [echo])] + blanks))
@@ -405,17 +405,40 @@ final class FollowThroughEngineTests: XCTestCase {
         // report has another number.
         let start = ToolCall(id: "a", name: AgentTool.name,
                              arguments: #"{"description":"audit","prompt":"p","run_in_background":true,"sensitive":true}"#)
-        let pool = BackgroundAgents()
+        let inFront = ToolCall(id: "f", name: AgentTool.name, arguments: #"{"description":"audit","prompt":"p","sensitive":true}"#)
+        func askAfter(_ number: Int) -> ToolCall {
+            ToolCall(id: "s", name: AgentStatusTool.name, arguments: #"{"id":"bg-\#(number)","wait_seconds":5}"#)
+        }
         let root = URL(fileURLWithPath: NSTemporaryDirectory())
-        for calls in [[start], [ToolCall(id: "f", name: AgentTool.name, arguments: #"{"description":"audit","prompt":"p","sensitive":true}"#)]] {
-            let script = Script(Array(repeating: Script.Turn(calls: calls), count: 1_000))
-            let engine = Engine(client: script, registry: ToolRegistry(tools: [AgentTool()]), systemPrompt: "system",
+        let ways: [[ToolCall]] = [
+            Array(repeating: start, count: 1_000), Array(repeating: inFront, count: 1_000),
+            // Waiting for its report, as the tool suggests.
+            (1...500).flatMap { [start, askAfter($0)] },
+        ]
+        for calls in ways {
+            let script = Script(calls.map { Script.Turn(calls: [$0]) })
+            let engine = Engine(client: script, registry: ToolRegistry(tools: [AgentTool(), AgentStatusTool()]), systemPrompt: "system",
                                 config: .init(maxIterations: nil, toolTimeout: 5, model: "m"), workspace: root,
                                 policy: PermissionPolicy(preset: .workspaceWrite, workspaceRoot: root),
-                                permissionGate: { _, _, _ in true }, backgroundAgents: pool)
+                                permissionGate: { _, _, _ in true }, backgroundAgents: BackgroundAgents())
             let result = try await engine.run(messages: [], userText: "go") { _ in }
             XCTAssertTrue(result.stalled)
             XCTAssertLessThan(script.requests.count, 1_000)
+        }
+    }
+
+    func testASubagentWithoutAReportForTheOutputLimitIsNotFinished() async throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+        let cut = Script.Turn(text: "", finish: "length")
+        for (last, ending) in [(cut, "failed: It ran into the output-token limit before it was done."),
+                               (Script.Turn(text: "Found one.", finish: "length"), "finished.")] {
+            let script = Script([.init(text: "Let me echo it.", calls: [echo])] + Array(repeating: cut, count: 2)
+                                + Array(repeating: last, count: 20))
+            let context = ToolContext(workspace: root, policy: PermissionPolicy(preset: .workspaceWrite, workspaceRoot: root),
+                                      client: script, registry: ToolRegistry(tools: [EchoTool()]), model: "m")
+            let result = await AgentTool().execute(args: #"{"description":"scan","prompt":"p"}"#, in: context)
+            XCTAssertTrue(result.output.hasPrefix("Subagent 'scan' " + ending), result.output)
+            XCTAssertEqual(result.failed, ending != "finished.")
         }
     }
 

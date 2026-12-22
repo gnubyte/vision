@@ -316,8 +316,7 @@ public enum GoalScreenshot {
             ways.append("- A picture file you made (an icon, a chart, a render): use `view_image` on it.")
         }
         return """
-        The goal below is finished, and the user clicked "Take Screenshot" to see the result. Their click allows you \
-        to capture it.
+        \(Compaction.pictureOpener) "Take Screenshot" to see the result. Their click allows you to capture it.
 
         FINISHED GOAL: \(goal)
 

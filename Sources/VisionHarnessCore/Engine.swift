@@ -686,8 +686,11 @@ public struct Engine: Sendable {
                     if !handOverReports().isEmpty { continue }
                 }
                 let unfinished: FollowThrough.Gap? = wentSilent ? .silent : gap
-                // (The chat can go on from here, and some servers refuse an empty assistant turn: see above.)
-                if blank, unfinished != nil, messages.last?.role == .assistant { messages.removeLast() }
+                // The chat can go on from here: some servers refuse an empty assistant turn (see above), and some two
+                // user messages in a row, so a turn that says as much stays.
+                if blank, unfinished != nil, let last = messages.indices.last, messages[last].role == .assistant {
+                    messages[last].content = "(No reply.)"
+                }
                 sink(.finished(usage: usage))
                 return RunResult(messages: messages, usage: usage, deniedCount: denied,
                                  finalText: finalText, lastPromptTokens: lastPromptTokens,
@@ -730,9 +733,17 @@ public struct Engine: Sendable {
                     sink(.filesChanged(result.files))
                 }
                 let failed = result.failed || resultOutput.hasPrefix("Error:")
-                // (The same subagent started once more is nothing new, though it has another number.)
-                circles.note(call, output: call.name == AgentTool.name ? resultOutput.filter { !$0.isNumber } : resultOutput,
-                             failed: failed)
+                switch call.name {
+                case AgentTool.name:
+                    // (The same subagent started once more is nothing new, though it has another number…)
+                    circles.note(call, output: resultOutput.filter { !$0.isNumber }, failed: failed)
+                case AgentStatusTool.name:
+                    // (…and neither is asking after it.)
+                    circles.note(ToolCall(id: call.id, name: call.name, arguments: call.arguments.raw.filter { !$0.isNumber }),
+                                 output: resultOutput.filter { !$0.isNumber }, failed: failed)
+                default:
+                    circles.note(call, output: resultOutput, failed: failed)
+                }
                 if circles.sameFailureInARow >= 3 {
                     // (A command run again until something is up fails the same way each time, too.)
                     let waiting = call.name == RunShellCommandTool.name

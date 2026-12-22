@@ -182,6 +182,8 @@ public final class AppTransport {
     @ObservationIgnored private var keepAwakeCheck: Task<Void, Never>?
     /// The runs taking a picture of a finished goal, by chat (see AppTransport+GoalScreenshot).
     @ObservationIgnored var shotRuns: [String: ShotRun] = [:]
+    /// Finished goals with nothing to look at so far, by chat (see `reconsiderGoalScreenshot`).
+    @ObservationIgnored var plainGoals: [String: FinishedGoal] = [:]
     @ObservationIgnored var runTasks: [String: Task<Void, Never>] = [:] {
         // Every run ends by clearing its entry: whatever was waiting for that chat to be idle looks again.
         didSet { if !idleWaiters.isEmpty { wakeIdleWaiters() } }
@@ -701,6 +703,7 @@ public final class AppTransport {
         vaultGrants[id] = nil
         steeringInboxes[id] = nil
         shotRuns[id] = nil
+        plainGoals[id] = nil
         steerSaves[id] = nil
         rosters[id] = nil
         agentQueuedCount[id] = nil
@@ -2742,6 +2745,7 @@ public final class AppTransport {
             vm.addFileEdits(job.files)
             if vm.running { phasesFilesChanged(vm, count: vm.changedFiles.count) }
             onFilesChanged?(job.files)
+            reconsiderGoalScreenshot(vm)
         }
         let verb = job.status == .done ? "finished" : job.status.rawValue
         defer {
@@ -3680,6 +3684,7 @@ public final class AppTransport {
                 }
                 vm.acceptsSteering = false
                 settleLeftoverSteering(vm, sendNow: endedByItself)
+                if automatic { reconsiderGoalScreenshot(vm) }
                 // A background agent that finished while the turn wrote its last reply: nobody else hands its report
                 // over. (Nothing happens when a message just sent has started the next turn.)
                 if endedByItself { continueAfterBackgroundAgents(vm) }

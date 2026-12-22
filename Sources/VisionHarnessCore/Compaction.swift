@@ -184,6 +184,9 @@ public enum Compaction {
     public static let notesOpener = "What I keep in my own notes, for context:"
     public static let contextEnd = "\n\n---\n\n"
 
+    /// How the request for a picture of a finished goal starts (`GoalScreenshot.request`): an errand on the side.
+    static let pictureOpener = "The goal below is finished, and the user clicked"
+
     /// Between a request and what the user wrote after it that only told the agent to go on: it can change what the
     /// request means ("just tell me how you'd do it", then "go ahead").
     static let goAheadMark = "\n\n[Then, after the agent's reply to that, the user wrote:]\n"
@@ -197,15 +200,22 @@ public enum Compaction {
             let m = transcript[i]
             guard m.role == .user, m.imageSource == nil else { return false }
             let said = words(of: m)
-            return !openers.contains { said.hasPrefix($0) }
+            // (A picture alone isn't in the words, but it was sent for the request before it.)
+            return said.isEmpty ? m.attachments?.isEmpty == false : !openers.contains { said.hasPrefix($0) }
         }
-        let made = own.last { !isGoAhead(transcript[$0]) }
+        func onlyGoesOn(_ i: Int) -> Bool { isGoAhead(transcript[i]) || words(of: transcript[i]).isEmpty }
+        // (A "yes" after the picture of a finished goal is about the goal, not about taking the picture.)
+        let made = own.last { i in
+            !onlyGoesOn(i) && (i == own.last || !words(of: transcript[i]).hasPrefix(pictureOpener))
+        }
         // What only said to go on since then. (In the kept tail it speaks for itself.)
-        let after = own.filter { $0 > (made ?? -1) && $0 < cut }.map { words(of: transcript[$0]) }
+        let after = own.filter { $0 > (made ?? -1) && $0 < cut && onlyGoesOn($0) }.map { i in
+            let said = words(of: transcript[i])
+            guard transcript[i].attachments?.isEmpty == false else { return said }
+            return said.isEmpty ? "(an attachment, without words)" : said + " (with an attachment)"
+        }
         if let made {
-            guard made < cut else { return nil }
-            let said = words(of: transcript[made])
-            return said.isEmpty ? nil : request(said, followedBy: after)
+            return made < cut ? request(words(of: transcript[made]), followedBy: after) : nil
         }
         // Only go-aheads since the last compaction, or no message at all: its summary has what they were about.
         if let earlier = transcript[..<cut].last(where: isSummary).flatMap({ parts(of: $0.content ?? "").request }) {
@@ -244,7 +254,6 @@ public enum Compaction {
     /// Whether a message only tells the agent to go on ("continue", as the app itself suggests after a pause): the
     /// request is what the user had asked before it.
     static func isGoAhead(_ message: LLMMessage) -> Bool {
-        guard message.attachments?.isEmpty != false else { return false }
         let said = words(of: message)
         guard said.count <= 40 else { return false }
         let plain = said.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")

@@ -305,7 +305,24 @@ final class CompactionTests: XCTestCase {
                      "[Automatic message: a background agent finished.]"] {
             XCTAssertFalse(Compaction.isGoAhead(.user(text)), text)
         }
-        XCTAssertFalse(Compaction.isGoAhead(.user("continue", attachments: picture.attachments)), "the picture says something")
+    }
+
+    func testAPictureSentToGoOnWithIsNoOtherRequest() {
+        let request = "Port the parser to Swift."
+        let steps = Array(longTurn("", rounds: 40).dropFirst())
+        for (words, carried) in [("continue", "continue (with an attachment)"), ("", "(an attachment, without words)")] {
+            let sent = longTurn(request, rounds: 3) + [.assistant("Paused."), .user(words, attachments: picture.attachments)]
+            XCTAssertEqual(planned(sent + steps)?.request, request + Compaction.goAheadMark + carried)
+        }
+    }
+
+    func testAYesAfterThePictureOfAGoalIsAboutTheGoal() {
+        let steps = Array(longTurn("", rounds: 40).dropFirst())
+        let shot = GoalScreenshot.request(goal: "Port the parser.", means: .init(screen: true, browser: true, device: false))
+        let taken = longTurn("Port the parser.", rounds: 3) + [.assistant("Done."), .user(shot)]
+        XCTAssertEqual(planned(taken + steps)?.request, shot, "while it is being taken, that is the request")
+        XCTAssertEqual(planned(taken + [.assistant("The title is cut off. Shall I fix it?"), .user("yes")] + steps)?.request,
+                       "Port the parser." + Compaction.goAheadMark + "yes")
     }
 
     func testOnlyTheUsersOwnMessageIsTheRequest() {

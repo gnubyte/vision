@@ -26,6 +26,13 @@ final class ShotRun {
     }
 }
 
+/// A goal the model called finished, for when what it left to look at comes later.
+struct FinishedGoal {
+    let goal: String
+    let start: Date
+    let generation: Int
+}
+
 extension AppTransport {
     /// Which ways of taking a picture this chat's agent has.
     func captureMeans(for vm: SessionVM) -> GoalScreenshot.Means {
@@ -43,6 +50,7 @@ extension AppTransport {
     /// then. (The chat carrying on by itself, with what its background agents found, is no reason to drop it.)
     func offerGoalScreenshot(_ vm: SessionVM, goal: String, since start: Date, generation: Int) {
         guard config.offersGoalScreenshots, captureMeans(for: vm).any else { return }
+        plainGoals[vm.id] = .init(goal: goal, start: start, generation: generation)
         let base = workingFolder(of: vm)
         // The files it changed last, each once. (From the newest back, and only as far as the goal goes: a long chat
         // isn't walked whole.) What was done to a file last is what counts: one it made and then deleted is nothing
@@ -73,9 +81,21 @@ extension AppTransport {
                                          contents: AppTransport.startOfFile)
             }.value
             guard let self, let vm, let reason, sessions.contains(where: { $0 === vm }),
-                  isLastAskedRun(vm, generation) else { return }
+                  isLastAskedRun(vm, generation), plainGoals.removeValue(forKey: vm.id) != nil else { return }
             vm.screenshotOffer = .init(goal: goal, reason: reason)
         }
+    }
+
+    /// Something was added to a goal's work after the model had called it finished, by one of its background agents or
+    /// by the chat carrying on with what they found: there may be something to look at now. (Once an offer has been
+    /// made, that was it: Not Now stays an answer.)
+    func reconsiderGoalScreenshot(_ vm: SessionVM) {
+        guard let last = plainGoals[vm.id] else { return }
+        guard isLastAskedRun(vm, last.generation) else {
+            plainGoals[vm.id] = nil
+            return
+        }
+        offerGoalScreenshot(vm, goal: last.goal, since: last.start, generation: last.generation)
     }
 
     /// What a goal left on disk to look at: the files its tools edited, then the pictures it opened that are its own

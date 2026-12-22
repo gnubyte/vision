@@ -337,7 +337,8 @@ final class TurnEndHostTests: XCTestCase {
         try await waitUntil("the stop") { !vm.running && notes(vm).contains("Stopped.") }
         FakeModelServer.reset { _, _ in .text("Still to be found.") }
         transport.send("/compact", sessionID: vm.id)
-        try await waitUntil("the summary") { !vm.running && notes(vm).contains("Compacted ") }
+        // (There may be too little to fold yet, which it says.)
+        try await waitUntil("the end of it") { !vm.running && notes(vm).lowercased().contains("compact") }
         try await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertFalse(vm.running, "compacting isn't an answer")
         XCTAssertEqual(automaticTurns(vm), 0)

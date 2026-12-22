@@ -370,23 +370,25 @@ public struct AgentTool: ToolExecutor {
             }
         })
         if result.stalled { return (false, result.lastReplyText) }
-        let text = result.finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? result.lastReplyText : result.finalText
+        let reported = !result.finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let text = reported ? result.finalText : result.lastReplyText
         let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let applied = "Its tool work (if any) has already been applied in the workspace."
         // Asked to go on and it didn't: whoever gave it the task must not take this for the finished work.
+        func stopped(_ how: String) -> (ok: Bool, report: String) {
+            (false, how + " " + applied + (blank ? "" : " The last it said:\n" + text))
+        }
         switch result.unfinished {
         case .silent?, .unreadableToolCall?:
-            return (false, "It stopped answering before it was done. Its tool work (if any) has already been applied in the workspace."
-                + (blank ? "" : " The last it said:\n" + text))
-        case .cutOff? where !blank:
-            return (true, text + "\n\n[The report was cut off here by the output-token limit.]")
+            return stopped("It stopped answering before it was done.")
+        case .cutOff?:
+            return reported ? (true, text + "\n\n[The report was cut off here by the output-token limit.]")
+                            : stopped("It ran into the output-token limit before it was done.")
         case .announced?:
             return (true, text + "\n\n[It ended here, without doing what it says last.]")
-        case .cutOff?, nil:
-            break
+        case nil:
+            return (true, blank ? "Subagent completed without a final report. " + applied : text)
         }
-        return blank
-            ? (true, "Subagent completed without a final report. Its tool work (if any) has already been applied in the workspace.")
-            : (true, text)
     }
 
     static func subagentPrompt(workspace: URL, permissionPreset: PermissionPreset,
