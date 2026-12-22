@@ -22,7 +22,7 @@ import VisionHarnessCore
 //                               setup, settings-models, settings-models-subagents, settings-models-single,
 //                               settings-general, settings-turn-cap, code-focus, code-vscode, chat-steering,
 //                               composer-history, settings-themes, theme-picker, mode-hop, goal-screenshot,
-//                               goal-screenshot-large, goal-clip, plan-line, plan-done)
+//                               goal-clip, plan-line, plan-done, goal-screenshot-large)
 //   --snapshot-theme <id>       draw every scene in this colour theme (an id from ThemeCatalog)
 //   --snapshot-live <profile>   run the chat for real first, on Amazon Bedrock with this AWS profile, and save what
 //                               happened as chat-transcript.json (the seeded chat is made from such a run)
@@ -68,14 +68,14 @@ enum Snapshot {
         case modeHop = "mode-hop"
         /// A finished goal's picture in the chat, and the offer to take one above the composer.
         case goalShot = "goal-screenshot"
-        /// The same picture opened in its popup.
-        case goalShotLarge = "goal-screenshot-large"
         /// A finished goal's clip in the chat: its first frame, a play mark and its length.
         case goalClip = "goal-clip"
         /// A long job at work: its ticked steps in the chat, and the step it is on above the composer.
         case planLine = "plan-line"
         /// The same job finished, every step ticked.
         case planDone = "plan-done"
+        /// The picture of `goal-screenshot` opened in its popup. Last: nothing closes the popup again.
+        case goalShotLarge = "goal-screenshot-large"
     }
 
     /// The rows the `chat-steering`, `goal-screenshot` and `goal-clip` scenes added to the main chat, from this index
