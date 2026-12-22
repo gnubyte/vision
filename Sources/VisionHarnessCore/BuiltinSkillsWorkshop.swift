@@ -2846,15 +2846,23 @@ extension SkillBuiltin {
                (`python -m periscope.packs ...`, see `reference.md`) that runs without the app.
             2. **The model file.** Get the path to their `.gguf` (ask, or `GET /models`).
                Call POST `/variants/inspect {model_path}` and tell them in one or two
-               sentences what it is and which path applies:
-               - **compile**: Periscope can open this model, so it can train the packs into a
-                 copy of the weights and export a new GGUF (Qwen 3.5, Gemma 3, Granite MoE).
-               - **retrieval only**: the model can't be trained here, so Vision serves the
-                 pack in every chat and Periscope measures how much that helps. Say WHY,
-                 from the `reason` field (e.g. Qwen4 isn't openable in Periscope yet;
-                 GLM-5.3-Flash is 320B parameters, too large to train on this hardware).
-                 Their weights can still change through the **private LoRA path** below,
-                 but only once the benchmark (step 6) shows retrieval isn't enough.
+               sentences what it is and which path applies. Go by what this Periscope answers
+               (`supported.how` and `methods`), never by a list you remember: what it can open
+               depends on its version, and newer ones open far more.
+               - **compile**: it trains the packs into a copy of the weights and exports a new
+                 GGUF.
+               - **local-lora**: the model is large, so Periscope reads it piece by piece from
+                 its file and trains a small **adapter** next to it, on this Mac. Nothing is
+                 sent anywhere and the model file stays as it is; llama.cpp loads both. The
+                 plan (step 8) says how long it takes on this machine and whether it is worth
+                 it: read that out before building. Models larger than the memory work too,
+                 only slower.
+               - **retrieval only**: this Periscope can't train the model here, so Vision
+                 serves the pack in every chat and Periscope measures how much that helps.
+                 Say WHY, from the `reason` field. If it says the family isn't supported, a
+                 newer Periscope may well open it: suggest updating first. For Qwen4 and
+                 GLM-5.3-Flash there is also the **private LoRA path** below, on other
+                 machines, but only once the benchmark (step 6) shows retrieval isn't enough.
             3. **What it should know.** `knowledge_search` with an empty query lists the packs.
                Create or choose one. Sources, any mix:
                - Their own answers from chats: `knowledge_add`, or "Teach This Answer to My
@@ -2911,11 +2919,15 @@ extension SkillBuiltin {
                friendlier, POST `/variants/explain {plan}` (AI help through the teacher model).
             9. **Build.** POST `/variants/build {name, model_path, packs, register}` with
                `wait` (it trains, then scores base vs compiled, and promotes only if the
-               verdict says it helped). For retrieval-only models it records the recipe and
-               trains nothing. That's expected, so say so.
+               verdict says it helped). A **local-lora** build can take hours: start it, tell
+               the user the estimate, and look at the job now and then instead of waiting on
+               it. For retrieval-only models it records the recipe and trains nothing. That's
+               expected, so say so.
             10. **Report honestly.** Give the verdict and its reasons, the scorecard numbers
                (closed-book / with retrieval / compiled / compiled + retrieval), and the
-               output paths (GGUF, Ollama name, Modelfile). If the verdict says "don't
+               output paths (GGUF, Ollama name, Modelfile; for an adapter its file and the
+               `llama-server` command from the report, thinking off, because that is how it was
+               trained and tested). If the verdict says "don't
                keep", say the pack still works through retrieval, and suggest more or better
                behaviours or more steps.
             11. **A newer base model came out:** POST `/variants/{slug}/rebuild {model_path}`.
@@ -2925,8 +2937,9 @@ extension SkillBuiltin {
 
             # Private LoRA: Qwen4 and GLM-5.3-Flash (only after the benchmark)
 
-            Periscope's own compile can't train these two, so this path trains a LoRA
-            adapter with outside tools and brings it home. What ran, on tiny models on CPU:
+            Only when `/variants/inspect` says the model can't be trained here, the plan says
+            the Mac would take too long, or the user wants the Mac free: this path trains a
+            LoRA adapter on other machines and brings it home. What ran, on tiny models on CPU:
             the training export, `train_lora.py`, the GGUF conversion, `lora fuse`,
             `lora merge` and `/lora/eval`. Unsloth (route `gguf`) ran only against a
             stand-in, the EXL3 conversion and `variant.sh` on a Spark haven't run anywhere,
@@ -3053,18 +3066,22 @@ extension SkillBuiltin {
             # Honest limits (say these plainly when they apply)
 
             - Retrieval (Vision putting pack facts into the prompt) beats weight editing
-              for facts on most tests, and works with every model. Compiling is for
+              for facts on most tests, and works with every model. Training is for
               *behaviours* (how to answer, style, Godot 4 habits) and only on models
-              Periscope can open.
+              this Periscope can open: `/variants/inspect` says.
             - A compiled variant is kept only if it scores better on held-out tests without
               breaking unrelated answers. That's the verdict's job, not yours.
-            - GLM-5.3-Flash: retrieval only for Periscope's compile (too big to train on
-              one Spark); its weights change only through the private LoRA path (rented
-              GPUs, then merge and EXL3 on the Spark). Qwen4 35B-A3B: retrieval for
-              Periscope's compile (it can't open Qwen4 yet); the private LoRA path trains it
-              on the Spark with Unsloth on its GGUF (run only against a stand-in so far), or
-              as a 16-bit LoRA on rented GPUs. Neither path has run on those models yet.
-              Small Qwen 3.5 / Gemma 3 models: the full compile path works today.
+            - Large models (Qwen4 35B-A3B, GLM-5.3-Flash and others of their size) are trained
+              as an adapter, read piece by piece from the drive. Periscope's estimates for them
+              are worked out, not yet measured on the real files, so say "about" and check the
+              first minutes of a job against the estimate. An older Periscope answers
+              retrieval only for them; update it.
+            - The private LoRA path has not run on the real Qwen4 or GLM-5.3-Flash either:
+              Qwen4 on the Spark with Unsloth on its GGUF (run only against a stand-in so
+              far), or as a 16-bit LoRA on rented GPUs; GLM-5.3-Flash on rented GPUs, then
+              merge and EXL3 on the Spark.
+            - An adapter says nothing about answers with thinking on: it is trained and tested
+              with thinking off.
 
             `read_file` the bundled `reference.md` for every route, its CLI twin, and what a
             pack folder contains.
@@ -3295,14 +3312,17 @@ extension SkillBuiltin {
             - `scorecards/`: every score, with the verdict.
             - `compiled/<model fingerprint>/...`: what was trained for one exact model file.
 
-            ## Which models can do what (today)
+            ## Which models can do what
 
-            | Model | Compile (train + export) | Private LoRA | Retrieval (Vision chats) |
+            `POST /variants/inspect {model_path}` is the answer for a file; this is the outline.
+
+            | Model | Trained by Periscope on this Mac | Private LoRA on other machines | Retrieval (Vision chats) |
             |---|---|---|---|
-            | Qwen 3.5, Gemma 3, Granite MoE (GGUF) | yes | not needed | yes |
-            | Qwen4 35B-A3B (`qwen4exp`) | not yet: Periscope can't open it (a later phase) | on the Spark with Unsloth on its GGUF (route `gguf`), or a 16-bit LoRA on rented GPUs; not yet run on Qwen4 | yes |
-            | GLM-5.3-Flash (320B / 18B active) | no: far too big for one Spark, and its engine has no training path | rented GPUs, then merge + EXL3 on the Spark; not yet run on GLM | yes |
-            | Any other model Vision can chat with | no | no ready-made route | yes |
+            | Qwen 3.5, Gemma 3, Granite MoE (GGUF) | yes: into the weights, a new GGUF | not needed | yes |
+            | Qwen4 35B-A3B (`qwen4exp`) | yes, as an adapter (`local-lora`), with a Periscope newer than 0.2.0 | on the Spark with Unsloth on its GGUF (route `gguf`), or a 16-bit LoRA on rented GPUs; not yet run on Qwen4 | yes |
+            | GLM-5.3-Flash (320B / 18B active) | yes, as an adapter (`local-lora`), read from the drive when it is larger than the memory; the plan says how long | rented GPUs, then merge + EXL3 on the Spark; not yet run on GLM | yes |
+            | Any other GGUF | ask `/variants/inspect`: newer Periscopes open most of what llama.cpp runs | no ready-made route | yes |
+            | A model behind an API | no: there is no file to open | no | yes |
             """#
         ]
     )

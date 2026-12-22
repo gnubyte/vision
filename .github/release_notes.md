@@ -51,6 +51,13 @@ xattr -d com.apple.quarantine /Applications/Vision.app
 - **The bar above the composer** no longer says subagents wait for a server while
   they work on the only one there is.
 
+**Model Workshop**
+
+- **It asks Periscope what a model can do** instead of going by a list. With a
+  Periscope newer than 0.2.0, large models such as Qwen4 and GLM-5.3-Flash are
+  trained on your Mac as a small adapter, and the workshop says how long that
+  takes before it starts.
+
 ## What's new in 0.25.0 — a picture of what a goal made, and chats that run until they're done
 
 **See the result**

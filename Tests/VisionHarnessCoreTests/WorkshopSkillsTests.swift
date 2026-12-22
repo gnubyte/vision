@@ -164,7 +164,14 @@ final class WorkshopSkillsTests: XCTestCase {
         XCTAssertTrue(skill.contains("No DRM removal, ever."))
         XCTAssertTrue(skill.contains("personal-copy"))
         XCTAssertTrue(skill.contains("allow_hosted: true"))
-        XCTAssertTrue(skill.contains("GLM-5.3-Flash: retrieval only"))
+        // What can be trained is what this Periscope answers, not a list that goes stale.
+        for needle in ["Go by what this Periscope answers", "**local-lora**", "read piece by piece", "Say WHY, from the `reason` field",
+                       "a newer Periscope may well open it"] {
+            XCTAssertTrue(skill.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).contains(needle), needle)
+        }
+        for stale in ["isn't openable in Periscope yet", "can't open Qwen4", "too large to train on this hardware", "far too big for one Spark"] {
+            XCTAssertFalse(skill.contains(stale), stale)
+        }
         let reference = try read(dir, "model-workshop/reference.md")
         XCTAssertTrue(reference.contains("python -m periscope.packs variant build NAME --model MODEL.gguf --packs a,b"))
         XCTAssertTrue(reference.contains("model-variant/1"))

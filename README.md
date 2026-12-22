@@ -1319,9 +1319,10 @@ carries over and is compiled into the new one.
 skill. The agent walks you through it with Periscope, one step at a time, showing the exact call or
 `python -m periscope.packs …` command for each step so you can repeat it yourself:
 
-1. **Inspect the file.** It tells you whether Periscope can train this model here (Qwen 3.5, Gemma 3, Granite MoE)
-   or whether its weights change another way, and why. Periscope's own trainer can't open Qwen4 35B-A3B or
-   GLM-5.3-Flash, so for those the workshop takes the **private LoRA path** (step 5).
+1. **Inspect the file.** It tells you how Periscope can train this model on your Mac, or why it can't: small ones
+   straight into a new GGUF, large ones (Qwen4 35B-A3B, GLM-5.3-Flash and others of their size) as a small adapter
+   that llama.cpp loads next to the file you have. A large model is read piece by piece, so it may be larger than your
+   memory. This needs a Periscope newer than 0.2.0; with an older one large models get retrieval only.
 2. **Fill a pack:** your accepted answers, Godot 4.8's official docs (`seed-godot-docs`), and books you own (EPUB,
    PDF or photos of print pages). Book packs are marked `personal-copy` and won't export without force,
    DRM-protected books are refused, and pages are read by a local model unless you agree otherwise.
@@ -1330,8 +1331,8 @@ skill. The agent walks you through it with Periscope, one step at a time, showin
 4. **Plan, build, report:** it trains the packs into one strand, scores base against compiled on held-out questions,
    and promotes to a new GGUF only if the verdict says it helped. When a newer base model comes out, **rebuild** the
    same recipe on it.
-5. **Private LoRA path (Qwen4, GLM-5.3-Flash):** Periscope exports the packs as training data and writes a recipe
-   folder with the training script and plain steps. Qwen4 trains on your DGX Spark with Unsloth on the GGUF you serve
+5. **Other machines (Qwen4, GLM-5.3-Flash)**, when you want your Mac free or it would take too long: Periscope exports
+   the packs as training data and writes a recipe folder with the training script and plain steps. Qwen4 trains on your DGX Spark with Unsloth on the GGUF you serve
    (a 16-bit LoRA needs about 130 GB, so that route needs a rented H200 or 2x H100). GLM-5.3-Flash trains on rented
    GPUs (Hugging Face Jobs, a box you rent over SSH, or Together/Fireworks where they offer the model), then is merged
    and converted to EXL3 to serve on one Spark. `lora eval` judges your version against the stock model, Godot tasks
