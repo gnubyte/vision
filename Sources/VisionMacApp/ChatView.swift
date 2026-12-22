@@ -160,6 +160,8 @@ private struct TranscriptView: View {
     let scroll: TranscriptScroll
 
     private let bottomAnchor = "transcript-bottom"
+    /// Counts the times the scroll view was built afresh because its end wasn't there (`TranscriptScrollDriver.rebuild`).
+    @State private var rebuilds = 0
 
     var body: some View {
         let entries = session.entries
@@ -254,6 +256,7 @@ private struct TranscriptView: View {
                     TranscriptScrollProbe(driver: scroll.driver).frame(width: 1, height: 1)
                 }
             }
+            .id(rebuilds)
             .overlay(alignment: .bottom) {
                 JumpToEndButton(session: session, scroll: scroll) { scroll.jumpToEnd() }
             }
@@ -298,6 +301,7 @@ private struct TranscriptView: View {
                 // Rows are identified by their item ids (the ForEach's), so the row held in place while an earlier
                 // page goes in can be brought in and laid out when the stack's guesses at the rows above miss it.
                 scroll.driver.scrollRowToTop = { id in proxy.scrollTo(id, anchor: .top) }
+                scroll.driver.rebuild = { rebuilds += 1 }
                 scroll.show(session)
                 scroll.appeared()
             }

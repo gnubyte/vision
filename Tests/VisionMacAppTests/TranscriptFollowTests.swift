@@ -359,9 +359,18 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertTrue(scroll.following)
     }
 
-    /// A transcript whose last row the lazy stack may or may not have laid out: `endShown` stands for that.
+    /// A transcript whose last row the lazy stack may or may not have laid out: `shown` stands for that. Built afresh
+    /// (`rebuilds`), it has it again when `comesBack`.
     @Observable @MainActor
-    final class End { var shown = true }
+    final class End {
+        var shown = true
+        var comesBack = true
+        var rebuilds = 0
+        func rebuild() {
+            rebuilds += 1
+            shown = comesBack
+        }
+    }
 
     struct TranscriptWithAnEnd: View {
         let end: End
@@ -380,17 +389,17 @@ final class TranscriptFollowTests: XCTestCase {
                     TranscriptScrollProbe(driver: scroll.driver).frame(width: 1, height: 1)
                 }
             }
+            .id(end.rebuilds)
         }
     }
 
-    /// Pinned to an end that isn't laid out, the chat was an empty pane until something scrolled it: the end is
-    /// brought in instead, and left alone once it is there (or when it won't come).
-    func testAnEndThatIsNotThereIsBroughtIn() throws {
+    /// Pinned to an end that isn't laid out, the chat was an empty pane: the scroll view is built afresh, followed at
+    /// its end like the one before, and left alone once the end is there (or when it won't come).
+    func testATranscriptWhoseEndIsNotThereIsBuiltAfresh() throws {
         let end = End()
         let scroll = TranscriptScroll()
         let driver = scroll.driver
-        var broughtIn = 0
-        driver.fallbackScrollToEnd = { _ in broughtIn += 1 }
+        driver.rebuild = { end.rebuild() }
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -401,31 +410,26 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertTrue(driver.endInView, "laid out, at the bottom of the window")
         scroll.contentChanged()
         spin(0.6)
-        XCTAssertEqual(broughtIn, 0, "an end that is there is left alone")
+        XCTAssertEqual(end.rebuilds, 0, "an end that is there is left alone")
+        let first = try XCTUnwrap(driver.scrollView)
 
         end.shown = false
-        spin(0.1)
-        driver.fallbackScrollToEnd = { _ in
-            broughtIn += 1
-            end.shown = true
-        }
-        scroll.contentChanged()
-        spin(1)
-        XCTAssertEqual(broughtIn, 1, "brought in once")
+        spin(1.2)
+        XCTAssertEqual(end.rebuilds, 1, "built afresh once")
+        let second = try XCTUnwrap(driver.scrollView, "the driver watches the new scroll view, not the old one's going")
+        XCTAssertFalse(first === second)
         XCTAssertTrue(driver.endInView)
         XCTAssertLessThan(abs(try XCTUnwrap(driver.position()).distanceFromBottom), 1)
         XCTAssertTrue(scroll.following)
 
-        // One that never comes: a few tries, not one after another for good.
-        driver.fallbackScrollToEnd = { _ in broughtIn += 1 }
+        // One that never comes: a few times, not one after another for good.
+        end.comesBack = false
         end.shown = false
-        broughtIn = 0
+        spin(3)
+        XCTAssertEqual(end.rebuilds, 1 + TranscriptScrollDriver.maxRebuilds)
         scroll.contentChanged()
-        spin(2)
-        XCTAssertLessThanOrEqual(broughtIn, TranscriptScrollDriver.maxEndAttempts)
-        let tries = broughtIn
         spin(0.6)
-        XCTAssertEqual(broughtIn, tries)
+        XCTAssertEqual(end.rebuilds, 1 + TranscriptScrollDriver.maxRebuilds)
         XCTAssertLessThan(abs(try XCTUnwrap(driver.position()).distanceFromBottom), 1, "and still at the end")
     }
 
