@@ -18,7 +18,7 @@ The Mac app is ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
-## What's new in 0.26.0 — subagents on the model you already use
+## What's new in 0.26.0 — subagents on the model you already use, plans that keep up, and pictures of the work
 
 **Allow subagents, per provider**
 
@@ -124,7 +124,7 @@ xattr -d com.apple.quarantine /Applications/Vision.app
   trained on your Mac as a small adapter, and the workshop says how long that
   takes before it starts.
 
-## What's new in 0.25.0 — a picture of what a goal made, and chats that run until they're done
+## Also new since 0.24.0 (0.25.0 was not released) — a picture of what a goal made, and chats that run until they're done
 
 **See the result**
 
