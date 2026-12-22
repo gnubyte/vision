@@ -152,9 +152,9 @@ enum SnapshotSeed {
                                 detail: "python3 -m unittest → Ran 14 tests in 0.412s · OK", at: finished.addingTimeInterval(-14)))
         state.addEvidence(.init(kind: .file, title: "4 files changed",
                                 detail: "report.py, cli.py, test_report.py, README.md", at: finished.addingTimeInterval(-12)))
-        state.addEvidence(.init(kind: .check, title: "Matches the plan — 6 of 6 steps done",
+        state.addEvidence(.init(kind: .check, title: "Matches the plan: all 6 steps done",
                                 detail: "Default output byte-identical to the pre-change baseline.", at: finished.addingTimeInterval(-9)))
-        state.beginResults(summary: "Validated against the plan: 6 of 6 steps done.", at: finished)
+        state.beginResults(summary: "Validated against the plan: All 6 steps done.", at: finished)
         vm.turnPhase = state
         vm.promptHistory = [
             .init(text: "What does ledger report output today?", at: start.addingTimeInterval(-3 * 3_600),

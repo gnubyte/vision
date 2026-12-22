@@ -31,6 +31,8 @@ public struct WindowInfo: Sendable {
     public let title: String
     public let bounds: (x: Int, y: Int, w: Int, h: Int)
     public let layer: Int
+    /// The process it belongs to (0 when the window server doesn't say).
+    public let pid: pid_t
 }
 
 public enum WindowServices {
@@ -53,7 +55,8 @@ public enum WindowServices {
             if let dict = entry[kCGWindowBounds as String] as? [String: CGFloat] {
                 bounds = (Int(dict["X"] ?? 0), Int(dict["Y"] ?? 0), Int(dict["Width"] ?? 0), Int(dict["Height"] ?? 0))
             }
-            out.append(WindowInfo(id: number, owner: owner, title: title, bounds: bounds, layer: layer))
+            let pid = (entry[kCGWindowOwnerPID as String] as? Int).map { pid_t(truncatingIfNeeded: $0) } ?? 0
+            out.append(WindowInfo(id: number, owner: owner, title: title, bounds: bounds, layer: layer, pid: pid))
         }
         return out
     }
@@ -66,6 +69,13 @@ public enum WindowServices {
         return windows.first {
             $0.owner.lowercased().contains(lowered) || $0.title.lowercased().contains(lowered)
         }
+    }
+
+    /// The open windows, for a tool that was asked for one that isn't there (or for none).
+    static func openWindows() -> String {
+        onScreenWindows().prefix(12)
+            .map { "\($0.owner) — \($0.title.isEmpty ? "(untitled)" : $0.title)" }
+            .joined(separator: "\n")
     }
 }
 
@@ -222,10 +232,8 @@ public struct ScreenshotTool: ToolExecutor {
         var windowID: UInt32?
         if let window = Self.string(args, "window"), !window.isEmpty {
             guard let hit = WindowServices.match(window) else {
-                let titles = WindowServices.onScreenWindows().prefix(12)
-                    .map { "\($0.owner) — \($0.title.isEmpty ? "(untitled)" : $0.title)" }
                 return .init(output: "Error: no window matching \"\(window)\". On screen now:\n"
-                    + titles.joined(separator: "\n")
+                    + WindowServices.openWindows()
                     + "\n(list_windows shows everything; process_list shows what you started).")
             }
             what = "\(hit.owner) — \(hit.title.isEmpty ? "(window \(hit.id))" : hit.title)"
@@ -949,6 +957,9 @@ public struct ViewImageTool: ToolExecutor {
         }
         let (url, _) = context.policy.resolve(raw)
         let ext = url.pathExtension.lowercased()
+        if ClipReader.playable.contains(ext) || RecordVideoTool.convertible.contains(ext) {
+            return .init(output: "Error: \(url.lastPathComponent) is a video, not an image. record_video with \"file\" shows it to the user and gives you frames of it.")
+        }
         guard ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp"].contains(ext) else {
             return .init(output: "Error: \(url.lastPathComponent) doesn't look like an image (\(ext.isEmpty ? "no extension" : ext)).")
         }

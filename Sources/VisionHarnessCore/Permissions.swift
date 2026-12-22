@@ -154,9 +154,26 @@ public enum ComputerAccess: String, Sendable, Hashable, CaseIterable {
     /// outside the project.
     public static func forTool(_ name: String) -> ComputerAccess? {
         switch name {
-        case "screenshot", "list_windows", "screen_watch", "ui_tree", "inspect_process", "view_image": .observe
+        case "screenshot", "list_windows", "screen_watch", "ui_tree", "inspect_process", "view_image", "record_video": .observe
         case "mouse", "keyboard", "focus_app": .control
         default: nil
+        }
+    }
+
+    /// The access one call needs. The same as its tool's, but for a picture or a video in the project, which is a file
+    /// like any other there, and for the rest of `record_video`: watching a window is looking at the screen, playing keys
+    /// and clicks into it is controlling the computer, and a simulator or a phone has questions of its own (the tool asks
+    /// them, see `DeviceTools`).
+    public static func forCall(_ call: ToolCall, policy: PermissionPolicy) -> ComputerAccess? {
+        if call.name == ViewImageTool.name, let path = JSONArgs.string(call.arguments, "file_path"),
+           policy.resolve(path).inside {
+            return nil
+        }
+        guard call.name == RecordVideoTool.name else { return forTool(call.name) }
+        switch RecordVideoTool.source(call.arguments) {
+        case .device: return nil
+        case .file(let path): return policy.resolve(path).inside ? nil : .observe
+        case .window, .area, .none: return RecordVideoTool.hasActions(call.arguments) ? .control : .observe
         }
     }
 

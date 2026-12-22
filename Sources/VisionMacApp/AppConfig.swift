@@ -62,7 +62,9 @@ public final class AppConfig {
         static let periscopeFolder = "periscope.folder.v1"
         static let waitOutUsageLimits = "limits.waitOut.v1"
         static let turnStepCap = "turn.stepCap.v1"
+        /// (Until 0.26: a switch for the offer after a goal. Off there stays off.)
         static let goalScreenshots = "goal.offerScreenshot.v1"
+        static let workPictures = "work.pictures.v1"
         static let knowledgeFolder = "knowledge.folder.v1"
         static let knowledgeDefaultPack = "knowledge.defaultPack.v1"
         static let knowledgeInChats = "knowledge.inChats.v1"
@@ -192,8 +194,8 @@ public final class AppConfig {
     public static let suggestedTurnStepCap = 100
     public static let turnStepCapRange = 5...10_000
 
-    /// When a goal finishes with something to look at, offer to take a screenshot of it.
-    public var offersGoalScreenshots = true { didSet { save(offersGoalScreenshots, Keys.goalScreenshots) } }
+    /// Whether the chat shows what the work looks like after each turn and each round of a goal.
+    public var workPictures: WorkPictures = .automatic { didSet { save(workPictures.rawValue, Keys.workPictures) } }
 
     // The plan panel.
     /// Whether the plan panel is showing (it follows whichever chat is selected).
@@ -733,7 +735,9 @@ public final class AppConfig {
         turnStepCap = (defaults.object(forKey: Keys.turnStepCap) as? Int).map {
             min(max($0, Self.turnStepCapRange.lowerBound), Self.turnStepCapRange.upperBound)
         }
-        offersGoalScreenshots = defaults.object(forKey: Keys.goalScreenshots) as? Bool ?? true
+        let offeredPictures = defaults.object(forKey: Keys.goalScreenshots) as? Bool ?? true
+        workPictures = WorkPictures(rawValue: defaults.string(forKey: Keys.workPictures) ?? "")
+            ?? (offeredPictures ? .automatic : .off)
         knowledgeFolder = defaults.string(forKey: Keys.knowledgeFolder) ?? ""
         knowledgeDefaultPack = defaults.string(forKey: Keys.knowledgeDefaultPack) ?? "My Knowledge"
         knowledgeInChats = defaults.object(forKey: Keys.knowledgeInChats) as? Bool ?? true

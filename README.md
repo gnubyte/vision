@@ -397,7 +397,7 @@ name for name, so prompts, skills, and habits from that ecosystem carry over:
 | `grep` | search file contents |
 | `run_shell_command` | run a command in the project folder |
 | `web_fetch` | fetch a URL as text |
-| `todo_write` | publish a task list the UI renders |
+| `todo_write` | write the plan of a long job, then tick, start or drop its steps by number (`{"done":[2],"current":3}`); the chat shows each tick |
 | `exit_plan_mode` | hand back a plan instead of doing the work |
 | `agent` | a subagent for a scoped task, offered while some model allows subagents; `files` names what it will change, so no other agent touches it meanwhile; `agent_type` picks the kind (`general`, `explore`, `plan`, `review`, `worker`, or your own agent file), `run_in_background` keeps it working while you carry on, `sensitive` keeps it on a private server |
 | `delegate` | hand out a list of tasks and get every report back together, side by side as far as they go: tasks that name the same `files`, or come `after` another, wait their turn; with several model servers they run on different machines |
@@ -538,6 +538,15 @@ see on the screen. The separate look at a picture and several of the rules below
   provider for them. Off everywhere means off: no subagent tools. Agents that work at the same time name their
   files and are kept off each other's, and a provider that says to slow down is given time. See
   [Several models](#several-models-primary-subagents-backups).
+- **A plan that keeps up** (0.26). The agent ticks a step when it is done and says so in the chat, a line above
+  the composer names the step it is on, and a run that is about to end with steps open is asked once to settle
+  them. The plan and its ticks are still there after a relaunch. See [The plan panel](#the-plan-panel).
+- **Videos of what moves** (0.26). `record_video` makes a clip of a window, a simulator or a phone, playing keys and
+  clicks into it if asked, and the chat plays it. The model gets frames of it. See
+  [Videos of what moves](#videos-of-what-moves).
+- **See the work after each iteration** (0.26). When a message or a round of a goal changed something visible, the chat
+  shows a picture of it, or a short video when it moves, without asking you for anything. What needs your permission is
+  offered instead. See [Seeing the work after each iteration](#seeing-the-work-after-each-iteration).
 - **Pick a goal back up** (0.22). A `/goal` saves its progress after every round — the rounds done, its
   plan's steps and which are ticked off, and the end of its last reply — so stopping it by accident, a
   block, an error, quitting or a crash doesn't lose the thread. **`/goal-resume`** (or **Resume Goal** on the
@@ -676,7 +685,7 @@ see on the screen. The separate look at a picture and several of the rules below
 
 ### Since 0.8
 
-- **Live processes and the machine** (0.8). `process_start`, `process_read`, `process_write`, `process_stop` and `process_list` talk to a running program. `screenshot`, `list_windows`, `screen_watch`, `ui_tree`, `inspect_process`, `mouse`, `keyboard`, `focus_app` and `view_image` look at and drive the Mac.
+- **Live processes and the machine** (0.8). `process_start`, `process_read`, `process_write`, `process_stop` and `process_list` talk to a running program. `screenshot`, `list_windows`, `screen_watch`, `record_video` (0.26), `ui_tree`, `inspect_process`, `mouse`, `keyboard`, `focus_app` and `view_image` look at and drive the Mac.
 - **Task Queue** (0.9; unattended since 0.10). `queue_task` adds follow-up work; `/queue` runs the queue one task at a time. A model outage retries until the server is back.
 - **Credentials Vault** (0.11). API keys and passwords live in the Keychain. The agent writes `{{vault:NAME}}` and never sees the value; `vault_search` lists names, not secrets.
 - **Background subagents** (0.12). `agent` with `run_in_background` (up to four per chat), plus `agent_status` and `agent_stop`.
@@ -818,10 +827,23 @@ on the Task Queue works in the same folder.
 
 **⇧⌘P** — or the checklist button in the toolbar, or **View ▸ Show Plan** — opens the plan beside the
 chat, in chat and code mode: the selected chat's `/goal`, its steps from `todo_write` with progress ("3 of
-7 done"), a plan proposed in plan mode, and the subagents working for it, with their server and how long
+7 steps done"), a plan proposed in plan mode, and the subagents working for it, with their server and how long
 they've run. It always shows the selected chat; while it's open the transcript keeps the plan to one
 line. Drag its edge to resize it. It opens by itself when the agent first makes a plan, unless you untick
 **Show when the agent makes a plan**.
+
+While the agent works, a line above the composer names the step it is on ("Step 3 of 6: Wire the flag"); click
+it to open the panel. Each step it ticks off leaves a line in the chat ("✓ Step 2 of 6: Add the parser"). When
+the work gets ahead of the plan, a short automatic note under a tool's result reminds the agent, and a run that
+is about to end with steps open is asked once to settle them: tick what is done, drop what isn't needed, or do
+what is left. It isn't asked when its reply asks you something, when a goal is blocked, or while background
+agents still work. When you said no to part of the work, it only brings the plan up to date and does no more of it.
+Vision never ticks a step for the agent: a run that ends with steps open says "Ended with 2 of 6 steps open". The
+plan is kept with the chat, so it is there after a relaunch.
+
+"Continue" goes on with the plan, also after a question or a picture in between. Another request sets it aside. A plan
+that was only proposed waits for your yes, in whatever words: when your next message changes files and the agent doesn't
+mention the plan, it is asked whether that was the plan's work.
 
 A plan is for planned work. A question or a small task gets neither the panel nor the phase card: the
 agent answers, using tools where it needs to. The card appears once the agent writes a step list of two or
@@ -858,27 +880,62 @@ from what it turned out to be about. Renaming by hand sticks (see the sidebar, b
 Long chats also compact automatically at 75% of the window (keeping up to ~96K recent tokens verbatim),
 including in the middle of one long tool-heavy turn.
 
-### Seeing what a goal made
+### Seeing the work after each iteration
 
-When a `/goal` or a queue task finishes and there is something to look at, the chat offers a picture of it above
-the message box: **Take Screenshot**. The agent opens the finished work — the page, the app, the game, the phone
-simulator — captures it, tries again if the picture is blank or still loading, and shows it in the chat: the newest
-picture of each window, page address or device, four at most. Click one for the full-size version in a popup, as
-large as your screen allows, with **Copy** and **Save…**; right-click works too. The pictures are kept with the chat
-at the size they were captured (`…/Vision/attachments`), so they are still there, and still sharp, after a relaunch.
+When a message, or a round of a `/goal` or a queue task, changed something you can see, the chat shows how it looks now:
+a card under the reply, "Screenshot of localhost:3000" or "Video of Godot". Mostly the picture is one the agent took anyway to
+check its work. If it took none after its last change, it is asked once, before it finishes, to open the work and
+capture it. The card has the newest picture of each window, page address or device, four at most. Click one for the
+full-size version in a popup, as large as your screen allows, with **Copy** and **Save…**; right-click works too. The
+pictures are kept with the chat (`…/Vision/attachments/work/<chat>`), so they are still there after a relaunch, and go
+when you delete it. One you asked for keeps the size it was captured at; the others are at most 2000 pixels on the long
+side.
 
-- **When it offers.** The goal changed something you can see (a page, a stylesheet, a SwiftUI or React view, a Godot
-  scene, a picture, slides, a PDF, a video), itself, through a subagent or with a command that made it; it worked in
-  an app, a web page or a phone; or its own words were about something visible. A goal with nothing to show gets no
-  offer. (The core's `VisualWork`.)
-- **Permission.** Your click lets the agent look at the screen for that one turn, without another question. Commands
-  and the mouse follow the chat's permission preset as always: a command that changes things, or using the mouse,
-  asks unless the chat has Full access. Git sync waits until your next message, so nothing is pushed or pulled before
-  you have seen the picture. The picture goes to the chat's model; a model that can't take pictures still gets one
-  taken for you.
-- **Turning it off.** **Not Now** drops the offer, and so does your next message. **Settings ▸ General ▸ Offer a
-  screenshot when a goal is done** stops them altogether. A chat whose model can't use this Mac's tools
-  (a person's thread, a Guardian chat route) offers nothing.
+- **What counts.** A page, a stylesheet, a SwiftUI or React view, a Godot scene, a picture, slides, a PDF or a video
+  was changed, by the agent, a subagent or a command. So does other code, when the agent then looked at the result. A
+  turn that changed nothing visible gets no picture, and the same state isn't shown twice. Files that a pull or a
+  checkout wrote are nobody's work here. (The core's `VisualWork`.)
+- **What is a picture of it.** A window the agent captured by name, a picture file, a simulator or phone, or a page from
+  this Mac or your network. A website it read up on isn't, and neither is your whole screen. (A page you deployed
+  doesn't count by itself either: ask for a picture of it.)
+- **A picture or a video.** A game, an animation or something dragged is recorded for a few seconds
+  ([Videos of what moves](#videos-of-what-moves)); anything else gets a picture. A page in the browser can only be
+  recorded when the agent may see your screen.
+- **It never asks for permission.** Nobody asked for these pictures, so the agent uses only what the chat may do already:
+  the browser, picture files, a simulator, and your screen once you have allowed it in that chat (or in full access).
+- **Otherwise it is offered.** Above the message box: **Take Screenshot**, or **Record Video**. That is also where you end
+  up when the agent couldn't show its work. Your click lets it look at the screen for that one turn, without another
+  question. Commands and the mouse follow the chat's permission preset as always. Git sync waits until your next message,
+  so nothing is pushed or pulled before you have seen the picture. A finished goal is offered one too when it only worked
+  in an app, a web page or a phone, or was about something visible. **Not Now** drops the offer, and so does your next
+  message.
+- **What it costs.** A picture goes to the chat's model, and a run that is asked for one takes a few more steps. It gives up
+  after twelve replies or five minutes, or when the model's server fails, and the reply you had stays the last word. Stop
+  does the same: the work was finished before. An agent that didn't manage it twice in a row isn't asked again until a
+  picture was taken. A model that can't see pictures takes one for you all the same, and is told not to judge it.
+- **The setting.** **Settings ▸ General ▸ Show the work after each iteration**: **Automatically**, **Ask** (only the offer)
+  or **Off**. A chat whose model can't use this Mac's tools (a person's thread, a Guardian chat route) shows nothing.
+
+### Videos of what moves
+
+A picture says little about a game or an animation. The agent's `record_video` makes a short clip of one, up to 20
+seconds, and the clip plays in the chat: click its first frame and it opens in a popup, going round, with **Save…**.
+
+- **What it records.** A window (that window alone, also when others cover it), a part of the screen, or the screen of
+  a running simulator, an Android emulator or a phone. H.264, at most 1280 pixels on the long side, no sound.
+- **Playing it meanwhile.** The agent can press and hold keys, click and drag while it records, at the seconds it
+  chooses: hold W for two seconds, jump at one. The keys go to the recorded app only. When another app comes to the
+  front they stop, and nothing stays held down.
+- **Videos the work makes** are shown the same way: .mp4, .mov and .m4v as clips, .gif as a picture that plays, and
+  .avi (what Godot's `--write-movie` writes), .webm and the like once ffmpeg is installed to convert them.
+- **What the model sees.** A few frames of the clip in one picture, each with its time, and in words whether anything
+  moved between them. The video itself is never sent to a model.
+- **Permission.** Recording asks for what a screenshot asks for, and playing keys and clicks for what the mouse and
+  the keyboard ask for. A phone, or a device you started, asks as with the other device tools.
+- **Where clips are kept.** With the chat's pictures (`…/Vision/attachments/work/<chat>`), so they play after a relaunch,
+  and go when you delete the chat. Ten seconds of a window take about 5 MB at most. Every take the agent recorded is in
+  `takes` in there; past 2 GB over all chats the oldest are cleared out, but never a clip on a card. A backup has the
+  clips on cards, not the other takes.
 
 ### Worktrees and extra folders
 
@@ -1419,6 +1476,18 @@ VisionHarnessCore/         the harness. No AppKit, no SwiftUI — headlessly tes
   FileTools.swift          read_file, write_file, edit, list_directory
   QwenTools.swift          glob, grep, read_many_files, exit_plan_mode
   CommandTools.swift       run_shell_command, web_fetch, todo_write
+  WorkPlan.swift           the plan behind todo_write: reading a call, ticks, how a list is said and stored
+  PlanKeeper.swift         a run and its plan: when the work has got ahead of it, and the reminder
+  ClosingAsk.swift         what a run is asked once before it ends (steps left open, work not shown yet), and keeping
+                           its reply
+  GitWritten.swift         which new files git put there itself (a pull, a checkout), so they don't count as work
+  WorkFiles.swift          the pictures and clips of a chat's work on disk: by chat, deleted with it, old takes cleared
+  VisualWork.swift         whether there is something to look at, whether it moves, and how it is captured and kept
+  RecordVideoTool.swift    record_video: what is recorded, the frames for the model, the clip for the chat
+  ClipScript.swift         the keys and clicks played during a clip, as a timeline
+  ScreenRecorder.swift     ScreenCaptureKit recording of a window or an area, and playing the timeline
+  ClipWriter.swift         frames in, H.264 out
+  ClipFrames.swift         a clip's length, first frame, frames in one picture, and whether anything moved
   AgentTool.swift          subagents (agent types, failover across servers) and delegate
   Fleet/                   AgentFleet (servers, leases, health), roster, agent definitions, delegate
   ProviderClients.swift    one factory: OpenAI-compatible routes, Guardian, and Amazon Bedrock
@@ -1490,6 +1559,9 @@ VisionMacApp/              SwiftUI
   SwapperSettings.swift    Settings › Model Servers: the Swapper boxes
   SparkController.swift    the boxes: status, switching, installs, routes that follow
   PlanPanel.swift          the plan panel
+  PlanStrip.swift          the line above the composer: the step the agent is on
+  AppTransport+WorkPictures.swift  the picture or video after each iteration: what it may use, what counts, the card
+  ClipViews.swift          a clip in the chat: its first frame, and the player it opens in
   ChatMeta.swift           message times, the turn footer, the changed-files panel and its diff popover
   Swapper/                 the "Connect my Spark Swapper" guide
   Plans/                   the subscription plan guide
@@ -1551,6 +1623,8 @@ Verified on macOS 14+ / Apple Silicon:
 - **The shield masks what it recognises** — the patterns above and your own terms — not every name or
   detail in a conversation. Describe tasks for a model that isn't private in general terms, as the agent
   is told to.
+- **Recording a real window, simulator or phone** is not covered by the tests: they write clips from drawn frames
+  and use stand-ins for `simctl` and `adb`, since the test machine may not record its screen.
 - **Staying on task and the screen changes are tested with scripted model replies**, not yet measured against
   a live model driving a real desktop: how far they lift a given model is yours to see.
 - **Reasoning is shown live but not kept** in the transcript once the answer arrives. Servers

@@ -96,6 +96,25 @@ public enum FollowThrough {
         return sentence.count > 160 ? String(sentence.prefix(157)) + "…" : sentence
     }
 
+    /// Whether the next move is the user's: the reply ends on a question to them, or on something it waits for. (The
+    /// usual courtesy after finished work, "let me know if you'd like any changes", is neither.) `announcement` leaves
+    /// more replies alone than this: there a promise is in doubt, here the work is over unless the reply says it isn't.
+    public static func handsTurnBack(_ reply: String) -> Bool {
+        let text = withoutCode(withoutThinking(reply))
+        let lines = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t*_#>-•")) }
+            .filter { !$0.isEmpty }
+        // The question may stand above the choices it offers.
+        for line in lines.suffix(5) {
+            for sentence in sentences(in: line) {
+                let said = normalized(sentence)
+                if courtesies.contains(where: { said.contains($0) }) { continue }
+                if said.hasSuffix("?") || waitsForUser.contains(where: { said.contains($0) }) { return true }
+            }
+        }
+        return false
+    }
+
     /// Whether the reply carries tool-call markup outside code (where it would only be talking about the format).
     public static func hasToolCallMarkup(_ reply: String) -> Bool {
         let prose = withoutCode(withoutThinking(reply))
@@ -128,6 +147,18 @@ public enum FollowThrough {
         "your confirmation", "you confirm", "your approval", "you approve", "go-ahead", "go ahead", "say the word",
         "remember", "in mind", "noted",
     ]
+
+    /// Phrases that say the work waits for the user (`handsTurnBack`).
+    private static let waitsForUser = [
+        "let me know which", "let me know what", "let me know how", "let me know when", "let me know whether", "let me know once",
+        "tell me which", "tell me what", "tell me how", "tell me when", "tell me whether", "should i", "shall i",
+        "i'll wait", "i will wait", "wait for you", "waiting for you", "waiting on you", "i need you to", "i'll need you",
+        "i need your", "i'll need your", "need to know", "your confirmation", "you confirm", "your approval", "you approve",
+        "your go-ahead", "say the word", "before i continue", "before i go on", "before i proceed", "once you ",
+        "when you're ready", "when you are ready",
+    ]
+    /// What a finished reply often closes with.
+    private static let courtesies = ["anything else", "let me know if", "feel free", "happy to help", "glad to help"]
 
     /// A future that waits on something else ("I'll pick up the results when it's done", "Once the build finishes
     /// I'll run the tests"): the run may rightly end there — a background agent reports in by itself.

@@ -128,7 +128,7 @@ extension GoalProtocol {
                 lines.append("  \(mark) \(step.content)")
             }
             lines.append("  Steps marked [x] are done — don't redo them; verify them only if something looks off. "
-                         + "Restore the plan with `todo_write` and carry on with the first step not done.")
+                         + "Put the plan back with `todo_write` if it isn't there, and carry on with the first step not done.")
         }
         if let summary = checkpoint.lastSummary, !summary.isEmpty {
             lines.append("- The end of your last reply:\n" + summary.split(separator: "\n", omittingEmptySubsequences: false)

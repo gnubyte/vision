@@ -496,7 +496,8 @@ public struct AgentTool: ToolExecutor {
             registry: registry,
             systemPrompt: Self.subagentPrompt(workspace: context.workspace,
                                               permissionPreset: context.policy.preset,
-                                              definition: definition, screenTools: screenTools, company: company),
+                                              definition: definition, screenTools: screenTools,
+                                              planTool: registry.names.contains(TodoWriteTool.name), company: company),
             config: config,
             workspace: context.workspace,
             policy: context.policy,
@@ -565,7 +566,7 @@ public struct AgentTool: ToolExecutor {
 
     static func subagentPrompt(workspace: URL, permissionPreset: PermissionPreset,
                                definition: AgentDefinition? = nil, screenTools: Bool = false,
-                               company: String? = nil) -> String {
+                               planTool: Bool = false, company: String? = nil) -> String {
         var text = """
         You are a focused subagent. Work autonomously: read and run tools as needed to answer \
         the task in the user message. Do not ask questions — make reasonable assumptions and \
@@ -577,6 +578,7 @@ public struct AgentTool: ToolExecutor {
         """
         // The same rules as the chat's: keep at it until it is done, and (with the screen tools) how to look.
         text += "\n\n" + WorkingRules.persistence
+        if planTool { text += "\n\n" + WorkingRules.subagentPlan }
         if screenTools { text += "\n\n" + WorkingRules.screen }
         // Who else is at work, and which files are whose.
         if let company, !company.isEmpty { text += "\n\n" + company }

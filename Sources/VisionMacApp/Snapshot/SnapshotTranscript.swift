@@ -63,7 +63,7 @@ struct SnapshotTranscript: Codable, Equatable {
             case .todos(let items):
                 rows.append(Row(kind: "todos", seconds: seconds,
                                 todos: items.map { Todo(content: $0.content, status: $0.status.rawValue) }))
-            case .compaction, .shots:
+            case .ticks, .compaction, .shots:
                 break
             }
         }

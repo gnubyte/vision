@@ -37,6 +37,7 @@ typealias DeviceUIRead = (snapshot: DeviceUISnapshot, pixelsPerUnit: Double, sou
 public actor DeviceHub {
     let runner: DeviceCommandRunner
     let launcher: DeviceLauncher
+    let recorder: DeviceRecorder
     let crashReports: URL
     let scratch: URL
     var box: DeviceToolbox?
@@ -81,12 +82,14 @@ public actor DeviceHub {
 
     public init(runner: @escaping DeviceCommandRunner = DeviceProcess.run,
                 launcher: @escaping DeviceLauncher = DeviceProcess.launch,
+                recorder: @escaping DeviceRecorder = DeviceProcess.record,
                 toolbox: DeviceToolbox? = nil,
                 crashReports: URL = FileManager.default.homeDirectoryForCurrentUser
                     .appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true),
                 scratch: URL = FileManager.default.temporaryDirectory.appendingPathComponent("vision-devices", isDirectory: true)) {
         self.runner = runner
         self.launcher = launcher
+        self.recorder = recorder
         self.box = toolbox
         self.crashReports = crashReports
         self.scratch = scratch

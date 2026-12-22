@@ -22,7 +22,7 @@ import VisionHarnessCore
 //                               setup, settings-models, settings-models-subagents, settings-models-single,
 //                               settings-general, settings-turn-cap, code-focus, code-vscode, chat-steering,
 //                               composer-history, settings-themes, theme-picker, mode-hop, goal-screenshot,
-//                               goal-screenshot-large)
+//                               goal-screenshot-large, goal-clip, plan-line, plan-done)
 //   --snapshot-theme <id>       draw every scene in this colour theme (an id from ThemeCatalog)
 //   --snapshot-live <profile>   run the chat for real first, on Amazon Bedrock with this AWS profile, and save what
 //                               happened as chat-transcript.json (the seeded chat is made from such a run)
@@ -70,11 +70,20 @@ enum Snapshot {
         case goalShot = "goal-screenshot"
         /// The same picture opened in its popup.
         case goalShotLarge = "goal-screenshot-large"
+        /// A finished goal's clip in the chat: its first frame, a play mark and its length.
+        case goalClip = "goal-clip"
+        /// A long job at work: its ticked steps in the chat, and the step it is on above the composer.
+        case planLine = "plan-line"
+        /// The same job finished, every step ticked.
+        case planDone = "plan-done"
     }
 
-    /// The rows the `chat-steering` and `goal-screenshot` scenes added to the main chat, from this index on (taken
-    /// away again after).
+    /// The rows the `chat-steering`, `goal-screenshot` and `goal-clip` scenes added to the main chat, from this index
+    /// on (taken away again after).
     private static var stagedRowsFrom: Int?
+
+    /// The main chat's rows and plan as they were before a `plan-…` scene changed them (put back after).
+    private static var planBefore: (entries: [ChatEntry], todos: [TodoItem])?
 
     /// The model list as it was before a scene changed it (put back after).
     private static var routesBefore: [ProviderProfile]?
@@ -467,6 +476,13 @@ enum Snapshot {
             if let vm = model.transport.sessions.first(where: { $0.id == chatID }) {
                 stageSteering(vm)
             }
+        case .planLine, .planDone:
+            model.mode = .chat
+            model.config.planPanelOpen = false
+            showMainChat(chatID, model)
+            if let vm = model.transport.sessions.first(where: { $0.id == chatID }) {
+                stagePlan(vm, finished: scene == .planDone)
+            }
         case .composerHistory:
             model.mode = .chat
             model.config.planPanelOpen = false
@@ -475,6 +491,13 @@ enum Snapshot {
             await pause(0.5)
             // Two presses of ⌃↑: the chat's newest prompt, then the one before it.
             model.pendingHistorySteps = 2
+        case .goalClip:
+            model.mode = .chat
+            model.config.planPanelOpen = false
+            showMainChat(chatID, model)
+            if let vm = model.transport.sessions.first(where: { $0.id == chatID }) {
+                await stageGoalClip(vm, kept: model.transport.attachments)
+            }
         case .goalShot, .goalShotLarge:
             model.mode = .chat
             model.config.planPanelOpen = false
@@ -527,13 +550,80 @@ enum Snapshot {
         vm.note("✅ Goal complete after 1 round — elapsed 4m 12s.")
         vm.appendMessage(.user, GoalScreenshot.prompt)
         vm.appendMessage(.assistant, "The report page: five categories, each with its total for October.")
-        vm.appendShots(WorkShots(goal: goal, pictures: [
+        vm.appendShots(WorkShots(goal: goal, subject: "report.html", pictures: [
             kept.reference(MessageAttachment(kind: .image, name: "report.png", data: samplePicture(scale: 5))),
         ]))
         vm.screenshotOffer = .init(goal: goal, reason: .files(["report.html", "style.css"]))
     }
 
-    /// Take the rows and flags of the `chat-steering` and `goal-screenshot` scenes away again.
+    /// The main chat after a goal whose result moves, with the clip of it.
+    private static func stageGoalClip(_ vm: SessionVM, kept: AttachmentStore) async {
+        stagedRowsFrom = vm.entries.count
+        let goal = "Make the ball bounce over the gaps"
+        vm.appendMessage(.user, "🎯 /goal \(goal)")
+        vm.appendMessage(.assistant, "The ball takes the first two gaps with a jump each and keeps its speed when it lands.")
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("snapshot-clip-\(UUID().uuidString.prefix(8)).mp4")
+        do {
+            try await DrawnClip.write(to: file, width: 960, height: 540, frames: 45) { drawBall($0, frame: $1) }
+        } catch {
+            note("goal-clip: no clip — \(error)")
+        }
+        guard let clip = kept.keep(fileAt: file, name: "Platformer.mp4", moving: true) else { return }
+        vm.appendShots(WorkShots(goal: goal, subject: "Platformer", pictures: [clip]))
+    }
+
+    /// One frame of a small made-up game: a ball jumping over the gaps in the ground.
+    nonisolated private static func drawBall(_ context: CGContext, frame: Int) {
+        context.setFillColor(CGColor(red: 0.10, green: 0.13, blue: 0.22, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 960, height: 540))
+        context.setFillColor(CGColor(red: 0.33, green: 0.62, blue: 0.42, alpha: 1))
+        for left in [0, 360, 720] { context.fill(CGRect(x: left, y: 0, width: 280, height: 120)) }
+        let height = abs(sin(Double(frame) / 45 * 2 * Double.pi)) * 170
+        context.setFillColor(CGColor(red: 1.0, green: 0.62, blue: 0.25, alpha: 1))
+        context.fillEllipse(in: CGRect(x: 120 + Double(frame) * 14, y: 120 + height, width: 64, height: 64))
+    }
+
+    /// The main chat with a long job in it: the plan, and each step ticked off where it was done. Only the chat's rows
+    /// and flags: no turn runs.
+    private static func stagePlan(_ vm: SessionVM, finished: Bool) {
+        planBefore = (entries: vm.entries, todos: vm.todos)
+        let steps = ["Read how the report is built", "Write the page's template", "Fill it with the month's totals",
+                     "Style it for dark mode", "Check it in the browser"]
+        func plan(done: Int) -> [TodoItem] {
+            steps.enumerated().map { index, words in
+                let status: TodoItem.Status = index < done ? .completed : (index == done ? .inProgress : .pending)
+                return TodoItem(id: "\(index + 1)", content: words, status: status)
+            }
+        }
+        vm.appendMessage(.user, "Turn the monthly report into a web page with a dark look.")
+        vm.appendMessage(.assistant, "That is a few steps, so here is a plan. First, how the report is built.")
+        vm.setTodos(plan(done: 0))
+        vm.setTodos(plan(done: 1))
+        vm.appendMessage(.assistant, "`report.py` makes the rows in one place, so the page can use the same ones. Now the template.")
+        vm.setTodos(plan(done: 2))
+        if finished {
+            vm.appendMessage(.assistant, "The template renders. Filling it, then the dark colours.")
+            vm.setTodos(plan(done: 4))
+            vm.appendMessage(.assistant, "`report.html` lists every category with its total, on a dark background. It opens in the browser as it should, and the tests pass.")
+            vm.setTodos(plan(done: 5))
+        } else {
+            vm.running = true
+            vm.appendMessage(.assistant, "The template renders. Next it gets the month's totals.")
+            vm.startTool(id: "snapshot-plan-tool", name: "run_shell_command", preview: "python3 -m ledger report --html")
+        }
+    }
+
+    private static func unstagePlan(_ model: AppModel) {
+        let chatID = liveChatID ?? SnapshotSeed.mainChatID
+        guard let before = planBefore, let vm = model.transport.sessions.first(where: { $0.id == chatID }) else { return }
+        vm.running = false
+        vm.planIsCurrent = false
+        vm.entries = before.entries
+        vm.todos = before.todos
+        planBefore = nil
+    }
+
+    /// Take the rows and flags of the `chat-steering`, `goal-screenshot` and `goal-clip` scenes away again.
     private static func unstageRows(_ model: AppModel) {
         let chatID = liveChatID ?? SnapshotSeed.mainChatID
         guard let from = stagedRowsFrom, let vm = model.transport.sessions.first(where: { $0.id == chatID }) else { return }
@@ -634,7 +724,8 @@ enum Snapshot {
             setSidebarCollapsed(false, in: window)
         case .history: model.showPromptHistory = false
         case .chat: break
-        case .chatSteering, .goalShot, .goalShotLarge: unstageRows(model)
+        case .chatSteering, .goalShot, .goalShotLarge, .goalClip: unstageRows(model)
+        case .planLine, .planDone: unstagePlan(model)
         case .composerHistory:
             // Back past the newest prompt: the box holds what it held before.
             model.pendingHistorySteps = -10

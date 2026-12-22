@@ -42,6 +42,8 @@ public struct ToolActivity: Hashable, Sendable {
     /// What the tool captured (screenshots, frames), as encoded images. Kept
     /// in memory for the live session only — logs store just the text.
     public var images: [Data]
+    /// The clips it made, kept on disk: the card plays them.
+    public var clips: [AttachmentReference] = []
     /// The files the call created, changed or deleted (set when it finishes).
     public var edits: [FileEdit]
 
@@ -56,6 +58,15 @@ public struct ToolActivity: Hashable, Sendable {
         self.isOk = isOk
         self.images = images
         self.edits = edits
+    }
+
+    /// A finished call as the log has it. Its pictures weren't kept; a clip it made was, and still plays.
+    static func logged(name: String?, preview: String?, summary: String?, output: String?, isOk: Bool,
+                       edits: [FileEdit]) -> ToolActivity {
+        var activity = ToolActivity(name: name ?? "tool", preview: preview ?? "", summary: summary, output: output,
+                                    isOk: isOk, edits: edits)
+        if name == RecordVideoTool.name, let clip = RecordVideoTool.keptClip(in: output) { activity.clips = [clip] }
+        return activity
     }
 }
 
@@ -75,35 +86,41 @@ public struct CompactionNote: Hashable, Sendable {
     }
 }
 
-/// Pictures of a goal's finished work, taken when the user asked to see it (see `GoalScreenshot`). They are kept on
-/// disk at the size they were captured (`AttachmentStore`), so the popup shows the real thing and the chat still has
-/// them after a relaunch.
+/// Pictures of the work: how it looked after a turn or a round of a goal, or when the user asked to see it (see
+/// `GoalScreenshot`). They are kept on disk (`WorkFiles`), large enough for the popup, so the chat still has them after a
+/// relaunch. A clip is one of them: a reference to a video file (`AttachmentReference.isClip`).
 public struct WorkShots: Codable, Hashable, Sendable {
-    /// The goal they show the result of.
+    /// What was asked for: the goal, or the message.
     public var goal: String
+    /// What they are of: a page's address, a window, a file. (Nil on cards from before 0.26.)
+    public var subject: String?
     public var pictures: [AttachmentReference]
 
-    public init(goal: String, pictures: [AttachmentReference]) {
+    public init(goal: String, subject: String? = nil, pictures: [AttachmentReference]) {
         self.goal = goal
+        self.subject = subject
         self.pictures = pictures
     }
 
-    /// The pictures as they are kept in the chat's log (the goal is the row's text).
+    /// What they are of, for the end of "Screenshot of …".
+    public var what: String { subject ?? "the finished work" }
+
+    /// The pictures as they are kept in the chat's log (the goal is the row's text, the subject its summary).
     public var stored: String? {
         (try? JSONEncoder().encode(pictures)).map { String(decoding: $0, as: UTF8.self) }
     }
 
     /// Read back from a log row; nil when it holds no pictures.
-    public init?(goal: String?, stored: String?) {
+    public init?(goal: String?, subject: String? = nil, stored: String?) {
         guard let stored, let pictures = try? JSONDecoder().decode([AttachmentReference].self, from: Data(stored.utf8)),
               !pictures.isEmpty else { return nil }
-        self.init(goal: goal ?? "", pictures: pictures)
+        self.init(goal: goal ?? "", subject: subject, pictures: pictures)
     }
 }
 
 /// One row of the transcript.
 ///
-/// Messages, tool calls, todo snapshots, screenshots of finished work and compaction markers share one
+/// Messages, tool calls, todo snapshots, pictures of the work and compaction markers share one
 /// ordered list so a tool call renders exactly where it happened — between the
 /// assistant text that preceded it and the text that followed.
 public struct ChatEntry: Identifiable, Hashable, Sendable {
@@ -111,6 +128,8 @@ public struct ChatEntry: Identifiable, Hashable, Sendable {
         case message(MessageBody)
         case tool(ToolActivity)
         case todos([TodoItem])
+        /// Steps of the to-do list ticked off, at the point where they were.
+        case ticks(PlanTicks)
         case compaction(CompactionNote)
         case shots(WorkShots)
     }
@@ -132,6 +151,16 @@ public struct ChatEntry: Identifiable, Hashable, Sendable {
 
     public var tool: ToolActivity? {
         if case .tool(let activity) = kind { return activity }
+        return nil
+    }
+
+    public var todos: [TodoItem]? {
+        if case .todos(let items) = kind { return items }
+        return nil
+    }
+
+    public var ticks: PlanTicks? {
+        if case .ticks(let ticks) = kind { return ticks }
         return nil
     }
 
@@ -217,6 +246,78 @@ public final class SessionVM: Identifiable {
     public var loaded = true
     public var pendingGates: [GateVM] = []
     public var todos: [TodoItem] = []
+    /// The latest turn worked on `todos`: it wrote or changed the list, or carried on with what the list was made for.
+    /// False for a list left over from an earlier request.
+    public var planIsCurrent = false {
+        didSet { if planIsCurrent { planAside = nil } }
+    }
+    /// The work `todos` is for is still going on: its turn runs, or background agents it started do.
+    public var planIsLive: Bool { planIsCurrent && !todos.isEmpty && (running || !runningBackgroundJobs.isEmpty) }
+    /// An unfinished plan the user has written something else after (`AppTransport.planPart`).
+    enum PlanAside {
+        /// Nothing came of that but words: "continue" takes the plan up again.
+        case waiting
+        /// Files were changed since, and not a word was said about the plan: "continue" may be about it, or about that.
+        case passedOver
+    }
+    @ObservationIgnored private(set) var planAside: PlanAside?
+    /// Nothing of the plan was begun when the user wrote something else than "go on". That may well have been their yes to
+    /// it ("looks good, build it"), so the run is told of the plan as one that may be its own (`PlanKeeper.isAGuess`).
+    var planMayBeMeant: Bool { planAside != nil && Self.isUntouched(todos) }
+
+    private static func isUntouched(_ plan: [TodoItem]) -> Bool { plan.allSatisfy { $0.status == .pending } }
+
+    /// What a turn has to do with the plan the chat has.
+    enum PlanPart {
+        /// The user said to go on: with the plan too, also when it was set aside.
+        case takesUp
+        /// It goes on with what the last turn did.
+        case carriesOn
+        /// The user asked for something, or for a picture of the work.
+        case setsAside
+    }
+
+    /// A turn begins (or, once more, its timeline was just read).
+    func beginPlan(_ part: PlanPart) {
+        switch part {
+        case .takesUp:
+            if planAside == .waiting { planIsCurrent = true }
+        case .carriesOn:
+            break
+        case .setsAside:
+            if planIsCurrent {
+                planAside = WorkPlan.open(todos).isEmpty ? nil : .waiting
+                planIsCurrent = false
+            } else if planAside == .passedOver {
+                planAside = nil
+            }
+        }
+    }
+
+    /// A turn that left the plan aside has changed files; `finished`: and ended by itself. From here on "continue" is about
+    /// that work. Only a plan nothing was begun of may still be meant, and is when the turn was cut short: the agent
+    /// had no time to say so.
+    func workedBesidePlan(finished: Bool) {
+        guard planAside != nil else { return }
+        if !planMayBeMeant {
+            planAside = nil
+        } else if finished {
+            planAside = .passedOver
+        }
+    }
+
+    /// The list as it was left when the chat was last open; `askedSince`: the user has written something else since then,
+    /// `workedSince`: and files were changed after that.
+    func restorePlan(_ items: [TodoItem], askedSince: Bool, workedSince: Bool) {
+        todos = items
+        if !askedSince {
+            planIsCurrent = true
+        } else if !planIsCurrent {
+            // (A resumed goal has said already that this is its plan: what was asked in between doesn't change that.)
+            planAside = WorkPlan.open(items).isEmpty ? nil : .waiting
+            if workedSince { workedBesidePlan(finished: true) }
+        }
+    }
     public var lastUsage: LLMUsage?
     /// Best-known size of the current context, in tokens. Server-reported when
     /// the model gives prompt tokens, otherwise a character-based estimate.
@@ -337,18 +438,27 @@ public final class SessionVM: Identifiable {
     /// The saved progress of this chat's last unfinished `/goal` (rounds, plan steps, last summary), written
     /// every round and kept until the goal completes; `/goal-resume` restarts from it.
     public var goalCheckpoint: GoalCheckpoint?
-    /// After a goal that finished with something to look at: the offer above the composer to take a picture of it
-    /// (see `AppTransport.offerGoalScreenshot`). Gone when the user answers it or asks the chat for something else; it
+    /// When the last turn's (or round's) own work began: after the project was brought level with origin.
+    @ObservationIgnored var workBegan: Date?
+    /// After a goal or a turn that left something to look at and no picture of it: the offer above the composer to take
+    /// one (see `AppTransport.offerPicture`). Gone when the user answers it or asks the chat for something else; it
     /// stays while the chat only carries on by itself. Not kept across launches.
     public var screenshotOffer: ScreenshotOffer?
     public struct ScreenshotOffer: Hashable, Sendable {
+        /// What was asked for: the goal, or the message.
         public var goal: String
         public var reason: VisualWork.Reason
+        /// It has to be seen moving: the offer is a video.
+        public var moves: Bool
 
-        public init(goal: String, reason: VisualWork.Reason) {
+        public init(goal: String, reason: VisualWork.Reason, moves: Bool = false) {
             self.goal = goal
             self.reason = reason
+            self.moves = moves
         }
+
+        /// What its button says.
+        public var button: String { moves ? "Record Video" : "Take Screenshot" }
     }
     /// What the sensitive-data shield masked before sending, by the assistant entry it belongs to (a chip on that
     /// turn). Counts only — never the values.
@@ -554,7 +664,7 @@ public final class SessionVM: Identifiable {
         return index
     }
 
-    /// Show the pictures of a goal's finished work.
+    /// Show pictures of the work.
     public func appendShots(_ shots: WorkShots, at: Date = .now) {
         entries.insert(ChatEntry(at: at, kind: .shots(shots)), at: insertionIndex)
         updatedAt = .now
@@ -702,6 +812,15 @@ public final class SessionVM: Identifiable {
         touchWhileStreaming()
     }
 
+    /// Show the clips a tool made on its card. (They are files: nothing of them is held here.)
+    public func attachClips(id: String, _ clips: [AttachmentReference]) {
+        guard let index = entries.lastIndex(where: { $0.id == id }),
+              case .tool(var activity) = entries[index].kind else { return }
+        activity.clips = clips
+        entries[index].kind = .tool(activity)
+        touchWhileStreaming()
+    }
+
     /// Show what a tool captured on its card.
     public func attachImages(id: String, _ images: [Data]) {
         guard let index = entries.lastIndex(where: { $0.id == id }),
@@ -801,14 +920,22 @@ public final class SessionVM: Identifiable {
         latestPromptID = prompt
     }
 
-    public func setTodos(_ items: [TodoItem]) {
+    /// The agent changed its to-do list. Steps it ticked off get a line of their own in the transcript, which stays
+    /// where it is; it is returned, for the log.
+    @discardableResult
+    public func setTodos(_ items: [TodoItem]) -> PlanTicks? {
+        let ticks = PlanTicks(from: todos, to: items)
         todos = items
+        planIsCurrent = !items.isEmpty
+        planAside = nil
         // Keep one todo card, at the point the list last changed.
-        entries.removeAll { if case .todos = $0.kind { return true } else { return false } }
-        guard !items.isEmpty else { return }
+        entries.removeAll { $0.todos != nil }
+        guard !items.isEmpty else { return nil }
         endStreaming()
+        if let ticks { entries.insert(ChatEntry(kind: .ticks(ticks)), at: insertionIndex) }
         entries.insert(ChatEntry(kind: .todos(items)), at: insertionIndex)
         touchWhileStreaming()
+        return ticks
     }
 
     public func recordFileChanges(_ changes: [FileChange]) {

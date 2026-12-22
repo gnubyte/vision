@@ -2,10 +2,12 @@ import Foundation
 
 // MARK: - Work you can look at
 //
-// When a `/goal` finishes, Vision offers a screenshot of the result if there is anything to look at. This decides
-// whether there is, from what the goal did rather than by asking a model: the files it changed (a page, a view, a
-// scene, a picture), what it used to look at its work (a window, a web page, a phone), and, last, the goal's own
-// words. A wrong yes costs one line above the composer; a wrong no only means nobody offers.
+// After each turn, and each round of a goal, the chat shows what the work looks like now, or offers to
+// (`GoalScreenshot`). This decides whether there is anything to look at, from what was done rather than by asking a
+// model: the files that changed (a page, a view, a scene, a picture), what was used to look at the work (a window, a
+// web page, a phone), and, for a goal that is finished, its own words. A wrong yes costs one line above the composer or
+// a needless picture; a wrong no only means nobody offers. A picture that is taken without asking is held to more than
+// an offer is (`change`, beside `reason`).
 
 public enum VisualWork {
     /// Why the work is worth a picture.
@@ -21,14 +23,24 @@ public enum VisualWork {
         public var line: String {
             switch self {
             case .files(let names):
-                switch names.count {
-                case 0: "This goal changed something you can see."
-                case 1: "This goal changed \(names[0])."
-                case 2: "This goal changed \(names[0]) and \(names[1])."
-                default: "This goal changed \(names[0]) and \(names.count - 1) other files that affect what you see."
-                }
-            case .looked(let surface): "This goal worked with \(surface.rawValue)."
+                names.count > 2 ? "The agent changed \(what) that affect what you see." : "The agent changed \(what)."
+            case .looked(let surface): "The agent worked with \(surface.rawValue)."
             case .described: "This goal was about something you can see."
+            }
+        }
+
+        /// What was changed, in a few words: "index.html and style.css".
+        public var what: String {
+            switch self {
+            case .files(let names):
+                switch names.count {
+                case 0: "something you can see"
+                case 1: names[0]
+                case 2: "\(names[0]) and \(names[1])"
+                default: "\(names[0]) and \(names.count - 1) other files"
+                }
+            case .looked(let surface): "something that shows in \(surface.rawValue)"
+            case .described: "something you can see"
             }
         }
     }
@@ -48,16 +60,77 @@ public enum VisualWork {
     ///   - contents: the start of a file's text, for files whose name alone doesn't say (nil: can't be read).
     public static func reason(goal: String, files: [String], tools: [String], roots: [String] = [],
                               contents: (String) -> String?) -> Reason? {
+        let seen = files.filter { isVisual(path: $0, roots: roots, contents: contents) }
+        if !seen.isEmpty { return .files(names(of: seen)) }
+        if let looked = lastSurface(tools) { return .looked(looked) }
+        return describesSomethingVisible(goal) ? .described : nil
+    }
+
+    /// The files by name, each once.
+    private static func names(of paths: [String]) -> [String] {
         var names: [String] = []
-        for path in files where isVisual(path: path, roots: roots, contents: contents) {
+        for path in paths {
             let name = (path as NSString).lastPathComponent
             if !names.contains(name) { names.append(name) }
         }
-        if !names.isEmpty { return .files(names) }
-        // The one it used last says best what the result is.
-        if let seen = tools.reversed().lazy.compactMap({ surface(of: $0) }).first { return .looked(seen) }
-        return describesSomethingVisible(goal) ? .described : nil
+        return names
     }
+
+    /// What was looked at last, which says best what the result is.
+    private static func lastSurface(_ tools: [String]) -> Surface? {
+        tools.reversed().lazy.compactMap({ surface(of: $0) }).first
+    }
+
+    // MARK: One turn, or one round of a goal
+
+    /// What a turn or a round changed that a person can see.
+    public struct Change: Equatable, Sendable {
+        /// The files that show it, by their whole path, the oldest change first. None when it only showed on `surface`:
+        /// a server's code was changed, and then the page it makes was looked at.
+        public var files: [String]
+        /// The changed files behind it: `files`, or the code when it only showed on `surface`. A picture taken after the
+        /// last of them was changed shows the work as it is now.
+        public var sources: [String]
+        /// What the agent looked at last.
+        public var surface: Surface?
+        /// A picture would miss the point (see `movementMatters`).
+        public var moves: Bool
+
+        public var reason: Reason {
+            files.isEmpty ? .looked(surface ?? .screen) : .files(VisualWork.names(of: files))
+        }
+
+        /// Whether one of its files has one of these extensions.
+        func has(_ extensions: Set<String>) -> Bool {
+            files.contains { extensions.contains(($0 as NSString).pathExtension.lowercased()) }
+        }
+    }
+
+    /// Whether a turn or a round changed something to look at. It takes more than `reason`, because a picture may be
+    /// taken without asking: words alone don't count, and neither does looking around. A page looked something up on is
+    /// not the result, nor are the notes written from it; code that was changed, and then looked at at work, is.
+    /// - Parameter request: what was asked for, which may say that it moves.
+    public static func change(request: String, files: [String], tools: [String], roots: [String] = [],
+                              contents: (String) -> String?) -> Change? {
+        let seen = files.filter { isVisual(path: $0, roots: roots, contents: contents) }
+        let looked = lastSurface(tools)
+        var sources = seen
+        if seen.isEmpty {
+            guard looked != nil else { return nil }
+            sources = files.filter { path in
+                codeExtensions.contains((path as NSString).pathExtension.lowercased()) && !isTest(path, roots: roots)
+            }
+            guard !sources.isEmpty else { return nil }
+        }
+        let moves = movementMatters(goal: request, files: seen, roots: roots, contents: contents)
+        return Change(files: seen, sources: sources, surface: looked, moves: moves)
+    }
+
+    /// Program code, which can change what someone sees without saying so.
+    private static let codeExtensions: Set<String> = [
+        "py", "rb", "go", "rs", "js", "mjs", "cjs", "ts", "java", "kt", "swift", "c", "cc", "cpp", "h", "hpp", "m", "mm",
+        "cs", "fs", "ex", "exs", "dart", "lua", "scala", "clj", "pl", "zig", "sql", "graphql",
+    ]
 
     // MARK: Files
 
@@ -161,10 +234,21 @@ public enum VisualWork {
 
     // MARK: Files a command made
 
+    /// Whether one of these tools may have written files that no tool call names, as a command, a subagent or a plugin
+    /// can: only then is it worth looking for them (`made`).
+    public static func mayLeaveFiles(_ tools: [String]) -> Bool {
+        tools.contains { !AgentTool.nonMutatingTools.contains($0) && !tellingTools.contains($0) }
+    }
+
+    /// Tools that change no file, or say which.
+    private static let tellingTools: Set<String> = ClosingReason.lookingTools.union([
+        "write_file", "edit", "process_read", "process_stop", "process_list", "agent_status", "agent_stop",
+    ])
+
     /// The finished files in `root` that were written at or after `start`: what a script drew, rendered or exported,
     /// which no tool call names. Absolute paths, the newest `limit` of them, the oldest change first. Tests and the
     /// folders of dependencies and build products are left out, and the look around is bounded (`walkEntries`,
-    /// `walkSeconds`): it is only for an offer. Reads the disk, so not for the main thread.
+    /// `walkSeconds`): it is only for a picture. Reads the disk, so not for the main thread.
     public static func made(since start: Date, in root: URL, limit: Int = 50) -> [String] {
         made(since: start, in: root, limit: limit, entries: walkEntries)
     }
@@ -243,7 +327,7 @@ public enum VisualWork {
     /// is not the result, and running script in a page is mostly a way of reading it.
     static func surface(of tool: String) -> Surface? {
         switch tool {
-        case "screenshot", "screen_watch", "ui_tree", "mouse", "keyboard", "focus_app": .screen
+        case "screenshot", "screen_watch", "record_video", "ui_tree", "mouse", "keyboard", "focus_app": .screen
         case "browser_screenshot", "browser_click", "browser_type", "browser_fill_form", "browser_select_option",
              "browser_press_key", "browser_drag", "browser_file_upload", "browser_batch": .web
         case "device_launch", "device_screenshot", "device_ui", "device_tap", "device_swipe", "device_type": .device
@@ -274,65 +358,215 @@ public enum VisualWork {
     static func describesSomethingVisible(_ goal: String) -> Bool {
         goal.range(of: words, options: .regularExpression) != nil
     }
+
+    // MARK: Does it have to be seen moving?
+
+    /// Whether a picture would miss the point: a game, an animation, a transition, a shader, something dragged. Then the
+    /// work is shown with `record_video`, otherwise with a picture. The same sources as `reason`, in the same order: the
+    /// files that were changed, then what was asked for.
+    ///
+    /// What is not taken for movement is a style sheet's `transition:`. Nearly every page has one, on its buttons, and
+    /// each change to such a page would come with a video of a page standing still. Asked for in words, it counts.
+    public static func movementMatters(goal: String, files: [String], roots: [String] = [],
+                                       contents: (String) -> String?) -> Bool {
+        if files.contains(where: { moves(path: $0, roots: roots, contents: contents) }) { return true }
+        return goal.range(of: movingWords, options: .regularExpression) != nil
+    }
+
+    static func moves(path: String, roots: [String] = [], contents: (String) -> String?) -> Bool {
+        guard !isTest(path, roots: roots) else { return false }
+        let ext = (path as NSString).pathExtension.lowercased()
+        if movingExtensions.contains(ext) { return true }
+        guard let signs = movingMarkers[ext], let text = contents(path) else { return false }
+        return signs.contains { text.contains($0) }
+    }
+
+    /// Game scenes, scripts and shaders, and files that are a moving picture themselves.
+    private static let movingExtensions: Set<String> = [
+        "tscn", "scn", "gd", "gdshader", "shader", "glsl", "hlsl", "wgsl", "frag", "vert", "unity", "prefab",
+        "mp4", "mov", "m4v", "webm", "avi", "gif",
+    ]
+
+    /// What in a file's text says that it moves.
+    private static let movingMarkers: [String: [String]] = {
+        let style = ["@keyframes", "animation:", "animation-name:", "scroll-timeline", "view-transition"]
+        let script = ["requestAnimationFrame", "getContext(", "from 'three'", "from \"three\"", "three.module", "phaser", "Phaser",
+                      "pixi.js", "gsap", "framer-motion", "motion/react", "react-spring", "lottie", ".animate(",
+                      "AnimatePresence", "startViewTransition", "<Transition", "<canvas", "dragstart", "onDrag", "useDraggable",
+                      "Draggable"]
+        let page = style + script
+        let jvm = ["ObjectAnimator", "AnimatedVisibility", "animateFloatAsState", "Animatable(", "rememberInfiniteTransition",
+                   "detectDragGestures", "com.badlogic"]
+        let native = ["<SDL", "raylib.h", "<SFML", "<GLFW", "glfwSwapBuffers"]
+        let apple = ["withAnimation", ".animation(", ".transition(", "matchedGeometryEffect", "TimelineView", "PhaseAnimator",
+                     "keyframeAnimator", "import SpriteKit", "import SceneKit", "import RealityKit", "CADisplayLink",
+                     "CABasicAnimation", "UIView.animate", "NSAnimationContext", "DragGesture", "MTKView"]
+        return [
+            "css": style, "scss": style, "sass": style, "less": style,
+            "js": script, "mjs": script, "ts": script,
+            "html": page, "htm": page, "jsx": page, "tsx": page, "vue": page, "svelte": page, "astro": page,
+            "swift": apple,
+            "kt": jvm, "java": jvm,
+            "dart": ["AnimationController", "AnimatedContainer", "AnimatedBuilder", "Hero(", "Draggable", "package:flame/"],
+            "py": ["import pygame", "import arcade", "import pyglet", "import turtle", "from ursina", "FuncAnimation",
+                   "manim", "moviepy"],
+            "cs": ["using UnityEngine", "Microsoft.Xna", "DoubleAnimation", "using Godot"],
+            "c": native, "cc": native, "cpp": native, "h": native, "hpp": native,
+            "rs": ["bevy", "macroquad", "ggez"],
+            "go": ["ebiten"],
+            "lua": ["love."],
+        ]
+    }()
+
+    /// Words that ask for something that moves. ("Slides" alone is a presentation, "motion" and "jump" have too many
+    /// other meanings.)
+    private static let movingWords: String = {
+        let any = [
+            "games?", "gameplay", "animat(?:e|es|ed|ing|ions?)", "(?<!state )transitions?", "sprites?", "shaders?", "particles?",
+            "physics", "parallax", "gifs?", "videos?", "fps", "frame ?rate", "spinners?", "carousels?", "confetti",
+            "drag(?:s|ged|ging|gable)?", "swip(?:e|es|ing)", "bounc(?:e|es|ing|y)", "fad(?:e|es|ing)",
+            "slid(?:e|es|ing) (?:in|out|up|down|over)", "player (?:moves?|movement|jumps?)", "enem(?:y|ies)",
+        ]
+        return #"(?i)(?<![\w-])(?:"# + any.joined(separator: "|") + #")(?![\w-])"#
+    }()
 }
 
-// MARK: - The screenshot of a finished goal
+// MARK: - The picture of the work
 
-/// The agent's instructions for showing the finished work, and which of its captures to keep.
+/// How the agent is asked to show its work, and which of its captures to keep.
 ///
 /// The agent takes the picture rather than the app, because only it knows how to bring the result up: the page may
-/// need its server, the game its engine, the app a build. The user's click asks for exactly this, so the run may look
-/// at the screen without asking again.
+/// need its server, the game its engine, the app a build. It is asked in one of two ways. A run that is about to end is
+/// asked by itself (`ShowWork`, in `ClosingAsk`), for what the chat may do without a question. And the user can ask, by
+/// clicking the offer (`request`): then the run may look at the screen without asking again, since that is what the
+/// click is for.
 public enum GoalScreenshot {
-    /// The user's bubble in the chat.
+    /// The user's bubble in the chat, when they took up the offer.
     public static let prompt = "📸 Take a screenshot of the finished work"
+    public static let videoPrompt = "🎬 Record a video of the finished work"
+
+    public static func bubble(moves: Bool) -> String { moves ? videoPrompt : prompt }
+    public static func isPrompt(_ text: String) -> Bool { text == prompt || text == videoPrompt }
 
     /// The most pictures one card keeps.
     public static let limit = 4
 
     /// Which ways of taking a picture the chat has.
     public struct Means: Hashable, Sendable {
-        /// The Mac's own screen (`screenshot`, `view_image`).
+        /// The Mac's own screen (`screenshot`).
         public var screen: Bool
         /// The user's browser (`browser_screenshot`).
         public var browser: Bool
         /// A simulator, emulator or phone (`device_screenshot`).
         public var device: Bool
-        public var any: Bool { screen || browser || device }
+        /// Picture files in the project (`view_image`).
+        public var files: Bool
+        public var any: Bool { screen || browser || device || files }
+        /// It can record what moves (`record_video`).
+        public var records: Bool { screen || device }
 
-        public init(screen: Bool, browser: Bool, device: Bool) {
+        /// `files`: as `screen` when it isn't said, since the two tools come together.
+        public init(screen: Bool, browser: Bool, device: Bool, files: Bool? = nil) {
             self.screen = screen
             self.browser = browser
             self.device = device
+            self.files = files ?? screen
         }
+
+        /// Whether one of these ways can show the change. A page needs the browser, an app its device, and a picture is
+        /// opened as the file it is; the screen shows them all.
+        public func canShow(_ change: VisualWork.Change) -> Bool {
+            if screen { return true }
+            if browser, change.surface == .web || change.has(Self.pages) { return true }
+            if device, change.surface == .device || change.has(Self.apps) { return true }
+            return files && change.has(Self.pictures)
+        }
+
+        /// What a browser shows, and what makes a page.
+        private static let pages: Set<String> = [
+            "html", "htm", "css", "scss", "sass", "less", "js", "mjs", "ts", "jsx", "tsx", "vue", "svelte", "astro", "mdx",
+            "ejs", "hbs", "pug", "erb", "cshtml", "razor", "php", "phtml", "twig", "liquid", "njk", "jinja", "j2",
+            "svg", "pdf",
+        ]
+        /// What makes a phone app.
+        private static let apps: Set<String> = [
+            "swift", "storyboard", "xib", "m", "mm", "kt", "java", "xml", "dart", "js", "ts", "jsx", "tsx",
+        ]
+        /// What `view_image` and `record_video` open as a file.
+        private static let pictures: Set<String> = [
+            "png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp", "mp4", "mov", "m4v",
+        ]
     }
 
-    public static func request(goal: String, means: Means) -> String {
+    /// How to capture each kind of work with what the chat has, a line each.
+    /// - Parameters:
+    ///   - moves: the work has to be seen moving.
+    ///   - acts: the run may use the keyboard and the mouse without a question.
+    ///   - sees: the model is given the pictures. One that isn't has to make sure by other means that there is something on
+    ///     them.
+    static func ways(_ means: Means, moves: Bool, acts: Bool, sees: Bool = true) -> String {
         var ways: [String] = []
-        if means.browser { ways.append("- A web page: open it in the browser and use `browser_screenshot`.") }
+        if means.browser {
+            ways.append("- A web page: open it in the browser from this Mac (its localhost address, or the file itself) and use `browser_screenshot`.")
+        }
         if means.device { ways.append("- A phone or tablet app: run it on its simulator, emulator or device and use `device_screenshot`.") }
         if means.screen {
             ways.append("- An app or a game: run it and use `screenshot` with `window` set to its name, so nothing else on the screen is in the picture.")
-            ways.append("- A picture file you made (an icon, a chart, a render): use `view_image` on it.")
+        }
+        if means.files {
+            ways.append("- A picture file you made (an icon, a chart, a render): use `view_image` on it. A video file: `record_video` with `file` set to it.")
+        }
+        if moves, means.records {
+            let source = means.screen ? (means.device ? "`window` or `device`" : "`window`") : "`device`"
+            let play = acts ? "Play it with `actions` if it only moves when played."
+                : "Leave out `actions`: they need the user's permission."
+            ways.append("- What moves (a game, an animation, a drag): a still says little, so record a few seconds of it with `record_video` instead, with \(source) set to its name. \(play)")
+        }
+        if means.screen || means.browser || means.device {
+            ways.append("- What has to keep running for it (a server, an app, a game): start it with `process_start` and end it with `process_stop`. Never with `run_shell_command`, which waits until it ends.")
+        }
+        if !sees { ways.append("- To make sure that it is up without seeing it: \(textLooks(means)).") }
+        return ways.joined(separator: "\n")
+    }
+
+    /// How a model that isn't given pictures finds out what is up.
+    static func textLooks(_ means: Means) -> String {
+        var looks: [String] = []
+        if means.browser { looks.append("`browser_snapshot` for a page") }
+        if means.device { looks.append("`device_ui` for a device") }
+        if means.screen { looks.append("`ui_tree` for an app") }
+        looks.append("`process_read` for what it printed")
+        return looks.joined(separator: ", ")
+    }
+
+    /// What the user's click on the offer asks for. (`Compaction` finds the goal in it.)
+    public static func request(goal: String, means: Means, moves: Bool = false, acts: Bool = false, sees: Bool = true) -> String {
+        var check = "Look at each capture. If it is blank, still loading, covered by something or not the finished work, put that "
+            + "right and capture it again."
+        var wrong = "If the capture shows something wrong, say so and leave it for the user to decide."
+        var say = "what it shows"
+        if !sees {
+            check = "You aren't given the pictures, only the user is. So before each capture, make sure by what you can read that "
+                + "the finished work is up and has finished loading."
+            wrong = "If you notice something wrong, say so and leave it for the user to decide."
+            say = "what you captured, not how it looks"
         }
         return """
-        \(Compaction.pictureOpener) "Take Screenshot" to see the result. Their click allows you to capture it.
+        \(Compaction.pictureOpener) "\(moves ? "Record Video" : "Take Screenshot")" to see the result. Their click allows you to capture it.
 
         FINISHED GOAL: \(goal)
 
         Bring the finished work up the way a user would see it, starting whatever it needs if it isn't running, and \
         capture it:
-        \(ways.joined(separator: "\n"))
+        \(ways(means, moves: moves, acts: acts, sees: sees))
 
-        Look at each capture. If it is blank, still loading, covered by something or not the finished work, put that \
-        right and capture it again. The user gets the newest capture of each window, page address or device, up to \
+        \(check) The user gets the newest capture of each window, page address or device, up to \
         \(limit) in all, so leave each one showing the work at its best. One is usually enough. Capture the whole \
         window or what the tab shows, not a part of the screen and not a full-length page. Take the pictures \
         yourself, not through a subagent: only your own reach the user.
 
-        Change none of the work itself. If the picture shows something wrong, say so and leave it for the user to \
-        decide. Stop anything you started only for this. Then say in one or two sentences what the picture shows. If \
-        there is no way to show the work, say why in one sentence.
+        Change none of the work itself. \(wrong) Stop anything you started only for this. Then say in one or two \
+        sentences \(say). If there is no way to show the work, say why in one sentence.
         """
     }
 
@@ -341,12 +575,29 @@ public enum GoalScreenshot {
         public var tool: String
         /// What it was of: a window's name, a part of the screen ("x,y,w,h"), a page's address, a device, a file.
         public var target: String
+        /// The picture. Empty for a clip.
         public var picture: MessageAttachment
+        /// The clip, when it is one: already kept on disk (`record_video` does), for the card to play.
+        public var clip: AttachmentReference?
+        /// A file the agent opened to show it, rather than a look at the work itself.
+        public var isFile: Bool
+        /// When it was taken: what was changed after that isn't in it.
+        public var at = Date()
 
         public init(tool: String, target: String, picture: MessageAttachment) {
             self.tool = tool
             self.target = target
             self.picture = picture
+            // (The only picture that comes from `record_video` is a GIF file.)
+            self.isFile = tool == "view_image" || tool == RecordVideoTool.name
+        }
+
+        public init(tool: String, target: String, clip: RecordedClip) {
+            self.tool = tool
+            self.target = target
+            self.picture = MessageAttachment(kind: .file, name: clip.file.name, data: Data())
+            self.clip = clip.file
+            self.isFile = clip.isWorkFile
         }
     }
 
@@ -365,15 +616,100 @@ public enum GoalScreenshot {
     /// agent opened are the result when it ended on one (a render, or a page it could only draw to a file), and
     /// otherwise a mock-up it compared with. A part of the screen is a look at some detail, and counts only when
     /// nothing whole was captured. The whole screen beside a window of its own was a look at whether the work had come
-    /// up, and shows the rest of the user's desktop: it counts only when no window was captured.
-    public static func keep(_ captures: [Capture]) -> [MessageAttachment] {
-        let files = captures.last?.tool == "view_image"
-        let sameKind = captures.filter { ($0.tool == "view_image") == files }
+    /// up, and shows the rest of the user's desktop: it counts only when no window was captured. A clip
+    /// is a view of its own beside a picture of the same window.
+    public static func kept(_ captures: [Capture]) -> [Capture] {
+        let files = captures.last?.isFile == true
+        let sameKind = captures.filter { $0.isFile == files }
         var views = sameKind.filter { !isPartOfScreen($0.target) }
-        if views.contains(where: { $0.tool == "screenshot" && !isWholeScreen($0) }) {
+        if views.contains(where: { ["screenshot", RecordVideoTool.name].contains($0.tool) && !isWholeScreen($0) }) {
             views.removeAll { isWholeScreen($0) }
         }
-        return newest(views.isEmpty ? sameKind : views, limit: limit).map(\.picture)
+        return newest(views.isEmpty ? sameKind : views, limit: limit)
+    }
+
+    /// Whether a capture may go on a card that nobody asked for, as a picture of `change`. The agent takes pictures for many
+    /// reasons: of a page it read something up on, of a window of the user's, of their phone. So this says yes only where the
+    /// work comes up, and a wrong no costs an offer at most. (What the user asked for with a click isn't held to it. Which
+    /// picture files count, the app knows: the ones made meanwhile.)
+    public static func shows(_ change: VisualWork.Change, in capture: Capture) -> Bool {
+        if capture.isFile { return true }
+        if capture.tool.hasPrefix("browser_") {
+            // A page from this Mac or its network. (A web build of a game or a Flutter app is one too, which its files don't
+            // say. Those of a Mac or phone app do say that it isn't.)
+            let onlyNative = !change.files.isEmpty && change.files.allSatisfy { isKind($0, nativeOnly) }
+            return !onlyNative && BrowserURLs.isNearby(address(of: capture))
+        }
+        if capture.tool.hasPrefix("device_") {
+            guard !change.files.isEmpty else { return change.surface == .device }
+            return change.files.contains { !isKind($0, documents) || isAsset($0) }
+        }
+        // The Mac's screen: a window by its name, and not whatever else is open.
+        return !isWholeScreen(capture) && !isPartOfScreen(capture.target)
+    }
+
+    private static func isKind(_ path: String, _ extensions: Set<String>) -> Bool {
+        extensions.contains((path as NSString).pathExtension.lowercased())
+    }
+
+    /// A picture that belongs to an app: its icon, a sprite.
+    private static func isAsset(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return [".xcassets/", "/res/", "/assets/"].contains { lower.contains($0) }
+    }
+
+    /// What only a Mac, a phone or a tablet shows.
+    private static let nativeOnly: Set<String> = ["swift", "storyboard", "xib", "m", "mm", "kt", "java"]
+    /// Pictures and documents, which are opened by themselves and not in an app that is being made.
+    private static let documents: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "avif", "heic", "icns", "ico", "bmp", "tiff", "svg", "psd", "ai", "eps",
+        "pdf", "pptx", "potx", "odp", "key", "docx", "mp4", "mov", "webm", "m4v",
+    ]
+
+    /// What the captures are of, for the card: a page's address, a window, a device, a file. Nil without captures.
+    public static func subject(of captures: [Capture]) -> String? {
+        var names: [String] = []
+        for capture in captures {
+            let name = label(capture)
+            if !names.contains(name) { names.append(name) }
+        }
+        return names.isEmpty ? nil : names.joined(separator: ", ")
+    }
+
+    private static func label(_ capture: Capture) -> String {
+        let target = capture.target.trimmingCharacters(in: .whitespacesAndNewlines)
+        if capture.isFile { return (target as NSString).lastPathComponent }
+        if capture.tool.hasPrefix("browser_") { return page(target, numbered: capture.tool == "browser_batch") }
+        if capture.tool.hasPrefix("device_") { return ["", "current"].contains(target) || target.hasPrefix("device_") ? "the device" : target }
+        if isPartOfScreen(target) { return "a part of the screen" }
+        return target.isEmpty || target == capture.tool ? "the screen" : target
+    }
+
+    /// A page by its address, as short as it can be: "localhost:3000/cart", "index.html" for a file.
+    /// `numbered`: the picture's number in its batch comes after the address.
+    private static func page(_ target: String, numbered: Bool) -> String {
+        var address = numbered ? withoutNumber(target) : target
+        // Where going back or forward, or to another tab, led isn't known.
+        if ["back#", "forward#", "tab#"].contains(where: { address.hasPrefix($0) }) { return "a web page" }
+        if address.hasPrefix("file://") { return (address as NSString).lastPathComponent }
+        for scheme in ["https://", "http://"] where address.hasPrefix(scheme) { address.removeFirst(scheme.count) }
+        while address.hasSuffix("/") { address.removeLast() }
+        // (No address at all: the browser was on the page already.)
+        guard address.hasPrefix("localhost") || address.contains(where: { ".:/".contains($0) }) else { return "a web page" }
+        return address.count > 60 ? String(address.prefix(59)) + "…" : address
+    }
+
+    private static func address(of capture: Capture) -> String {
+        capture.tool == BrowserCatalog.batch ? withoutNumber(capture.target) : capture.target
+    }
+
+    private static func withoutNumber(_ target: String) -> String {
+        target.lastIndex(of: "#").map { String(target[..<$0]) } ?? target
+    }
+
+    /// The pictures of `kept`.
+    public static func keep(_ captures: [Capture]) -> [MessageAttachment] {
+        kept(captures).filter { $0.clip == nil }.map(\.picture)
     }
 
     /// Whether a capture is of the whole screen: a screen tool given neither a window nor an area, which leaves its own
