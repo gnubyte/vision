@@ -49,22 +49,25 @@ xattr -d com.apple.quarantine /Applications/Vision.app
   between (120 when the failure's numbers keep changing).
 - **Background agents don't leave a chat waiting.** Without a cap, a chat
   carries on each time its agents finish, as long as they bring something new.
-  With a cap it does so three times in a row at most.
+  With a cap, or when they bring nothing new, it does so three times in a row
+  at most. On a plan for interactive use only (the Qwen Coding Plan and Token
+  Plan) it asks you to reply instead.
+- **Stop means stop.** When you stop a chat's turn, the chat waits for you:
+  neither `/compact` nor a background agent's report starts it again.
 - **It says when it stopped short.** If the model stops answering, or only
   says what it would do next, the chat tells you instead of looking finished.
 
 **Fixes**
 
-- **Stop means stop.** After Stop, a chat no longer starts again when `/compact`
-  or a background agent's report comes along. It waits for you.
 - **Long chats keep your request.** Compacting carries what you asked word for
   word (a very long request with its middle left out), also past "continue" and
   "go ahead".
 - **Subagents that gave up say so.** One that stopped answering, or ran out of
   room before writing its report, is no longer reported as finished. Files a
   stopped subagent had already changed show up as changed.
-- **A goal that asks you something keeps its question mark**, and waits for your
-  answer when its background agents finish.
+- **A goal that asks you something waits for your answer**, also when its
+  background agents finish. The question in the pause note keeps its question
+  mark.
 - **Chats no longer open blank** when their messages arrive just as you switch
   to them.
 
