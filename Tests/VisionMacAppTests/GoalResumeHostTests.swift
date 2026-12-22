@@ -149,6 +149,15 @@ final class GoalResumeHostTests: XCTestCase {
         // On: stored with the chat, and the next finished turn merges.
         transport.setAutoMerge(true, in: vm)
         XCTAssertEqual(transport.log.session(vm.id)?.worktree?.autoMerge, true)
+        // One that stopped short of what it said it would do isn't finished.
+        FakeModelServer.reset { _, _ in .text("Let me look at the project first:") }
+        transport.send("carry on", sessionID: vm.id)
+        try await waitUntil("the stop") {
+            !vm.running && vm.entries.contains { $0.message?.text.contains("but didn't do it") == true }
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: real.appendingPathComponent("feature.txt").path))
+        FakeModelServer.reset { _, _ in .text("Done.") }
         transport.send("again", sessionID: vm.id)
         try await waitUntil("the merge notice") { vm.entries.contains { $0.message?.text.contains("Auto-merge: fast-forwarded") == true } }
         XCTAssertTrue(FileManager.default.fileExists(atPath: real.appendingPathComponent("feature.txt").path))

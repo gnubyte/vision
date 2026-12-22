@@ -155,7 +155,7 @@ struct ComposerTray: View {
     var referenced: [ComposerLink] = []
     /// Takes a referenced picture's or file's line out of the prompt.
     var onRemoveReference: (ComposerLink) -> Void = { _ in }
-    @State private var enlarged: EnlargedImage?
+    @Environment(EnlargedPicture.self) private var enlarged: EnlargedPicture?
     /// The cards' width, and the tray's: wider cards than tray fade out at the right edge, so the ones past it are
     /// seen to be there.
     @State private var contentWidth: CGFloat = 0
@@ -169,13 +169,13 @@ struct ComposerTray: View {
             HStack(alignment: .center, spacing: 8) {
                 ForEach(attachments.filter { $0.kind == .image }, id: \.trayID) { attachment in
                     ImageCard(source: .data(attachment.data), name: attachment.name,
-                              onEnlarge: { enlarged = EnlargedImage(data: $0, name: attachment.name) },
+                              onEnlarge: { enlarged?.item = EnlargedImage(data: $0, name: attachment.name) },
                               onRemove: { attachments.removeAll { $0 == attachment } })
                 }
                 ForEach(referencedPictures, id: \.self) { link in
                     ImageCard(source: .file(URL(fileURLWithPath: link.path)),
                               name: AttachmentStore.attachedName(ofKeptFile: link.path), referencedPath: link.path,
-                              onEnlarge: { enlarged = EnlargedImage(data: $0, name: link.name) },
+                              onEnlarge: { enlarged?.item = EnlargedImage(data: $0, name: link.name) },
                               onRemove: { onRemoveReference(link) })
                 }
                 ForEach(folders, id: \.self) { folder in
@@ -223,9 +223,6 @@ struct ComposerTray: View {
             } else {
                 Color.black
             }
-        }
-        .sheet(item: $enlarged) { item in
-            EnlargedImageSheet(item: item) { enlarged = nil }
         }
     }
 
@@ -826,7 +823,7 @@ enum ReferencedPictures {
 struct SentMedia: View {
     let links: [ComposerLink]
     let attachments: [AttachmentReference]
-    @State private var enlarged: EnlargedImage?
+    @Environment(EnlargedPicture.self) private var enlarged: EnlargedPicture?
 
     var body: some View {
         // A line whose picture or file also travelled kept (the same path, or the copy a typed path was sent as)
@@ -836,7 +833,7 @@ struct SentMedia: View {
             ForEach(attachments.filter(\.isImage)) { file in
                 if let path = file.path {
                     ImageCard(source: .file(URL(fileURLWithPath: path)), name: file.name,
-                              onEnlarge: { enlarged = EnlargedImage(data: $0, name: file.name) })
+                              onEnlarge: { enlarged?.item = EnlargedImage(data: $0, name: file.name) })
                 } else {
                     FileCard(name: file.name, bytes: file.bytes, compact: true, note: "sent with this message")
                 }
@@ -844,7 +841,7 @@ struct SentMedia: View {
             ForEach(lines.filter { $0.kind == .image }, id: \.self) { link in
                 ImageCard(source: .file(URL(fileURLWithPath: link.path)),
                           name: AttachmentStore.attachedName(ofKeptFile: link.path),
-                          onEnlarge: { enlarged = EnlargedImage(data: $0, name: link.name) })
+                          onEnlarge: { enlarged?.item = EnlargedImage(data: $0, name: link.name) })
             }
             ForEach(attachments.filter { !$0.isImage }) { file in
                 FileCard(name: file.name, path: file.path, bytes: file.bytes, compact: true,
@@ -854,9 +851,6 @@ struct SentMedia: View {
                 FileCard(name: link.kind == .folder ? link.name : AttachmentStore.attachedName(ofKeptFile: link.path),
                          path: link.path, isFolder: link.kind == .folder, compact: true)
             }
-        }
-        .sheet(item: $enlarged) { item in
-            EnlargedImageSheet(item: item) { enlarged = nil }
         }
     }
 }

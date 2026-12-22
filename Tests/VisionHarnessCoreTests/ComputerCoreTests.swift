@@ -30,6 +30,17 @@ struct FakeShotTool: ToolExecutor {
     }
 }
 
+/// The same, with the capture at its own size beside the model's smaller copy.
+struct FakeBigShotTool: ToolExecutor {
+    static let name = "screenshot"
+    static let spec = ToolSpec(name: name, description: "fake", parameters: "{}")
+    func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
+        ToolResult(output: "Screenshot 64x48",
+                   images: [MessageAttachment(kind: .image, name: "shot.png", data: makeTestImage(width: 64, height: 48))],
+                   originals: [MessageAttachment(kind: .image, name: "shot.png", data: makeTestImage(width: 640, height: 480))])
+    }
+}
+
 final class ImageSizeTests: XCTestCase {
     func testPNGAndJPEGDimensionsFromHeader() {
         XCTAssertEqual(ImageSize.dimensions(of: makeTestImage(width: 320, height: 200))?.width, 320)
@@ -95,10 +106,40 @@ final class ToolImageEngineTests: XCTestCase {
 
     func testNoVisionModelGetsTextInsteadOfImages() async throws {
         let client = ScriptedClient(turns: [.init(text: "", calls: [ToolCall(id: "c1", name: "screenshot", arguments: "{}")]), .init(text: "ok")])
-        let result = try await engine(client, vision: false).run(messages: [], userText: "look", sink: { _ in })
+        let shown = LockedList()
+        let result = try await engine(client, vision: false).run(messages: [], userText: "look", sink: { event in
+            if case .toolImages(let id, let images) = event { shown.add("\(id): \(images.count)") }
+        })
         XCTAssertNil(result.messages.first { $0.imageSource != nil })
+        XCTAssertEqual(shown.items, ["c1: 1"], "the user still sees what was captured")
         let tool = result.messages.first { $0.role == .tool }
         XCTAssertTrue(tool?.content?.contains("can't take images") ?? false)
+    }
+
+    func testTheUserIsShownTheCaptureAtItsOwnSizeAndTheModelTheSmallerCopy() async throws {
+        let client = ScriptedClient(turns: [.init(text: "", calls: [ToolCall(id: "c1", name: "screenshot", arguments: "{}")]), .init(text: "ok")])
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+        let engine = Engine.autoApproving(client: client, registry: ToolRegistry(tools: [FakeBigShotTool()]), systemPrompt: "system",
+                                          config: .init(maxIterations: 4, toolTimeout: 5, model: "m"), workspace: root,
+                                          policy: PermissionPolicy(preset: .fullAccess, workspaceRoot: root))
+        let shown = LockedList()
+        let result = try await engine.run(messages: [], userText: "look", sink: { event in
+            if case .toolImages(_, let images) = event {
+                for image in images { shown.add("\(ImageSize.dimensions(of: image.data)?.width ?? 0)") }
+            }
+        })
+        XCTAssertEqual(shown.items, ["640"])
+        let sent = result.messages.first { $0.imageSource != nil }?.attachments?.first
+        XCTAssertEqual(sent.flatMap { ImageSize.dimensions(of: $0.data)?.width }, 64)
+    }
+
+    func testAScreenshotIsNamedByItsWindowNotByTheQuestionAboutIt() {
+        func preview(_ arguments: String) -> String {
+            Engine.preview(of: ToolCall(id: "1", name: "screenshot", arguments: arguments))
+        }
+        XCTAssertEqual(preview(#"{"window":"MyGame","question":"Is it running?","description":"the title"}"#), "MyGame")
+        XCTAssertEqual(preview(#"{"area":"1,2,3,4","question":"What does it say?"}"#), "1,2,3,4")
+        XCTAssertEqual(preview("{}"), "screenshot")
     }
 
     func testFirstScreenshotAsksOnceThenHoldsForTheChat() async throws {
@@ -113,6 +154,8 @@ final class ToolImageEngineTests: XCTestCase {
         XCTAssertTrue(asked.items[0].contains("Screen access"))
         XCTAssertTrue(grants.has(.observe))
         XCTAssertFalse(grants.has(.control))
+        grants.revoke(.observe)
+        XCTAssertFalse(grants.has(.observe), "an approval lent for one run can be taken back")
     }
 
     func testDeclinedScreenAccessReturnsDenial() async throws {

@@ -298,6 +298,10 @@ public final class ChatArchive {
                 if let summary = row.text, !summary.isEmpty { out += "> \(summary.replacingOccurrences(of: "\n", with: " "))\n" }
             case "compaction": out += "\n---\n\n*Earlier messages were summarized:*\n\n\(row.text ?? "")\n\n---\n"
             case "notice", "error": out += "\n*\(row.text ?? "")*\n"
+            case "shots":
+                for picture in WorkShots(goal: row.text, stored: row.output)?.pictures ?? [] {
+                    out += "\n*Screenshot of the finished work: \(picture.path ?? picture.name)*\n"
+                }
             default: break
             }
         }

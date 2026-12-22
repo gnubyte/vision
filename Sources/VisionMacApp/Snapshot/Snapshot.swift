@@ -19,8 +19,9 @@ import VisionHarnessCore
 //
 //   --snapshot <folder>         where the PNGs go (or VISION_SNAPSHOT_DIR)
 //   --snapshot-scenes a,b       only these scenes (chat, code, code-agent, code-narrow, chat-new, prompt-history,
-//                               setup, settings-models, settings-general, code-focus, code-vscode, chat-steering,
-//                               composer-history, settings-themes, theme-picker)
+//                               setup, settings-models, settings-general, settings-turn-cap, code-focus, code-vscode, chat-steering,
+//                               composer-history, settings-themes, theme-picker, mode-hop, goal-screenshot,
+//                               goal-screenshot-large)
 //   --snapshot-theme <id>       draw every scene in this colour theme (an id from ThemeCatalog)
 //   --snapshot-live <profile>   run the chat for real first, on Amazon Bedrock with this AWS profile, and save what
 //                               happened as chat-transcript.json (the seeded chat is made from such a run)
@@ -42,6 +43,8 @@ enum Snapshot {
         case codeNarrow = "code-narrow"
         /// Settings ▸ General.
         case general = "settings-general"
+        /// Further down in it: how the agent answers, with the turn cap switched on.
+        case turnCap = "settings-turn-cap"
         /// Code mode as it opens by default: the conversation alone, the tree, editor and terminal a key away.
         case codeFocus = "code-focus"
         /// Code mode's VS Code layout: activity bar, explorer, tabbed editor, terminal panel, the agent on the
@@ -58,10 +61,15 @@ enum Snapshot {
         /// Agent mode, then Code mode, then the main chat opened from outside them (as the Active Agents list does):
         /// it opens in its own mode, at its last row.
         case modeHop = "mode-hop"
+        /// A finished goal's picture in the chat, and the offer to take one above the composer.
+        case goalShot = "goal-screenshot"
+        /// The same picture opened in its popup.
+        case goalShotLarge = "goal-screenshot-large"
     }
 
-    /// The rows the `chat-steering` scene added to the main chat, from this index on (taken away again after).
-    private static var steeringRowsFrom: Int?
+    /// The rows the `chat-steering` and `goal-screenshot` scenes added to the main chat, from this index on (taken
+    /// away again after).
+    private static var stagedRowsFrom: Int?
 
     /// The small window the `code-narrow` scene uses.
     static let narrowWindowSize = NSSize(width: 980, height: 640)
@@ -377,6 +385,13 @@ enum Snapshot {
             model.mode = .chat
             model.settingsTab = .general
             model.showSettings = true
+        case .turnCap:
+            model.mode = .chat
+            model.config.turnStepCap = AppConfig.suggestedTurnStepCap
+            model.settingsTab = .general
+            model.showSettings = true
+            await pause(1.0)
+            await scrollSettings(of: window, toFieldHolding: "\(AppConfig.suggestedTurnStepCap)")
         case .themes:
             model.mode = .chat
             model.settingsTab = .themes
@@ -435,13 +450,29 @@ enum Snapshot {
             await pause(0.5)
             // Two presses of ⌃↑: the chat's newest prompt, then the one before it.
             model.pendingHistorySteps = 2
+        case .goalShot, .goalShotLarge:
+            model.mode = .chat
+            model.config.planPanelOpen = false
+            showMainChat(chatID, model)
+            if let vm = model.transport.sessions.first(where: { $0.id == chatID }) {
+                stageGoalShot(vm, kept: model.transport.attachments)
+            }
+            guard scene == .goalShotLarge else { break }
+            await pause(1.5)
+            // A click on the picture, which sits this far above the window's lower edge at the end of the chat.
+            // Once it is there: on a busy machine it is read and decoded a while after the row shows.
+            for _ in 0..<8 where window.attachedSheet == nil {
+                click(NSPoint(x: 718, y: 376), in: window)
+                await pause(1.0)
+            }
+            note("goal-screenshot-large: the popup is \(window.attachedSheet.map { "\($0.frame.size)" } ?? "not open")")
         }
     }
 
     /// The main chat as if a turn were at work with two messages sent into it — one the agent has read (it changed
     /// course), one still waiting for its next step. Only the chat's rows and flags: no turn runs.
     private static func stageSteering(_ vm: SessionVM) {
-        steeringRowsFrom = vm.entries.count
+        stagedRowsFrom = vm.entries.count
         vm.running = true
         vm.acceptsSteering = true
         vm.appendSteer(id: "snapshot-steer-read", text: "Keep the old column order — only add the totals row at the bottom.")
@@ -451,14 +482,41 @@ enum Snapshot {
         vm.appendSteer(id: "snapshot-steer-waiting", text: "And mention the totals row in the README when you're done.")
     }
 
-    /// Take the `chat-steering` scene's rows and flags away again.
-    private static func unstageSteering(_ model: AppModel) {
+    /// A click in the window itself (the app's own event queue drops clicks while scenes are shown).
+    private static func click(_ point: NSPoint, in window: NSWindow) {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                 clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) else { continue }
+            window.sendEvent(event)
+        }
+    }
+
+    /// The main chat after a goal whose picture was taken, with the offer for the next one.
+    private static func stageGoalShot(_ vm: SessionVM, kept: AttachmentStore) {
+        stagedRowsFrom = vm.entries.count
+        let goal = "Show the monthly report as a web page"
+        vm.appendMessage(.user, "🎯 /goal \(goal)")
+        vm.appendMessage(.assistant, "`report.html` lists every category with its total, and `style.css` gives it a dark look. The tests pass.")
+        vm.note("✅ Goal complete after 1 round — elapsed 4m 12s.")
+        vm.appendMessage(.user, GoalScreenshot.prompt)
+        vm.appendMessage(.assistant, "The report page: five categories, each with its total for October.")
+        vm.appendShots(WorkShots(goal: goal, pictures: [
+            kept.reference(MessageAttachment(kind: .image, name: "report.png", data: samplePicture(scale: 5))),
+        ]))
+        vm.screenshotOffer = .init(goal: goal, reason: .files(["report.html", "style.css"]))
+    }
+
+    /// Take the rows and flags of the `chat-steering` and `goal-screenshot` scenes away again.
+    private static func unstageRows(_ model: AppModel) {
         let chatID = liveChatID ?? SnapshotSeed.mainChatID
-        guard let from = steeringRowsFrom, let vm = model.transport.sessions.first(where: { $0.id == chatID }) else { return }
+        guard let from = stagedRowsFrom, let vm = model.transport.sessions.first(where: { $0.id == chatID }) else { return }
         if from < vm.entries.count { vm.entries.removeSubrange(from...) }
         vm.running = false
         vm.acceptsSteering = false
-        steeringRowsFrom = nil
+        vm.screenshotOffer = nil
+        stagedRowsFrom = nil
     }
 
     /// A few prompts for the main chat's history (the seeded chat has none on record), one of them carrying a
@@ -490,13 +548,14 @@ enum Snapshot {
         return focus.id
     }
 
-    /// A small made-up picture: a table of rows on a card.
-    private static func samplePicture() -> Data {
+    /// A small made-up picture: a table of rows on a card. `scale`: pixels a point.
+    private static func samplePicture(scale: Int = 1) -> Data {
         let size = NSSize(width: 480, height: 300)
-        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height),
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width) * scale, pixelsHigh: Int(size.height) * scale,
                                          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-              let context = NSGraphicsContext(bitmapImageRep: rep) else { return Data() }
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return Data() }
+        rep.size = size
+        guard let context = NSGraphicsContext(bitmapImageRep: rep) else { return Data() }
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = context
         NSColor(calibratedRed: 0.11, green: 0.12, blue: 0.15, alpha: 1).setFill()
@@ -525,6 +584,9 @@ enum Snapshot {
         switch scene {
         case .setup: model.showWizard = false
         case .models, .general, .themes: model.showSettings = false
+        case .turnCap:
+            model.showSettings = false
+            model.config.turnStepCap = nil
         case .themePicker:
             model.showThemePicker = false
             model.previewThemeID = nil
@@ -543,7 +605,7 @@ enum Snapshot {
             setSidebarCollapsed(false, in: window)
         case .history: model.showPromptHistory = false
         case .chat: break
-        case .chatSteering: unstageSteering(model)
+        case .chatSteering, .goalShot, .goalShotLarge: unstageRows(model)
         case .composerHistory:
             // Back past the newest prompt: the box holds what it held before.
             model.pendingHistorySteps = -10
@@ -736,6 +798,34 @@ enum Snapshot {
             clip.scroll(to: NSPoint(x: 0, y: max(0, line.minY + textView.textContainerOrigin.y - line.height * 1.5)))
             textView.enclosingScrollView?.reflectScrolledClipView(clip)
         }
+    }
+
+    /// Bring the text field that holds `value` to the middle of the settings sheet. (Its form makes rows as they come
+    /// near the view, so it is gone through a page at a time.)
+    private static func scrollSettings(of window: NSWindow, toFieldHolding value: String) async {
+        guard let root = window.attachedSheet?.contentView else { note("settings: no sheet"); return }
+        func wanted() -> NSTextField? {
+            allViews(in: root).compactMap { $0 as? NSTextField }.first { $0.isEditable && $0.stringValue == value }
+        }
+        guard let scroller = allViews(in: root).compactMap({ $0 as? NSScrollView })
+            .max(by: { ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0) }),
+              let document = scroller.documentView else { note("settings: nothing to scroll"); return }
+        let clip = scroller.contentView
+        for _ in 0..<12 where wanted() == nil {
+            clip.scroll(to: NSPoint(x: 0, y: min(clip.bounds.minY + clip.bounds.height * 0.8,
+                                                 max(0, document.frame.height - clip.bounds.height))))
+            scroller.reflectScrolledClipView(clip)
+            await pause(0.2)
+        }
+        guard let field = wanted() else { note("settings: no field holding \(value)"); return }
+        let place = field.convert(field.bounds, to: document)
+        clip.scroll(to: NSPoint(x: 0, y: max(0, min(place.midY - clip.bounds.height / 2, document.frame.height - clip.bounds.height))))
+        scroller.reflectScrolledClipView(clip)
+        await pause(0.3)
+    }
+
+    private static func allViews(in root: NSView) -> [NSView] {
+        [root] + root.subviews.flatMap { allViews(in: $0) }
     }
 
     /// Fold the window's sidebar (the chat list) away, or bring it back.

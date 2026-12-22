@@ -42,6 +42,32 @@ struct EnlargedImage: Identifiable {
     var name: String = "Image"
 }
 
+/// The picture a chat shows large in a popup. The chat holds it, and presents the popup (`enlargesPictures`), not the
+/// row whose picture was clicked: the transcript makes rows as they come into view and lets them go again, and a row
+/// that is let go takes a popup of its own with it.
+@MainActor @Observable
+final class EnlargedPicture {
+    var item: EnlargedImage?
+}
+
+private struct EnlargesPictures: ViewModifier {
+    @State private var picture = EnlargedPicture()
+
+    func body(content: Content) -> some View {
+        @Bindable var picture = picture
+        content
+            .environment(picture)
+            .sheet(item: $picture.item) { item in
+                EnlargedImageSheet(item: item) { picture.item = nil }
+            }
+    }
+}
+
+extension View {
+    /// Pictures in this view open large in a popup over it: they set the `EnlargedPicture` it puts in the environment.
+    func enlargesPictures() -> some View { modifier(EnlargesPictures()) }
+}
+
 /// Copying a picture to the clipboard and saving it to a file — the right-click menu on every picture in the chat
 /// (a tool's screenshots, the pictures you sent) and the enlarged view's buttons.
 @MainActor
@@ -111,16 +137,64 @@ extension View {
     }
 }
 
-/// A picture at full size in a sheet, with Copy, Save… and Done.
+/// A picture at full size in a sheet, with Copy, Save… and Done. The sheet opens as large as the picture, as far as
+/// the screen has room for it.
 struct EnlargedImageSheet: View {
     let item: EnlargedImage
     let done: () -> Void
 
+    /// What the buttons, the spacing and the padding take beside the picture.
+    static let chrome = CGSize(width: 28, height: 70)
+    static let smallest = CGSize(width: 640, height: 420)
+    /// What it opens at for a small picture, which is then shown larger than it is.
+    static let usual = CGSize(width: 900, height: 640)
+
+    /// How the sheet opens for one picture.
+    struct Fit: Equatable {
+        var size: CGSize
+        /// A picture so tall that fitting it whole would leave a sliver (a full-length page): shown as wide as there
+        /// is room for, and scrolled. A phone's or a tablet's screen is tall too, but is looked at whole.
+        var scrolls: Bool
+    }
+
+    /// The sheet for a picture of `pixels`, on a screen with `screen` points to give: the picture's own size when
+    /// that fits (a pixel a point), as large as fits when it doesn't, and never smaller than `usual` if that fits.
+    static func fit(_ pixels: CGSize, on screen: CGSize) -> Fit {
+        let most = CGSize(width: max(smallest.width, screen.width * 0.9), height: max(smallest.height, screen.height * 0.85))
+        let room = CGSize(width: most.width - chrome.width, height: most.height - chrome.height)
+        let wide = min(1, room.width / max(1, pixels.width))
+        let tall = min(1, room.height / max(1, pixels.height))
+        // (The tallest phone screens are about 2.4 times as high as they are wide.)
+        let scrolls = tall < wide / 2 && pixels.height > pixels.width * 2.8
+        let scale = scrolls ? wide : min(wide, tall)
+        return Fit(size: CGSize(
+            width: max(min(usual.width, most.width), (pixels.width * scale + chrome.width).rounded()),
+            height: min(most.height, max(min(usual.height, most.height), (pixels.height * scale + chrome.height).rounded()))),
+                   scrolls: scrolls)
+    }
+
+    private var pixels: CGSize {
+        ImageSize.dimensions(of: item.data).map { CGSize(width: $0.width, height: $0.height) } ?? CGSize(width: 872, height: 570)
+    }
+
     var body: some View {
+        let pixels = self.pixels
+        let fit = Self.fit(pixels, on: (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame.size
+                           ?? CGSize(width: 1440, height: 860))
+        let fitted = fit.size
         VStack(spacing: 10) {
             if let image = NSImage(data: item.data) {
-                Image(nsImage: image).resizable().scaledToFit()
-                    .imageMenu(.data(item.data), name: item.name)
+                if fit.scrolls {
+                    ScrollView(.vertical) {
+                        Image(nsImage: image).resizable().scaledToFit()
+                            .frame(maxWidth: pixels.width)
+                            .imageMenu(.data(item.data), name: item.name)
+                            .frame(maxWidth: .infinity)
+                    }
+                } else {
+                    Image(nsImage: image).resizable().scaledToFit()
+                        .imageMenu(.data(item.data), name: item.name)
+                }
             }
             HStack {
                 Button("Copy") { ImageClipboard.copy(item.data) }
@@ -130,14 +204,15 @@ struct EnlargedImageSheet: View {
             }
         }
         .padding(14)
-        .frame(minWidth: 640, idealWidth: 900, maxWidth: 1400, minHeight: 420, idealHeight: 640, maxHeight: 1000)
+        // (A size of its own, not a range: given one, a sheet opens at the smallest it allows, whatever the ideal is.)
+        .frame(width: fitted.width, height: fitted.height)
     }
 }
 
 /// A row of screenshot thumbnails on a tool card.
 struct ToolImageStrip: View {
     let images: [Data]
-    @State private var enlarged: EnlargedImage?
+    @Environment(EnlargedPicture.self) private var enlarged: EnlargedPicture?
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -146,18 +221,15 @@ struct ToolImageStrip: View {
                     ToolFrameThumbnail(data: data)
                         .clipShape(RoundedRectangle(cornerRadius: Theme.corner))
                         .overlay(RoundedRectangle(cornerRadius: Theme.corner).strokeBorder(Theme.hairline))
-                        .onTapGesture { enlarged = EnlargedImage(data: data, name: "Frame \(index + 1)") }
+                        .onTapGesture { enlarged?.item = EnlargedImage(data: data, name: "Frame \(index + 1)") }
                         .imageMenu(.data(data), name: "Frame \(index + 1)") {
-                            enlarged = EnlargedImage(data: $0, name: "Frame \(index + 1)")
+                            enlarged?.item = EnlargedImage(data: $0, name: "Frame \(index + 1)")
                         }
                         .help("Frame \(index + 1) of \(images.count) — click to enlarge, right-click to copy or save")
                 }
             }
         }
         .padding(.top, 6)
-        .sheet(item: $enlarged) { item in
-            EnlargedImageSheet(item: item) { enlarged = nil }
-        }
     }
 }
 

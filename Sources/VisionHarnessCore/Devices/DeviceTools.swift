@@ -405,7 +405,8 @@ public struct DeviceScreenshotTool: ToolExecutor {
         text += ". Positions in it are what device_tap and device_swipe take. It is shown below; describe what you see before deciding the next step."
         let safeName = device.name.replacingOccurrences(of: " ", with: "-").replacingOccurrences(of: "/", with: "-")
         let picture = MessageAttachment(kind: .image, name: "device-\(safeName.prefix(40)).png", data: shot.png)
-        return ToolResult(output: text, images: [picture])
+        return ToolResult(output: text, images: [picture],
+                          originals: shot.original.map { [MessageAttachment(kind: .image, name: picture.name, data: $0)] } ?? [])
     }
 }
 

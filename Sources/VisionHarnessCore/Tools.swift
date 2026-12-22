@@ -54,6 +54,9 @@ public struct ToolContext: Sendable {
     /// The chat whose background processes (`process_start` and friends) this run sees and owns: the root chat's
     /// id, which subagents inherit. Nil = processes that belong to no chat.
     public let processOwner: String?
+    /// Where a tool that works for a long time (a subagent) notes the files it changes as it goes, for the engine to
+    /// read when it stops waiting for the call. Set for each call; nil = nobody asks.
+    var filesSoFar: FilesSoFar?
 
     public init(workspace: URL, policy: PermissionPolicy,
                 client: any LLMClient, registry: ToolRegistry, depth: Int = 0,
@@ -176,13 +179,22 @@ public struct ToolResult: Sendable {
     /// hands them to the model in a follow-up message: chat-completion tool
     /// messages are text-only, so images ride on an attached user message.
     public var images: [MessageAttachment]
+    /// The same pictures at the size they were captured, when `images` holds smaller copies made for the model
+    /// (one for one). Only the user is shown these.
+    public var originals: [MessageAttachment]
+    /// The call ran but what it ran didn't work (a command that exited with an error, or ran out of time), though its
+    /// output doesn't start with "Error:". The engine counts it as a failure when it looks for a run going in circles
+    /// (see `CircleWatch`); the tool card shows the call as it always did.
+    public var failed: Bool
 
     public init(output: String, files: [FileChange] = [], todos: [TodoItem]? = nil,
-                images: [MessageAttachment] = []) {
+                images: [MessageAttachment] = [], originals: [MessageAttachment] = [], failed: Bool = false) {
         self.output = output
         self.files = files
         self.todos = todos
         self.images = images
+        self.originals = originals
+        self.failed = failed
     }
 }
 

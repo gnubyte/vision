@@ -178,6 +178,29 @@ final class ChatMetaHostTests: XCTestCase {
         XCTAssertEqual(ChangedFilesPanel.totals(ChangedFilesPanel.rows(for: vm, scope: .whole)), "2 files · +2 −0")
     }
 
+    func testAFailedCallStillCountsWhatItReportsItself() {
+        // A subagent that was stopped half way: the call failed, and what it had written by then is there.
+        let vm = SessionVM(id: "s", title: "t", cwd: "/repo")
+        vm.appendMessage(.user, "go")
+        vm.startTool(id: "c1", name: "agent", preview: "look")
+        vm.noteFileChanges([FileChange(URL(fileURLWithPath: "/repo/a.txt"), .created)])
+        vm.finishTool(id: "c1", ok: false, summary: "Error", output: "Error: cancelled by user.")
+        let edits = vm.finishFileEdits(toolID: "c1", name: "agent", ok: false, output: "Error: cancelled by user.")
+        XCTAssertEqual(edits, [FileEdit(path: "/repo/a.txt", operation: .created)])
+        // Kept on its row, so it is still counted when the timeline is read back.
+        vm.rebuildFileEdits()
+        XCTAssertEqual(vm.fileEdits.map(\.edit), edits)
+    }
+
+    func testAChatWithoutAProjectResolvesPathsInTheFolderItIsGiven() {
+        let vm = SessionVM(id: "s", title: "t", cwd: nil)
+        vm.appendMessage(.user, "go")
+        vm.noteToolCalls([ToolCall(id: "c1", name: "run_shell_command", arguments: #"{"command":"touch a.txt"}"#)])
+        vm.startTool(id: "c1", name: "run_shell_command", preview: "touch a.txt")
+        let edits = vm.finishFileEdits(toolID: "c1", name: "run_shell_command", ok: true, output: "", base: "/scratch")
+        XCTAssertEqual(edits, [FileEdit(path: "/scratch/a.txt", operation: .created)])
+    }
+
     func testRebuildingFromALoadedTimelineKeepsPromptsApart() {
         let vm = SessionVM(id: "s", title: "t", cwd: "/repo")
         vm.appendMessage(.user, "one")

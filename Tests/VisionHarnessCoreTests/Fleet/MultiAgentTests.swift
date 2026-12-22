@@ -265,6 +265,39 @@ final class MultiAgentTests: XCTestCase {
         XCTAssertEqual(roster.all.map(\.status), [.stopped, .stopped])
     }
 
+    private func write(_ id: String, _ file: String) -> ToolCall {
+        ToolCall(id: id, name: "write_file", arguments: "{\"file_path\":\"\(file)\",\"content\":\"x\"}")
+    }
+
+    func testDelegateSaysWhatItsSubtasksChangedEachFileOnce() async {
+        let client = ScriptedClient(turns: [.init(calls: [write("1", "a.css")]), .init(text: "one"),
+                                            .init(calls: [write("2", "b.css"), write("3", "a.css")]), .init(text: "two")])
+        let soFar = FilesSoFar()
+        var ctx = context(client)
+        ctx.filesSoFar = soFar
+        let result = await DelegateTool().execute(args: #"{"tasks":[{"prompt":"1"},{"prompt":"2"}],"max_parallel":1}"#, in: ctx)
+        XCTAssertTrue(result.output.hasPrefix("Delegated 2 tasks: 2 finished"), result.output)
+        XCTAssertEqual(result.files.map(\.url.lastPathComponent), ["a.css", "b.css"])
+        XCTAssertEqual(result.files.map(\.kind), [.created, .created])
+        XCTAssertEqual(soFar.all, result.files, "noted as they were made, for a caller that stops waiting")
+    }
+
+    func testDelegateStoppedMidwayStillSaysWhatWasChanged() async throws {
+        let waiting = FleetWaitingTool()
+        let client = ScriptedClient(turns: [.init(calls: [write("1", "a.css")]),
+                                            .init(calls: [ToolCall(id: "2", name: FleetWaitingTool.name, arguments: "{}")])])
+        let ctx = context(client, registry: ToolRegistry(tools: [WriteFileTool(), waiting]))
+        let running = FleetPending {
+            await DelegateTool().execute(args: #"{"tasks":[{"prompt":"1"},{"prompt":"2"}],"max_parallel":1}"#, in: ctx)
+        }
+        let busy = await fleetEventually { waiting.started.value == 1 }
+        XCTAssertTrue(busy)
+        running.cancel()
+        let result = try await running.value()
+        XCTAssertEqual(result.output, "Error: cancelled by user.")
+        XCTAssertEqual(result.files.map(\.url.lastPathComponent), ["a.css"])
+    }
+
     func testRegistryOffersDelegateOnlyAtTheTopLevel() {
         XCTAssertTrue(ToolRegistry.standard(depth: 0).names.contains(DelegateTool.name))
         XCTAssertFalse(ToolRegistry.standard(depth: 1).names.contains(DelegateTool.name))
@@ -319,6 +352,32 @@ final class MultiAgentTests: XCTestCase {
         XCTAssertEqual(roster.all.count, 1)
         XCTAssertTrue(run.isBackground)
         XCTAssertEqual(run.server, "spark-2")
+    }
+
+    func testABackgroundAgentsChangesAreOnItsJobAlsoWhenItIsStopped() async {
+        let echo = ToolCall(id: "1", name: "echo", arguments: #"{"text":"x"}"#)
+        let pool = BackgroundAgents()
+        let launch: JSONString = #"{"description":"bg","prompt":"p","run_in_background":true}"#
+        let finishes = ScriptedClient(turns: [.init(calls: [echo]), .init(text: "done")])
+        let soFar = FilesSoFar()
+        var ctx = context(finishes, registry: ToolRegistry(tools: [EchoTool()]), background: pool)
+        ctx.filesSoFar = soFar
+        _ = await AgentTool().execute(args: launch, in: ctx)
+        let finished = await pool.wait("bg-1", timeout: 5)
+        XCTAssertEqual(finished?.status, .done)
+        XCTAssertEqual(finished?.files.map(\.url.lastPathComponent), ["out.txt"])
+        XCTAssertEqual(soFar.all, [], "not the call's, which had returned long before")
+
+        let waiting = FleetWaitingTool()
+        let waits = ScriptedClient(turns: [.init(calls: [echo]),
+                                           .init(calls: [ToolCall(id: "2", name: FleetWaitingTool.name, arguments: "{}")])])
+        _ = await AgentTool().execute(args: launch, in: context(waits, registry: ToolRegistry(tools: [EchoTool(), waiting]),
+                                                                background: pool))
+        let busy = await fleetEventually { waiting.started.value == 1 }
+        XCTAssertTrue(busy)
+        XCTAssertTrue(pool.stop("bg-2"))
+        XCTAssertEqual(pool.job("bg-2")?.status, .stopped)
+        XCTAssertEqual(pool.job("bg-2")?.files.map(\.url.lastPathComponent), ["out.txt"])
     }
 
     func testStoppingABackgroundAgentFreesItsServerAndMarksItStopped() async throws {
@@ -401,6 +460,7 @@ final class MultiAgentTests: XCTestCase {
         let first = try XCTUnwrap(healthy.requests.first?.messages.first { $0.role == .user }?.content)
         XCTAssertTrue(first.hasPrefix("[Note: an earlier attempt"), first)
         XCTAssertTrue(first.contains("add the migration"), first)
+        XCTAssertEqual(result.files.map(\.url.lastPathComponent), ["out.txt"], "changed before the server died, and still changed")
     }
 
     func testAFailoverAfterOnlyReadingDoesNotWarnTheNextAttempt() async throws {

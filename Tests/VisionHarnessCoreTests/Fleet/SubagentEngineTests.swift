@@ -296,6 +296,51 @@ final class SubagentEngineTests: XCTestCase {
         }
     }
 
+    /// Stops a run once the subagents it started (`busy` of them) have each written a page and are taking their time.
+    /// What it had announced by the end: the files of each `.filesChanged`, and the calls that were finished.
+    private func stopped(_ calls: [ToolCall], busy: Int) async throws -> (changed: [[String]], finished: [String]) {
+        let waiting = FleetWaitingTool()
+        let changed = FleetLog<[String]>()
+        let events = FleetEvents()
+        let sink = events.sink
+        let e = engine(FleetPageWritersClient(calls: calls), tools: [AgentTool(), DelegateTool(), WriteFileTool(), waiting],
+                       config: EngineConfig(model: "m"))
+        let running = FleetPending {
+            try await e.run(messages: [], userText: "go", sink: { event in
+                if case .filesChanged(let files) = event { changed.append(files.map(\.url.lastPathComponent).sorted()) }
+                sink(event)
+            })
+        }
+        let arrived = await fleetEventually(20) { waiting.started.value == busy }
+        XCTAssertTrue(arrived, "each subagent has written its page")
+        XCTAssertEqual(changed.all, [], "and no call has come back yet")
+        running.cancel()
+        do {
+            _ = try await running.value(within: 20)
+            XCTFail("expected the run to be cancelled")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        return (changed.all, events.all.filter { $0.hasPrefix("finished") })
+    }
+
+    func testWhatAStoppedSubagentHadChangedIsStillAnnounced() async throws {
+        func agent(_ id: String, _ page: String) -> ToolCall {
+            call(id, "agent", #"{"description":"write","prompt":"\#(page)"}"#)
+        }
+        let one = try await stopped([agent("a1", "one")], busy: 1)
+        XCTAssertEqual(one.changed, [["one.html"]])
+        XCTAssertEqual(one.finished, ["finished a1 (failed)"])
+
+        let sideBySide = try await stopped([agent("a1", "left"), agent("a2", "right")], busy: 2)
+        XCTAssertEqual(sideBySide.changed, [["left.html"], ["right.html"]])
+        XCTAssertEqual(sideBySide.finished, ["finished a1 (failed)", "finished a2 (failed)"])
+
+        let batch = try await stopped([call("d1", "delegate", #"{"tasks":[{"prompt":"top"},{"prompt":"bottom"}]}"#)], busy: 2)
+        XCTAssertEqual(batch.changed, [["bottom.html", "top.html"]])
+        XCTAssertEqual(batch.finished, ["finished d1 (failed)"])
+    }
+
     // MARK: - The tool turn as the engine now runs it
 
     func testAnApprovedWriteOutsideTheWorkspaceStillRunsAndADeclinedOneDoesNot() async throws {
@@ -375,6 +420,32 @@ struct FleetRecordingTool: ToolExecutor {
         seen.append(args.raw)
         return ToolResult(output: "recorded")
     }
+}
+
+/// The chat makes `calls`. Each subagent they start writes a page named after its prompt, then calls a tool that runs
+/// until it is stopped.
+private final class FleetPageWritersClient: LLMClient, @unchecked Sendable {
+    private let calls: [ToolCall]
+
+    init(calls: [ToolCall]) { self.calls = calls }
+
+    func stream(_ request: LLMRequest) -> AsyncThrowingStream<LLMStreamEvent, Error> {
+        let next: [ToolCall]
+        if !request.systemPrompt.hasPrefix("You are a focused subagent") {
+            next = calls
+        } else if request.messages.contains(where: { $0.role == .tool }) {
+            next = [ToolCall(id: "2", name: FleetWaitingTool.name, arguments: "{}")]
+        } else {
+            let page = request.messages.first { $0.role == .user }?.content ?? ""
+            next = [ToolCall(id: "1", name: "write_file", arguments: "{\"file_path\":\"\(page).html\",\"content\":\"x\"}")]
+        }
+        return AsyncThrowingStream { continuation in
+            continuation.yield(.done(calls: next, finish: "stop", usage: nil))
+            continuation.finish()
+        }
+    }
+
+    func listModels() async throws -> [String] { [] }
 }
 
 /// Answers its first request as scripted; every later one waits for the task to be cancelled.

@@ -187,6 +187,11 @@ public final class ComputerGrants: @unchecked Sendable {
         lock.lock(); granted.insert(access); lock.unlock()
     }
 
+    /// Take back one approval (one that was lent for a single run).
+    public func revoke(_ access: ComputerAccess) {
+        lock.lock(); granted.remove(access); lock.unlock()
+    }
+
     public func revokeAll() {
         lock.lock(); granted.removeAll(); lock.unlock()
     }

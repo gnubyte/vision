@@ -11,8 +11,10 @@ import Foundation
 // an automatic follow-up asking for the call (or, if the work really is done, the result) instead of ending the run.
 // It is deliberately narrow: only the reply's closing words count, a question to the user or anything that hands the
 // turn back ("let me know", "if you'd like", "once you…") never does, and the engine asks at most `maxInARow` times in
-// a row and `maxPerRun` times per run. Nothing runs on the model's behalf: the follow-up only hands the turn back to
-// it, and any call it then makes goes through the usual permission checks. (Qwen's live harness, a voice assistant,
+// a row (`maxCutOffInARow` for an answer that is only long). There is no total for a run: a tool call starts the count
+// again, since each stop it was asked past led to more work. When the count is used up the run ends and says what it
+// stopped short of (`RunResult.unfinished`). Nothing runs on the model's behalf: the follow-up only hands the turn back
+// to it, and any call it then makes goes through the usual permission checks. (Qwen's live harness, a voice assistant,
 // declines to repair spoken promises at all — there a promise is not the user's authorization. Here the user has
 // already given the task.)
 
@@ -25,12 +27,19 @@ public enum FollowThrough {
         case unreadableToolCall
         /// It ran into the output-token limit.
         case cutOff
+        /// Nothing came back in the middle of the work, however often the model was asked. (Never found by `gap`: only
+        /// the engine knows that there was work.)
+        case silent
     }
 
-    /// Follow-ups in a row (no tool call in between) before the run is allowed to end anyway.
+    /// Follow-ups in a row (no tool call in between) before the run is allowed to end anyway. A blank reply in the
+    /// middle of the work is asked again as often.
     public static let maxInARow = 2
-    /// Follow-ups in one run.
-    public static let maxPerRun = 6
+    /// The same for a reply that ran into the output limit with something written: each one adds to the answer, so a
+    /// long one on a server with a small limit is let through — but not for ever, or a model that only repeats itself
+    /// would never stop. (One cut off before it wrote anything has `maxInARow`.)
+    public static let maxCutOffInARow = 10
+
     /// Tags the automatic message (`LLMMessage.imageSource`), so it is never taken for the user's own words.
     public static let source = "follow-through"
 
@@ -38,12 +47,18 @@ public enum FollowThrough {
     /// step counts only once the model has been working with tools in this run, or when the reply ends on a colon
     /// (a call that never came) — a conversational "I'll write that up" in a plain chat is left alone.
     public static func gap(in reply: String, finishReason: String?, workedWithTools: Bool) -> Gap? {
-        if let finishReason, ["length", "max_tokens"].contains(finishReason.lowercased()) { return .cutOff }
+        if hitOutputLimit(finishReason) { return .cutOff }
         if hasToolCallMarkup(reply) { return .unreadableToolCall }
         guard let sentence = announcement(in: reply) else { return nil }
         if workedWithTools { return .announced(sentence) }
         let closing = closingLine(of: reply) ?? ""
         return closing.hasSuffix(":") ? .announced(sentence) : nil
+    }
+
+    /// Whether a reply ended because it used up its output tokens.
+    static func hitOutputLimit(_ finishReason: String?) -> Bool {
+        guard let finishReason else { return false }
+        return ["length", "max_tokens"].contains(finishReason.lowercased())
     }
 
     /// The automatic message for a gap.
@@ -55,6 +70,8 @@ public enum FollowThrough {
             return "[Automatic message, not from the user: your last reply has a tool call written as text that could not be read, so nothing ran. Make the call again with the tool-calling format, arguments as one valid JSON object.]"
         case .cutOff:
             return "[Automatic message, not from the user: your last reply was cut off by the output-token limit. Carry on from where it stopped without repeating what you already wrote. If you were writing a tool call, send a smaller one (a big file in several parts). If you were repeating yourself, stop and take another approach.]"
+        case .silent:
+            return "[Automatic message, not from the user: your last reply was empty. If the work is done, say in a sentence or two what you did and what the result is. If it isn't, carry on with the next step.]"
         }
     }
 

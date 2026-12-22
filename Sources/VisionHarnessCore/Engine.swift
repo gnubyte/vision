@@ -14,7 +14,8 @@ public enum EngineEvent: Sendable {
     /// A tool call finished. `summary` is a one-line headline; `output` is the
     /// full (already length-capped) result the UI reveals on demand.
     case toolFinished(id: String, name: String, ok: Bool, summary: String, output: String)
-    /// Images a tool produced (screenshots, frames); the UI shows them on the tool card.
+    /// Images a tool produced (screenshots, frames); the UI shows them on the tool card. At the size they were
+    /// captured when the tool kept that (`ToolResult.originals`): the model's copies are smaller.
     case toolImages(id: String, images: [MessageAttachment])
     /// Files a tool created, modified, or deleted — the editor reloads on these.
     case filesChanged([FileChange])
@@ -61,18 +62,25 @@ public struct RunResult: Sendable {
     /// when the model wrote its conclusion alongside a last tool call and then
     /// ended with an empty message, this still carries the conclusion.
     public let lastReplyText: String
-    /// True when the run was ended for going in circles (the same call with the
-    /// same result, over and over) rather than for finishing. A subagent whose
-    /// run stalled reports it as a failure. (Nothing in this engine sets it
-    /// yet: the repeat detector is a separate piece of the engine.)
+    /// True when the run was ended for going in circles (the same calls giving
+    /// the same result, over and over, see `CircleWatch`) rather than for
+    /// finishing. A subagent whose run stalled reports it as a failure.
     public let stalled: Bool
+    /// What the last reply stopped short of, when the run ended there anyway: the model had been asked to follow
+    /// through as often as it may be in a row (see `FollowThrough`). Nil when the reply reads as a finished one.
+    public let unfinished: FollowThrough.Gap?
+    /// Which calls had only been repeating themselves when the run used up its steps: hand it to the run that carries
+    /// on with the same work (`Engine.run(circles:)`), so a circle longer than one run is still noticed. Nil unless
+    /// `hitIterationLimit`.
+    public let circles: CircleWatch?
     /// Tokens, decode speed and timing over the run's model calls, for the reply's footer. Nil when no call
     /// finished.
     public let generation: GenerationStats?
 
     public init(messages: [LLMMessage], usage: LLMUsage?, deniedCount: Int,
                 finalText: String, lastPromptTokens: Int? = nil, hitIterationLimit: Bool = false,
-                lastReplyText: String? = nil, stalled: Bool = false, generation: GenerationStats? = nil) {
+                lastReplyText: String? = nil, stalled: Bool = false, generation: GenerationStats? = nil,
+                unfinished: FollowThrough.Gap? = nil, circles: CircleWatch? = nil) {
         self.messages = messages
         self.usage = usage
         self.deniedCount = deniedCount
@@ -82,6 +90,8 @@ public struct RunResult: Sendable {
         self.lastReplyText = lastReplyText ?? finalText
         self.stalled = stalled
         self.generation = generation
+        self.unfinished = unfinished
+        self.circles = circles
     }
 }
 
@@ -141,7 +151,9 @@ public final class RunProgress: @unchecked Sendable {
 
 
 public struct EngineConfig: Sendable {
-    public var maxIterations: Int
+    /// The most steps (model calls) one run may take. Nil: no cap — the run goes on until the model is done, the
+    /// user stops it, or an error ends it.
+    public var maxIterations: Int?
     public var toolTimeout: TimeInterval
     public var model: String
     public var temperature: Double?
@@ -151,7 +163,7 @@ public struct EngineConfig: Sendable {
     /// Nil disables in-run compaction.
     public var contextWindow: Int?
     /// The most times one run may compact, as a runaway guard (0 = never). Nil = automatic: a run keeps compacting
-    /// for as long as compacting works (see `CompactionBudget`), up to a fifth of its step budget.
+    /// for as long as compacting works (see `CompactionBudget`), up to a fifth of its step budget when it has one.
     public var maxCompactions: Int?
     /// Thinking level sent with every model call; nil = the provider default.
     public var thinking: ThinkingLevel?
@@ -159,8 +171,8 @@ public struct EngineConfig: Sendable {
     /// older ones are replaced by a short note so a long debugging session
     /// doesn't fill the window with stale pictures.
     public var maxToolImageMessages: Int
-    /// False when the model can't take images: tool images are dropped and the
-    /// tool result says so, so the agent falls back to text (logs, ui_tree).
+    /// False when the model can't take images: tool images go to the user only,
+    /// and the tool result says so, so the agent falls back to text (logs, ui_tree).
     public var visionEnabled: Bool
     /// How model calls that fail transiently (timeouts, server down, overloaded)
     /// are retried. Standard: indefinitely, with backoff, until cancelled.
@@ -187,7 +199,7 @@ public struct EngineConfig: Sendable {
     /// The server said how many pictures it really takes: the host remembers it for the route.
     public var onImageLimit: (@Sendable (Int) -> Void)?
 
-    public init(maxIterations: Int = 30, toolTimeout: TimeInterval = 300,
+    public init(maxIterations: Int? = 30, toolTimeout: TimeInterval = 300,
                 model: String, temperature: Double? = nil, maxOutputTokens: Int? = nil,
                 contextWindow: Int? = nil, maxCompactions: Int? = nil,
                 thinking: ThinkingLevel? = nil,
@@ -318,11 +330,13 @@ public struct Engine: Sendable {
     /// Drive one user turn to completion, executing tool calls along the way.
     /// Emits events to `sink` as they happen. `progress`, when given, tracks
     /// the transcript as it grows so a caller whose run throws can keep the
-    /// work already done (see `RunProgress.salvaged`).
+    /// work already done (see `RunProgress.salvaged`). `circles` is what an
+    /// earlier part of the same work had already repeated (`RunResult.circles`).
     @discardableResult
     public func run(messages input: [LLMMessage],
                     userText: String,
                     userAttachments: [MessageAttachment] = [],
+                    circles earlierCircles: CircleWatch? = nil,
                     progress: RunProgress? = nil,
                     sink: @escaping @Sendable (EngineEvent) -> Void) async throws -> RunResult {
         var messages = input
@@ -352,21 +366,21 @@ public struct Engine: Sendable {
         var lastPromptTokens: Int? = nil
         // How many more times this run may compact (see `CompactionBudget`).
         var compactions = CompactionBudget(ceiling: config.maxCompactions ?? CompactionBudget.ceiling(steps: config.maxIterations))
-        // The same failing call made again and again (the same edit that doesn't match, the same command that
-        // fails): after the third identical failure in a row the result says so, which is usually what it takes
-        // for a model to change course instead of spending the whole step budget.
-        var repeatedFailure = ""
-        var repeatedFailures = 0
+        // The same call made again and again with the same result (the same edit that doesn't match, the same
+        // command that fails, the same file read once more): from the third time the result says so, which is
+        // usually what it takes for a model to change course. One that never does is stopped (see `CircleWatch`).
+        var circles = earlierCircles ?? CircleWatch()
         // A model that has been working with tools and then sends back nothing at all (reasoning only, or a tool
         // call so malformed it didn't parse) hasn't finished: it is asked once or twice to carry on or to say
         // what it did, instead of the run ending as if a blank were the answer.
         var ranTools = false
-        var emptyReplies = 0
+        var emptyRepliesInARow = 0
         // A reply that stops short — it says what it will do next and calls nothing, writes its tool call as text
         // that didn't parse, or runs into the output limit — is asked to follow through rather than ending the run
-        // (see `FollowThrough`), a bounded number of times.
-        var followUps = 0
+        // (see `FollowThrough`), a bounded number of times in a row. A tool call starts these counts again: there is
+        // no total, which would end a long run over stops that each led to more work.
         var followUpsInARow = 0
+        var cutOffsInARow = 0
         // How far the rough size estimate (characters / 4) is under what the server counts. Code and JSON run
         // nearer three characters a token, and the tool list isn't in the estimate at all: every reply's real
         // prompt size corrects it, so compaction starts before the window is full rather than after.
@@ -382,6 +396,19 @@ public struct Engine: Sendable {
         // The transcript's size by the same (corrected) estimate that sets compaction off.
         func estimatedUse() -> Int {
             Int(Double(TokenEstimate.request(systemPrompt: systemPrompt, messages: messages)) * estimateScale)
+        }
+        // Gives the model the reports of the background agents that have finished. One that failed is a failure like any
+        // other call's: a model that starts it again each time is going in circles.
+        func handOverReports() -> [BackgroundAgents.Job] {
+            let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents)
+            guard !reports.isEmpty else { return [] }
+            progress?.noteReports(reports)
+            progress?.update(messages)
+            for job in reports where job.status == .failed {
+                circles.note(ToolCall(id: job.id, name: AgentTool.name, arguments: job.description),
+                             output: job.report ?? "", failed: true)
+            }
+            return reports
         }
         // Whether a compaction made room: the transcript is back under the trigger, or it fits the window and
         // the compaction freed a tenth of it. The second matters on a small window whose system prompt and tool
@@ -418,13 +445,14 @@ public struct Engine: Sendable {
             guard !taken.isEmpty else { return }
             messages.append(steeringMessage(for: taken))
             // A new instruction is progress: the same call failing before it is not "again" after it.
-            repeatedFailure = ""
-            repeatedFailures = 0
+            circles.startOver()
             progress?.update(messages)
             sink(.steered(taken))
         }
 
-        for iteration in 0..<config.maxIterations {
+        // Without a cap the run ends when the model is done (or is stopped, or fails), however many steps that takes.
+        let stepLimit = config.maxIterations ?? Int.max
+        for iteration in 0..<stepLimit {
             if Task.isCancelled { throw CancellationError() }
             deliverSteering()
 
@@ -586,19 +614,21 @@ public struct Engine: Sendable {
             if let u = turnUsage { lastPromptTokens = u.promptTokens }
             estimateScale = Self.estimateScale(estimated: estimatedAtCall, counted: turnUsage?.promptTokens, current: estimateScale)
             finalText = text
-            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lastReplyText = text }
+            let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !blank { lastReplyText = text }
+            // A goal's verdict is already in: the blank after it is the end. Asking about it would only put another
+            // reply over the verdict and send the goal round again.
+            let concluded = blank && calls.isEmpty && GoalProtocol.status(of: lastReplyText) != .working
+            // Nothing came back in the middle of the work. (One that ran into the output limit before it wrote a word
+            // is told that instead, below.)
+            let wentSilent = calls.isEmpty && blank && ranTools && !concluded
+                && !FollowThrough.hitOutputLimit(finishReason) && Self.wasMidWork(messages)
 
-            // Nothing came back, in the middle of the work, and the model has said nothing all run — or the last
-            // thing it said was what it would do next: ask again (the blank itself is left out of the transcript —
-            // some servers refuse an empty assistant turn).
-            if calls.isEmpty, ranTools, emptyReplies < 2,
-               lastReplyText.isEmpty || FollowThrough.announcement(in: lastReplyText) != nil,
-               text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                emptyReplies += 1
-                messages.append(LLMMessage(
-                    role: .user,
-                    content: "[Automatic message, not from the user: your last reply was empty. If the work is done, say in a sentence or two what you did and what the result is. If it isn't, carry on with the next step.]",
-                    imageSource: "empty reply"))
+            // Ask again (the blank itself is left out of the transcript — some servers refuse an empty assistant turn).
+            if wentSilent, emptyRepliesInARow < FollowThrough.maxInARow {
+                emptyRepliesInARow += 1
+                messages.append(LLMMessage(role: .user, content: FollowThrough.nudge(for: .silent),
+                                           imageSource: "empty reply"))
                 progress?.update(messages)
                 continue
             }
@@ -622,16 +652,18 @@ public struct Engine: Sendable {
 
             if calls.isEmpty {
                 // Stopped short of what it said it would do (or cut off, or a call that didn't parse): one more
-                // turn, asking for the call — or, if the work really is done, the result.
-                if followUpsInARow < FollowThrough.maxInARow, followUps < FollowThrough.maxPerRun,
-                   let gap = FollowThrough.gap(in: text, finishReason: finishReason, workedWithTools: ranTools) {
-                    followUps += 1
-                    followUpsInARow += 1
+                // turn, asking for the call — or, if the work really is done, the result. An answer that is only
+                // longer than one reply may be is let through more often than one that gets nowhere.
+                let gap: FollowThrough.Gap? = concluded
+                    ? nil : FollowThrough.gap(in: text, finishReason: finishReason, workedWithTools: ranTools)
+                let longAnswer = gap == .cutOff && !blank
+                let asksLeft = longAnswer ? FollowThrough.maxCutOffInARow - cutOffsInARow
+                                          : FollowThrough.maxInARow - followUpsInARow
+                if let gap, asksLeft > 0 {
+                    if longAnswer { cutOffsInARow += 1 } else { followUpsInARow += 1 }
                     // A blank turn (the limit hit while it was still thinking) is left out, as above; then the
                     // note joins a trailing user message rather than stacking a second one after it.
-                    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, messages.last?.role == .assistant {
-                        messages.removeLast()
-                    }
+                    if blank, messages.last?.role == .assistant { messages.removeLast() }
                     let note = FollowThrough.nudge(for: gap)
                     if let last = messages.indices.last, messages[last].role == .user {
                         messages[last].content = (messages[last].content ?? "") + "\n\n" + note
@@ -643,16 +675,36 @@ public struct Engine: Sendable {
                 }
                 // The user wrote while this answer streamed: answer that too before the run ends. (Not on the last
                 // step the budget allows: the message then waits for the caller, who sends it as the next turn.)
-                if steering?.hasWaiting == true, iteration + 1 < config.maxIterations { continue }
+                if steering?.hasWaiting == true, iteration + 1 < stepLimit { continue }
+                // A background agent finished while this reply was being written: its report goes to the model now,
+                // or nothing would wake the chat again. (Not on the last step the budget allows either: taking a
+                // report marks it as seen, and no reply would follow. Nor over a goal's verdict: the reply to the
+                // report would take its place and send the goal round again. The report waits for what comes next.)
+                if iteration + 1 < stepLimit, backgroundAgents?.hasUnreported == true,
+                   GoalProtocol.status(of: lastReplyText) == .working {
+                    if blank, messages.last?.role == .assistant { messages.removeLast() }
+                    if !handOverReports().isEmpty { continue }
+                }
+                let unfinished: FollowThrough.Gap? = wentSilent ? .silent : gap
+                // The chat can go on from here: some servers refuse an empty assistant turn (see above), and some two
+                // user messages in a row, so a turn that says as much stays.
+                if blank, unfinished != nil, let last = messages.indices.last, messages[last].role == .assistant {
+                    messages[last].content = "(No reply.)"
+                }
                 sink(.finished(usage: usage))
                 return RunResult(messages: messages, usage: usage, deniedCount: denied,
                                  finalText: finalText, lastPromptTokens: lastPromptTokens,
-                                 lastReplyText: lastReplyText, generation: meter.stats())
+                                 lastReplyText: lastReplyText, generation: meter.stats(),
+                                 unfinished: unfinished)
             }
 
             // -- Tool turns --
             ranTools = true
             followUpsInARow = 0
+            cutOffsInARow = 0
+            emptyRepliesInARow = 0
+            // (On a small window, one result may take only its share, and a step's results share too.)
+            let resultBudget = Self.toolResultBudget(contextWindow: config.contextWindow, calls: calls.count)
             var toolImages: [(tool: String, images: [MessageAttachment])] = []
 
             // Everything that happens once a call has a result: todos, redaction, images, file
@@ -667,32 +719,44 @@ public struct Engine: Sendable {
                 let secrets = vault?.valuesForRedaction() ?? []
                 var resultOutput = secrets.isEmpty ? result.output : VaultPlaceholders.redact(result.output, values: secrets)
                 if !result.images.isEmpty {
+                    // The user sees what was captured even when the model can't.
+                    sink(.toolImages(id: call.id, images: result.originals.isEmpty ? result.images : result.originals))
                     if config.visionEnabled {
                         toolImages.append((call.name, result.images))
-                        sink(.toolImages(id: call.id, images: result.images))
                     } else {
-                        resultOutput += "\n(\(result.images.count) image(s) not shown: the selected model can't take images. Use text tools — ui_tree, process_read, logs — instead.)"
+                        // (A subagent's captures reach nobody: only the chat's own are on its cards.)
+                        let whose = config.depth == 0 ? "shown to the user but not to you" : "captured but not shown to you"
+                        resultOutput += "\n(\(result.images.count) image(s) \(whose): the selected model can't take images. Use text tools — ui_tree, process_read, logs — to check them yourself.)"
                     }
                 }
                 if !result.files.isEmpty {
                     sink(.filesChanged(result.files))
                 }
-                if resultOutput.hasPrefix("Error:") {
-                    let signature = call.name + "\u{0}" + call.arguments.raw + "\u{0}" + resultOutput
-                    repeatedFailures = signature == repeatedFailure ? repeatedFailures + 1 : 1
-                    repeatedFailure = signature
-                    if repeatedFailures >= 3 {
-                        resultOutput += "\n\n[This exact call has now failed \(repeatedFailures) times in a row with the same error. Making it again will not help: change the approach (re-read the file, use different arguments or another tool), or tell the user what is in the way.]"
-                    }
-                } else {
-                    repeatedFailure = ""
-                    repeatedFailures = 0
+                let failed = result.failed || resultOutput.hasPrefix("Error:")
+                switch call.name {
+                case AgentTool.name:
+                    // (The same subagent started once more is nothing new, though it has another number…)
+                    circles.note(call, output: resultOutput.filter { !$0.isNumber }, failed: failed)
+                case AgentStatusTool.name:
+                    // (…and neither is asking after it.)
+                    circles.note(ToolCall(id: call.id, name: call.name, arguments: call.arguments.raw.filter { !$0.isNumber }),
+                                 output: resultOutput.filter { !$0.isNumber }, failed: failed)
+                default:
+                    circles.note(call, output: resultOutput, failed: failed)
+                }
+                // (Not about agent_status: several agents that failed alike look the same without their numbers.)
+                if circles.sameFailureInARow >= 3, call.name != AgentStatusTool.name {
+                    // (A command run again until something is up fails the same way each time, too.)
+                    let waiting = call.name == RunShellCommandTool.name
+                        ? " If it is waiting for something, use one command that loops until it's ready, or process_start and process_read."
+                        : ""
+                    resultOutput += "\n\n[This exact call has now failed \(circles.sameFailureInARow) times in a row with the same error. Making it again will not help: change the approach (re-read the file, use different arguments or another tool), or tell the user what is in the way.\(waiting)]"
+                } else if circles.sameResultTimes >= 3 {
+                    resultOutput += "\n\n[This exact call has returned the same result \(circles.sameResultTimes) times with nothing changed in between. Use what you have, or do something else.]"
                 }
                 // The start and the end, with the gap marked — never the end alone, which dropped the top of a
                 // file or the first search hits without saying so.
-                // On a small window, one result may take only its share (see `toolResultBudget`).
-                let budget = Self.toolResultBudget(contextWindow: config.contextWindow)
-                let truncated = OutputBudget.middleOut(resultOutput, head: budget.head, tail: budget.tail)
+                let truncated = OutputBudget.middleOut(resultOutput, head: resultBudget.head, tail: resultBudget.tail)
                 messages.append(.toolResult(id: call.id, name: call.name, output: truncated))
                 progress?.update(messages)
                 sink(.toolFinished(id: call.id, name: call.name,
@@ -719,8 +783,9 @@ public struct Engine: Sendable {
                     for await (index, result) in group { ordered[index] = result }
                     return ordered.map { $0 ?? ToolResult(output: "Error: tool produced no result.") }
                 }
-                if Task.isCancelled { throw CancellationError() }
+                // (Also when the user pressed Stop: what the subagents had changed by then stays changed.)
                 for (call, result) in zip(calls, results) { record(call, result) }
+                if Task.isCancelled { throw CancellationError() }
             }
 
             for call in calls where !sideBySide {
@@ -733,6 +798,7 @@ public struct Engine: Sendable {
                 // oversized call again; say what happened instead, and run nothing.
                 if finishReason == "length", call.id == calls.last?.id, Self.argumentsWereCutOff(call.arguments.raw) {
                     let msg = "Error: this tool call was cut off by the output-token limit before its arguments were complete, so nothing ran. Send a smaller call: write a large file in several parts, or use edit to change a file instead of rewriting it."
+                    circles.note(call, output: msg, failed: true)
                     messages.append(.toolResult(id: call.id, name: call.name, output: msg))
                     progress?.update(messages)
                     sink(.toolFinished(id: call.id, name: call.name, ok: false,
@@ -755,6 +821,7 @@ public struct Engine: Sendable {
                 if !ok {
                     denied += 1
                     let msg = "Permission denied: \(denyReason). Do not retry the same action; tell the user what you wanted to do and why, and stop."
+                    circles.note(call, output: msg, failed: true)
                     messages.append(.toolResult(id: call.id, name: call.name, output: msg))
                     progress?.update(messages)
                     sink(.toolFinished(id: call.id, name: call.name, ok: false,
@@ -772,6 +839,7 @@ public struct Engine: Sendable {
                     arguments = JSONString(raw)
                 case .refused(let msg):
                     if Task.isCancelled { throw CancellationError() }
+                    circles.note(call, output: msg, failed: true)
                     messages.append(.toolResult(id: call.id, name: call.name, output: msg))
                     progress?.update(messages)
                     sink(.toolFinished(id: call.id, name: call.name, ok: false,
@@ -796,10 +864,15 @@ public struct Engine: Sendable {
                     imageSource: names))
                 progress?.update(messages)
             }
-            let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents)
-            if !reports.isEmpty {
-                progress?.noteReports(reports)
-                progress?.update(messages)
+            let reports = handOverReports()
+            // The same results over and over with nothing new in between: with no step cap, this is what ends a run
+            // that will never finish. (Not over something the user or a background agent has just said, unless that is
+            // only that it failed.)
+            if circles.isStuck, reports.allSatisfy({ $0.status == .failed }), steering?.hasWaiting != true {
+                sink(.finished(usage: usage))
+                return RunResult(messages: messages, usage: usage, deniedCount: denied,
+                                 finalText: finalText, lastPromptTokens: lastPromptTokens,
+                                 lastReplyText: lastReplyText, stalled: true, generation: meter.stats())
             }
         }
 
@@ -813,7 +886,8 @@ public struct Engine: Sendable {
         sink(.finished(usage: usage))
         return RunResult(messages: messages, usage: usage, deniedCount: denied,
                          finalText: finalText, lastPromptTokens: lastPromptTokens,
-                         hitIterationLimit: true, lastReplyText: lastReplyText, generation: meter.stats())
+                         hitIterationLimit: true, lastReplyText: lastReplyText, generation: meter.stats(),
+                         circles: circles)
     }
 
     /// One user message for the steering messages taken at a step: their words wrapped (see `SteeringInbox.wrap`),
@@ -984,6 +1058,14 @@ public struct Engine: Sendable {
 
     // MARK: - Helpers
 
+    /// Whether the model was still working when it last wrote something: its last message said nothing beside its
+    /// calls, or said what it would do next. Only that message counts. What it said earlier in the run is no answer
+    /// ("Found it, fixing that now" and then ten silent steps), and a conclusion written beside the last call is one.
+    static func wasMidWork(_ messages: [LLMMessage]) -> Bool {
+        let last = messages.last(where: { $0.role == .assistant })?.content ?? ""
+        return last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || FollowThrough.announcement(in: last) != nil
+    }
+
     /// Replace all but the newest `keep` tool-image messages with a short
     /// note. Images the user attached themselves are never touched.
     public static func pruneToolImages(_ messages: inout [LLMMessage], keep: Int) {
@@ -1081,10 +1163,16 @@ public struct Engine: Sendable {
     /// The characters one tool result may keep (the start and the end, the middle cut): 40K, or about 12% of a
     /// small window (at roughly four characters a token), so on a 32K route a single big result can't take a third
     /// of the window and force a compaction every couple of steps. Never under 6K, which a useful result needs.
-    static func toolResultBudget(contextWindow: Int?) -> (head: Int, tail: Int) {
+    ///
+    /// The results of one step (`calls` of them) stay together through a compaction, so together they must fit too:
+    /// they share 40% of the window, never under 2K each.
+    static func toolResultBudget(contextWindow: Int?, calls: Int = 1) -> (head: Int, tail: Int) {
         var total = 40_000
         if let window = contextWindow, window > 0 {
             total = min(total, max(6_000, Int(Double(window) * 4 * 0.12)))
+            if calls > 1 {
+                total = min(total, max(2_000, Int(Double(window) * 4 * 0.4) / calls))
+            }
         }
         let head = total * 13 / 20
         return (head, total - head)
@@ -1103,9 +1191,16 @@ public struct Engine: Sendable {
                                     args: JSONString,
                                     context: ToolContext,
                                     timeout: TimeInterval) async -> ToolResult {
-        await ToolWatchdog.run(timeout: timeout) {
-            await executor.execute(args: args, in: context)
+        // A call that is given up on doesn't return its files any more, but it has left them here.
+        let changed = FilesSoFar()
+        var context = context
+        context.filesSoFar = changed
+        let watched = context
+        var result = await ToolWatchdog.run(timeout: timeout) {
+            await executor.execute(args: args, in: watched)
         }
+        if result.files.isEmpty { result.files = changed.all }
+        return result
     }
 
     public static func preview(of call: ToolCall) -> String {
@@ -1114,9 +1209,16 @@ public struct Engine: Sendable {
         case "write_file", "edit":
             return JSONArgs.string(call.arguments, "file_path") ?? call.name
         case "run_shell_command": return JSONArgs.string(call.arguments, "command") ?? call.name
-        case "web_fetch": return JSONArgs.string(call.arguments, "url") ?? call.name
+        // In full: what is told apart by its preview (the pictures a run opened, the pages it went to) would run
+        // together when only the first characters of a long path are kept.
+        case "view_image": return JSONArgs.string(call.arguments, "file_path") ?? call.name
+        case "web_fetch", BrowserCatalog.navigate: return JSONArgs.string(call.arguments, "url") ?? call.name
         case "list_directory": return JSONArgs.string(call.arguments, "path") ?? call.name
         case "todo_write": return "update task list"
+        // What it is a picture of, not what the agent wants to know about it.
+        case "screenshot", "screen_watch":
+            return ["window", "area"].compactMap { JSONArgs.string(call.arguments, $0) }
+                .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? call.name
         case "use_skill": return JSONArgs.string(call.arguments, "name") ?? call.name
         case "delegate":
             guard let tasks = JSONArgs.dictionary(call.arguments)["tasks"] as? [Any] else { return "parallel tasks" }
@@ -1163,8 +1265,11 @@ struct CompactionBudget: Sendable {
     init(ceiling: Int) { self.ceiling = max(0, ceiling) }
 
     /// The automatic ceiling for a run of `steps` steps: a fifth of them, and never fewer than the four a run
-    /// always had.
-    static func ceiling(steps: Int) -> Int { max(4, steps / 5) }
+    /// always had. A run with no step cap has no ceiling either: only compactions that stop helping end it.
+    static func ceiling(steps: Int?) -> Int {
+        guard let steps else { return .max }
+        return max(4, steps / 5)
+    }
 
     var allowed: Bool { done < ceiling && fruitlessInARow < Self.fruitlessLimit }
 

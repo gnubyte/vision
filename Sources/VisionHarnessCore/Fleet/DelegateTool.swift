@@ -85,11 +85,13 @@ public struct DelegateTool: ToolExecutor {
         }
 
         let parallel = min(max(JSONArgs.int(args, "max_parallel", default: Self.defaultParallel), 1), Self.maxTasks)
+        let traces = tasks.map { _ in AgentTool.AttemptTrace(passingOnTo: context.filesSoFar) }
         let outcomes: [SubagentOutcome]
         do {
-            outcomes = try await Self.runAll(tasks, parallel: parallel, context: context)
+            outcomes = try await Self.runAll(tasks, traces: traces, parallel: parallel, context: context)
         } catch {
-            return ToolResult(output: "Error: cancelled by user.")
+            // Stopped, but what the subtasks had changed by then stays changed.
+            return ToolResult(output: "Error: cancelled by user.", files: Self.merged(traces.map(\.files)))
         }
 
         let done = outcomes.filter(\.ok).count
@@ -100,20 +102,30 @@ public struct DelegateTool: ToolExecutor {
             let report = outcome.report
             text += (report.count > Self.reportChars ? String(report.prefix(Self.reportChars)) + "\n[… report truncated]" : report) + "\n"
         }
-        return ToolResult(output: text.trimmingCharacters(in: .whitespacesAndNewlines))
+        return ToolResult(output: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                          files: Self.merged(outcomes.map(\.files)))
+    }
+
+    /// What all the subtasks changed, each file once.
+    private static func merged(_ lists: [[FileChange]]) -> [FileChange] {
+        var changes = MergedFileChanges()
+        for list in lists { changes.add(list) }
+        return changes.all
     }
 
     /// Every subtask, at most `parallel` at a time, in the order they were given. The others wait for a
-    /// slot before they so much as register with the roster.
-    private static func runAll(_ tasks: [Subtask], parallel: Int, context: ToolContext) async throws -> [SubagentOutcome] {
+    /// slot before they so much as register with the roster. (`traces` has one for each, which outlives a stop.)
+    private static func runAll(_ tasks: [Subtask], traces: [AgentTool.AttemptTrace], parallel: Int,
+                               context: ToolContext) async throws -> [SubagentOutcome] {
         try await withThrowingTaskGroup(of: (Int, SubagentOutcome).self) { group in
             var outcomes = [SubagentOutcome?](repeating: nil, count: tasks.count)
             for index in tasks.indices {
                 if index >= parallel, let (finished, outcome) = try await group.next() { outcomes[finished] = outcome }
-                let task = tasks[index]
+                let task = tasks[index], trace = traces[index]
                 group.addTask {
                     (index, try await AgentTool.runCore(prompt: task.prompt, description: task.description, definition: task.definition,
-                                                        background: false, sensitive: task.sensitive, context: context))
+                                                        background: false, sensitive: task.sensitive, context: context,
+                                                        trace: trace))
                 }
             }
             while let (finished, outcome) = try await group.next() { outcomes[finished] = outcome }

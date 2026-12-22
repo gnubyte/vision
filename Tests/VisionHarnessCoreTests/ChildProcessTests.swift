@@ -268,6 +268,19 @@ final class ImagePipelineInProcessTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), original, "the user's file is only read")
     }
 
+    func testTheOriginalIsKeptBesideASmallerCopy() throws {
+        let url = temp("retina.png"), small = temp("small.png")
+        let original = makeTestImage(width: 2400, height: 1500)
+        try original.write(to: url)
+        try makeTestImage(width: 300, height: 200).write(to: small)
+        defer { for file in [url, small] { try? FileManager.default.removeItem(at: file) } }
+        let captured = try XCTUnwrap(ImagePipeline.capture(imageAt: url, longEdge: 1600, reencode: true))
+        XCTAssertEqual(ImageSize.dimensions(of: captured.model)?.width, 1600)
+        XCTAssertEqual(captured.original, original)
+        XCTAssertNil(try XCTUnwrap(ImagePipeline.capture(imageAt: small, longEdge: 1600, reencode: true)).original,
+                     "one the model gets whole isn't carried twice")
+    }
+
     func testASmallJPEGComesBackAsItIs() throws {
         let url = temp("small.jpg")
         let original = makeTestImage(width: 400, height: 300, jpeg: true)

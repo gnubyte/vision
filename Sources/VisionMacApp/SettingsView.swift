@@ -54,6 +54,47 @@ struct SettingsView: View {
 
 // MARK: - General
 
+/// How many steps one turn may take: no cap unless the user wants one.
+private struct TurnCapSetting: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Toggle(isOn: Binding(get: { model.config.turnStepCap != nil },
+                             set: { model.config.turnStepCap = $0 ? AppConfig.suggestedTurnStepCap : nil })) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Cap how long a turn can run")
+                Text(model.config.turnStepCap == nil
+                     ? "Off: a chat works until it's done, or you press Stop."
+                     : "From the next message, the chat pauses there and “continue” carries on. The cap doesn't apply to a /goal or a queue task.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .help("A step is one reply from the model and the tools it asks for. A cap is worth having on a model you pay for by the token.")
+        if let cap = model.config.turnStepCap {
+            Stepper(value: Binding(get: { cap }, set: { model.config.turnStepCap = $0 }),
+                    in: AppConfig.turnStepCapRange, step: 5) {
+                HStack(spacing: 6) {
+                    Text("Steps per turn")
+                    TextField("Steps per turn", value: Binding(
+                        get: { cap },
+                        set: {
+                            // (A number still being typed is committed as the field goes away: not after the cap
+                            // was switched off.)
+                            guard model.config.turnStepCap != nil else { return }
+                            model.config.turnStepCap = min(max($0, AppConfig.turnStepCapRange.lowerBound),
+                                                           AppConfig.turnStepCapRange.upperBound)
+                        }),
+                              format: .number)
+                        .labelsHidden()
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 64)
+                }
+            }
+        }
+    }
+}
+
 private struct GeneralSettings: View {
     @Environment(AppModel.self) private var model
     @State private var exporting = false
@@ -177,6 +218,16 @@ private struct GeneralSettings: View {
                 Text(model.config.turnStyle.detail)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                TurnCapSetting()
+                Toggle(isOn: Binding(get: { model.config.offersGoalScreenshots },
+                                     set: { model.config.offersGoalScreenshots = $0 })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Offer a screenshot when a goal is done")
+                        Text("When a /goal or a queue task changed something you can see, the chat offers to take a picture of the result. Click the picture to enlarge it.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 Stepper(value: Binding(
                     get: { model.config.maxImagesPerRequest },
                     set: { model.config.maxImagesPerRequest = $0 }), in: 1...32) {

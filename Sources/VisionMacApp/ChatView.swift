@@ -37,6 +37,7 @@ struct ChatView: View {
             ChatComposer(session: session, scroll: scroll)
         }
         .background(Theme.canvas)
+        .enlargesPictures()
         .alert(sparkConfirmTitle, isPresented: sparkConfirmShown) {
             Button("Switch") {
                 if let target = model.spark.confirmTarget {
@@ -160,6 +161,8 @@ private struct TranscriptView: View {
     let scroll: TranscriptScroll
 
     private let bottomAnchor = "transcript-bottom"
+    /// Counts the times the scroll view was built afresh because its end wasn't there (`TranscriptScrollDriver.rebuild`).
+    @State private var rebuilds = 0
 
     var body: some View {
         let entries = session.entries
@@ -239,8 +242,9 @@ private struct TranscriptView: View {
                         TurnFooter(session: session)
                     }
                     // The end of the transcript, for SwiftUI's own scroll if the scroll view behind it can't be
-                    // reached (following is otherwise the driver's).
+                    // reached (following is otherwise the driver's), and for the driver to see that it is there.
                     Color.clear.frame(height: 1).id(bottomAnchor)
+                        .background { TranscriptEndMarker(driver: scroll.driver) }
                         .padding(.top, Theme.rowSpacing)
                 }
                 .padding(.horizontal, Theme.contentPadding)
@@ -253,6 +257,7 @@ private struct TranscriptView: View {
                     TranscriptScrollProbe(driver: scroll.driver).frame(width: 1, height: 1)
                 }
             }
+            .id(rebuilds)
             .overlay(alignment: .bottom) {
                 JumpToEndButton(session: session, scroll: scroll) { scroll.jumpToEnd() }
             }
@@ -297,6 +302,7 @@ private struct TranscriptView: View {
                 // Rows are identified by their item ids (the ForEach's), so the row held in place while an earlier
                 // page goes in can be brought in and laid out when the stack's guesses at the rows above miss it.
                 scroll.driver.scrollRowToTop = { id in proxy.scrollTo(id, anchor: .top) }
+                scroll.driver.rebuild = { rebuilds += 1 }
                 scroll.show(session)
                 scroll.appeared()
             }
@@ -670,6 +676,8 @@ private struct ChatComposer: View {
                 GoalBanner(goal: goal, session: session)
             } else if let checkpoint = session.goalCheckpoint, !session.running {
                 GoalResumeBanner(checkpoint: checkpoint, session: session)
+            } else if let offer = session.screenshotOffer, !session.running {
+                ScreenshotOfferBanner(offer: offer, session: session)
             }
             // Always here, and nothing while no subagent runs: only the bar reads the subagents, which change with
             // every one of their tool calls, so those redraw the bar and not the composer.
@@ -1421,6 +1429,8 @@ private struct EntryRow: View, Equatable {
             CollapsedTodoCard(items: items)
         case .compaction(let note):
             CompactionCard(note: note)
+        case .shots(let shots):
+            WorkShotsCard(shots: shots)
         }
     }
 }

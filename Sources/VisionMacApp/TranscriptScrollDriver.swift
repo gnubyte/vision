@@ -18,6 +18,8 @@ final class TranscriptScrollDriver {
     var onFollowingChanged: ((Bool) -> Void)?
     /// Used only if the scroll view behind the transcript couldn't be found: SwiftUI's own scroll to the end.
     var fallbackScrollToEnd: ((_ animated: Bool) -> Void)?
+    /// The transcript is pinned to an end that isn't there (see `checkEnd`): builds its scroll view afresh.
+    var rebuild: (() -> Void)?
     /// Brings a row to the top of the visible area with SwiftUI's own scroll, which lays it out even when the lazy stack
     /// hasn't (set by the transcript). Used to find the row held in place when the first, rough step missed it.
     var scrollRowToTop: ((_ rowID: String) -> Void)?
@@ -123,6 +125,20 @@ final class TranscriptScrollDriver {
     /// even once no page is left above.
     var isHoldingRows: Bool { topAnchor != nil }
 
+    /// The view at the very end of the content (`TranscriptEndMarker`). The lazy stack makes it when it lays the end out.
+    fileprivate(set) weak var endMarker: NSView?
+    private var endCheckScheduled = false
+    /// Looks in a row that found the end missing. One proves nothing: a reply that just grew by a screenful has its end
+    /// laid out on the next frame.
+    private var endMisses = 0
+    static let endMissesBeforeRebuild = 3
+    /// How many times in a row the scroll view was built afresh without the end coming into view.
+    private var rebuilds = 0
+    /// How long after a pin the end is looked for: a few frames, for the stack to lay out what is there.
+    static let endCheckDelay: TimeInterval = 0.1
+    /// After this many in a row it is left alone until the end is seen again or asked for.
+    static let maxRebuilds = 3
+
     /// How long after the last trackpad event or scrolling key the person counts as done scrolling.
     static let quietInterval: TimeInterval = 0.25
     /// The same for a plain mouse wheel, whose notches come one by one: a slow scroll up, a notch at a time, is one
@@ -150,7 +166,9 @@ final class TranscriptScrollDriver {
         // Back to the end (or a chat shown afresh): rows held in place for a page that just came in above would pull
         // the transcript back from where it is going.
         switch event {
-        case .userSent, .jumpRequested, .chatSwitched, .appeared: endTopAnchor()
+        case .userSent, .jumpRequested, .chatSwitched, .appeared:
+            endTopAnchor()
+            rebuilds = 0
         default: break
         }
         let wasFollowing = state.following
@@ -167,13 +185,20 @@ final class TranscriptScrollDriver {
 
     /// The probe inside the transcript's content moved to a window (or out of one).
     func probeMoved(_ view: NSView) {
-        probe = view
         guard view.window != nil else {
-            detach()
+            probeWent(view)
             return
         }
+        probe = view
         searchAttempts = 0
         findScrollView()
+    }
+
+    /// A probe left its window for good. One that was replaced meanwhile (the scroll view was built afresh) takes nothing
+    /// with it: the driver is already watching the new one.
+    func probeWent(_ view: NSView) {
+        guard probe == nil || probe === view else { return }
+        detach()
     }
 
     /// Looks for the scroll view around the probe once; if the view isn't in place yet, again on the next turns.
@@ -789,6 +814,7 @@ final class TranscriptScrollDriver {
         }
         // An animated scroll in flight is followed by a pin when it lands.
         guard !animating else { return }
+        scheduleEndCheck()
         let clip = scroll.contentView
         let target = bottomOrigin(clip: clip, doc: doc)
         guard abs(target.y - clip.bounds.origin.y) > 0.5 else { return }
@@ -831,6 +857,78 @@ final class TranscriptScrollDriver {
             scroll.reflectScrolledClipView(clip)
             scrollingProgrammatically = false
         }
+    }
+
+    // MARK: The end really being there
+
+    private func scheduleEndCheck() {
+        guard rebuild != nil, !endCheckScheduled else { return }
+        endCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.endCheckDelay) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.endCheckScheduled = false
+                self.checkEnd()
+            }
+        }
+    }
+
+    /// Whether the end of the content is laid out and in view, give or take the space under it.
+    var endInView: Bool {
+        guard let marker = endMarker, let clip = scrollView?.contentView, marker.isDescendant(of: clip) else { return false }
+        let end = marker.convert(marker.bounds, to: clip)
+        return end.maxY >= clip.bounds.minY - 40 && end.minY <= clip.bounds.maxY + 40
+    }
+
+    /// Pinned to the end, the last row must be there to see. The content's height is partly the lazy stack's guess (the
+    /// rows it hasn't laid out), and when a chat is opened just as rows arrive the guessed end can lie well past
+    /// everything it lays out: the chat was an empty pane, and neither SwiftUI's own scroll nor going up a screenful
+    /// and back brought the rows in. The scroll view is built afresh instead, as when the chat is first shown.
+    private func checkEnd() {
+        guard state.following, !state.isUserScrolling, !animating, topAnchor == nil,
+              let scroll = scrollView, scroll.window != nil, scroll.contentView.bounds.height > 1 else {
+            endMisses = 0
+            return
+        }
+        guard !endInView else {
+            endMisses = 0
+            rebuilds = 0
+            return
+        }
+        // Not at the end of the content yet (it grew meanwhile): there first.
+        if let position = position(), abs(position.distanceFromBottom) > 2 {
+            schedulePin(animated: false)
+            return
+        }
+        guard rebuilds < Self.maxRebuilds else { return }
+        endMisses += 1
+        guard endMisses >= Self.endMissesBeforeRebuild else {
+            scheduleEndCheck()
+            return
+        }
+        endMisses = 0
+        rebuilds += 1
+        // (The new scroll view is pinned, and looked at again, once its probe finds it.)
+        rebuild?()
+    }
+}
+
+/// A tiny view at the very end of the transcript, so the driver can tell whether the end is really there
+/// (`TranscriptScrollDriver.checkEnd`).
+struct TranscriptEndMarker: NSViewRepresentable {
+    let driver: TranscriptScrollDriver
+
+    func makeNSView(context: Context) -> MarkerView {
+        let view = MarkerView()
+        driver.endMarker = view
+        return view
+    }
+
+    func updateNSView(_ view: MarkerView, context: Context) { driver.endMarker = view }
+
+    final class MarkerView: NSView {
+        // Never in the way of a click or a text selection.
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }
 
@@ -887,7 +985,7 @@ struct TranscriptScrollProbe: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ view: ProbeView, coordinator: ()) {
-        view.driver?.detach()
+        view.driver?.probeWent(view)
         view.driver = nil
     }
 

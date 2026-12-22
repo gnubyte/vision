@@ -100,7 +100,7 @@ struct ChangedFilesPanel: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
                         ForEach(rows) { file in
-                            ChangedFileRow(file: file, root: Self.root(of: session), session: session)
+                            ChangedFileRow(file: file, root: Self.root(of: session, in: model.transport), session: session)
                         }
                     }
                     .padding(.vertical, 6)
@@ -122,8 +122,9 @@ struct ChangedFilesPanel: View {
         }
     }
 
-    static func root(of session: SessionVM?) -> String? {
-        session?.cwd ?? session?.workFolder
+    /// The folder the rows' names are shown from: the one the chat's agent works in.
+    static func root(of session: SessionVM?, in transport: AppTransport) -> String? {
+        session.map { transport.workingFolder(of: $0).path }
     }
 
     private func header(_ session: SessionVM?, rows: [ChangedFile]) -> some View {
