@@ -62,6 +62,14 @@ public struct ToolContext: Sendable {
     /// Where a tool that works for a long time (a subagent) notes the files it changes as it goes, for the engine to
     /// read when it stops waiting for the call. Set for each call; nil = nobody asks.
     var filesSoFar: FilesSoFar?
+    /// Where a clip is kept, for the chat to play. Nil = this run's clips reach nobody (a subagent's).
+    public var attachments: AttachmentStore?
+    /// The run's plan as it is now, for `todo_write` to change. (What comes of it goes back in `ToolResult.todos`.)
+    public var todos: [TodoItem] = []
+    /// The run works on that plan, rather than finding one left over from an earlier request.
+    public var todosAreCurrent = false
+    /// …or so it seems: nobody has said so yet (see `PlanKeeper`).
+    var todosAreAGuess = false
 
     public init(workspace: URL, policy: PermissionPolicy,
                 client: any LLMClient, registry: ToolRegistry, depth: Int = 0,
@@ -197,6 +205,9 @@ public struct ToolResult: Sendable {
     /// output doesn't start with "Error:". The engine counts it as a failure when it looks for a run going in circles
     /// (see `CircleWatch`); the tool card shows the call as it always did.
     public var failed: Bool
+    /// Clips the tool made (`record_video`). Only the user is shown them: a model gets pictures from one, in `images`,
+    /// which the user is then not shown as well.
+    public var clips: [RecordedClip] = []
     /// The files the call did not change because another agent has them (the output says so): whoever started the
     /// agent that asked is told which, and can finish them.
     public var refused: [RefusedFile]
@@ -211,6 +222,21 @@ public struct ToolResult: Sendable {
         self.originals = originals
         self.failed = failed
         self.refused = refused
+    }
+}
+
+/// A video the user is shown in the chat.
+public struct RecordedClip: Hashable, Sendable {
+    /// Where it is kept, under a name that says what it is of.
+    public var file: AttachmentReference
+    public var seconds: Double
+    /// The work itself made it (a render, a trailer), rather than a recording of the work.
+    public var isWorkFile: Bool
+
+    public init(file: AttachmentReference, seconds: Double, isWorkFile: Bool = false) {
+        self.file = file
+        self.seconds = seconds
+        self.isWorkFile = isWorkFile
     }
 }
 

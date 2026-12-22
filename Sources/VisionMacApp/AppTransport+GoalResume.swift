@@ -45,7 +45,11 @@ extension AppTransport {
         checkpoint.reason = nil
         checkpoint.updatedAt = .now
         // The plan panel shows where it was, until the agent writes its plan again.
-        if let previous, vm.todos.isEmpty, !previous.steps.isEmpty { vm.todos = previous.todos }
+        if let previous, !previous.steps.isEmpty {
+            if vm.todos.isEmpty { vm.todos = previous.todos }
+            // (Whatever the user asked in between, this goes on with the goal's own plan.)
+            if vm.todos.map(\.content) == previous.steps.map(\.content) { vm.planIsCurrent = true }
+        }
         vm.goalCheckpoint = checkpoint
         goalCheckpoints.save(checkpoint)
         return checkpoint
@@ -54,7 +58,7 @@ extension AppTransport {
     /// A round finished: save how far the goal has got.
     func goalCheckpointRound(_ vm: SessionVM, _ checkpoint: inout GoalCheckpoint, round: Int, reply: String) {
         checkpoint.roundsDone = round
-        if !vm.todos.isEmpty { checkpoint.steps = GoalCheckpoint.steps(from: vm.todos) }
+        if vm.planIsCurrent, !vm.todos.isEmpty { checkpoint.steps = GoalCheckpoint.steps(from: vm.todos) }
         if let summary = GoalCheckpoint.summary(of: reply) { checkpoint.lastSummary = summary }
         checkpoint.updatedAt = .now
         vm.goalCheckpoint = checkpoint

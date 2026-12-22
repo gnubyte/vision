@@ -179,6 +179,16 @@ public enum BrowserURLs {
         return host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host.hasPrefix("127.")
     }
 
+    /// A page served by this Mac or in its network, or a file on it: where an agent's own work comes up. (`address` as an
+    /// agent gave it: "localhost:3000" is one too.)
+    public static func isNearby(_ address: String) -> Bool {
+        guard let url = fixup(address), !url.lowercased().hasPrefix("about:") else { return false }
+        if isLocal(url) { return true }
+        guard let host = URL(string: url).map({ hostName($0) }) else { return false }
+        // (A computer in the network goes by "studio.local" as well.)
+        return isLocalNetwork(host) || host.hasSuffix(".local")
+    }
+
     /// The site a page belongs to, as the user knows it ("github.com"); "" for local pages.
     public static func site(_ url: String?) -> String {
         guard let url, !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isLocal(url) else { return "" }

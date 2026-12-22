@@ -81,4 +81,16 @@ final class BrowserAccessTests: XCTestCase {
         XCTAssertEqual(BrowserURLs.site("http://localhost:3000/"), "")
         XCTAssertEqual(BrowserURLs.site(nil), "")
     }
+
+    /// Where an agent's own work comes up: a picture of such a page may be one of it.
+    func testPagesNearby() {
+        for page in ["http://localhost:3000/cart", "localhost:3000", "127.0.0.1:8000", "http://192.168.1.20:8080/", "10.0.0.5",
+                     "http://studio.local:5173", "file:///p/index.html"] {
+            XCTAssertTrue(BrowserURLs.isNearby(page), page)
+        }
+        for page in ["https://developer.mozilla.org/docs", "example.com", "https://localhost.example.com/", "http://172.40.0.1/",
+                     "about:blank", "browser_screenshot", "back", ""] {
+            XCTAssertFalse(BrowserURLs.isNearby(page), page)
+        }
+    }
 }

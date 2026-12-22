@@ -286,6 +286,39 @@ public enum BrowserCatalog {
         return names.contains("browser_" + trimmed) ? "browser_" + trimmed : nil
     }
 
+    // MARK: Where a call leads
+
+    /// The page a call opens, as the agent gave it ("http://localhost:3000", "back"): the last one, for several steps in one
+    /// call. Nil when it opens none.
+    static func opens(_ tool: String, _ arguments: JSONString) -> String? {
+        opens(tool, JSONArgs.dictionary(arguments))
+    }
+
+    private static func opens(_ tool: String, _ args: [String: Any]) -> String? {
+        guard let name = canonical(tool) else { return nil }
+        switch name {
+        case navigate, tabs:
+            return args["url"] as? String
+        case batch:
+            for step in (list(args["actions"]) ?? []).reversed() {
+                guard let step = step as? [String: Any], let tool = step["tool"] as? String, canonical(tool) != batch else { continue }
+                var given = step["args"] as? [String: Any]
+                if given == nil, let text = step["args"] as? String { given = JSONArgs.dictionary(JSONString(text)) }
+                if let url = opens(tool, given ?? [:]) { return url }
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    /// A list, also when it was sent as text.
+    private static func list(_ value: Any?) -> [Any]? {
+        if let array = value as? [Any] { return array }
+        guard let text = value as? String else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [Any]
+    }
+
     // MARK: Arguments
 
     /// The arguments converted to the tool's schema. Models differ: some send typed JSON, some send every value as a

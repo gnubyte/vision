@@ -402,12 +402,15 @@ struct GuardianSettings: View {
                              edits: tool.edits.isEmpty ? nil : tool.edits)
             case .todos(let items):
                 return .init(kind: "todos", text: items.map(\.content).joined(separator: "\n"), toolName: nil,
-                             argSummary: nil, output: nil, isError: false, at: entry.at)
+                             argSummary: nil, output: WorkPlan.stored(items), isError: false, at: entry.at)
+            case .ticks(let ticks):
+                return .init(kind: "ticks", text: "✓ \(ticks.line)", toolName: nil, argSummary: nil,
+                             output: ticks.stored, isError: false, at: entry.at)
             case .compaction(let note):
                 return .init(kind: "compaction", text: note.summary, toolName: nil, argSummary: "\(note.removed)",
                              output: nil, isError: false, at: entry.at)
             case .shots(let shots):
-                return .init(kind: "shots", text: shots.goal, toolName: nil, argSummary: nil,
+                return .init(kind: "shots", text: shots.goal, toolName: nil, argSummary: shots.subject,
                              output: shots.stored, isError: false, at: entry.at)
             }
         }
@@ -432,18 +435,22 @@ struct GuardianSettings: View {
             case "notice": entries.append(ChatEntry(at: at, kind: .message(.init(role: .notice, text: row.text ?? ""))))
             case "error": entries.append(ChatEntry(at: at, kind: .message(.init(role: .error, text: row.text ?? ""))))
             case "tool":
-                entries.append(ChatEntry(at: at, kind: .tool(.init(name: row.toolName ?? "tool", preview: row.argSummary ?? "",
-                                                                   summary: row.text, output: row.output,
-                                                                   isOk: !row.isError, edits: row.edits ?? []))))
+                entries.append(ChatEntry(at: at, kind: .tool(.logged(name: row.toolName, preview: row.argSummary,
+                                                                     summary: row.text, output: row.output,
+                                                                     isOk: !row.isError, edits: row.edits ?? []))))
             case "todos":
-                entries.append(ChatEntry(at: at, kind: .todos(row.text?.split(separator: "\n").map {
-                    TodoItem(id: UUID().uuidString, content: String($0))
-                } ?? [])))
+                // (Older exports have the steps without their marks.)
+                let words = row.text?.split(separator: "\n").map { TodoItem(id: UUID().uuidString, content: String($0)) }
+                entries.append(ChatEntry(at: at, kind: .todos(WorkPlan.read(row.output) ?? words ?? [])))
+            case "ticks":
+                if let ticks = PlanTicks(stored: row.output) {
+                    entries.append(ChatEntry(at: at, kind: .ticks(ticks)))
+                }
             case "compaction":
                 entries.append(ChatEntry(at: at, kind: .compaction(
                     .init(removed: Int(row.argSummary ?? "") ?? 0, summary: row.text ?? "", at: at))))
             case "shots":
-                if let shots = WorkShots(goal: row.text, stored: row.output) {
+                if let shots = WorkShots(goal: row.text, subject: row.argSummary, stored: row.output) {
                     entries.append(ChatEntry(at: at, kind: .shots(shots)))
                 }
             default: break

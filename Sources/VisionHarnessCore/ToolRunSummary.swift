@@ -50,7 +50,7 @@ public enum ToolRunSummary {
             case "todo_write": self = .todo
             case "agent", "delegate": self = .subagent
             case "use_skill": self = .skill
-            case "screenshot", "list_windows", "screen_watch", "ui_tree", "mouse", "keyboard", "focus_app":
+            case "screenshot", "list_windows", "screen_watch", "record_video", "ui_tree", "mouse", "keyboard", "focus_app":
                 self = .screen
             default:
                 if name.hasPrefix("browser_") { self = .browser }

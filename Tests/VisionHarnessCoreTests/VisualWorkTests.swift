@@ -111,10 +111,74 @@ final class VisualWorkTests: XCTestCase {
     }
 
     func testTheReasonReadsAsASentence() {
-        XCTAssertEqual(VisualWork.Reason.files(["a.css"]).line, "This goal changed a.css.")
-        XCTAssertEqual(VisualWork.Reason.files(["a.css", "b.html"]).line, "This goal changed a.css and b.html.")
-        XCTAssertEqual(VisualWork.Reason.files(["a", "b", "c", "d"]).line, "This goal changed a and 3 other files that affect what you see.")
-        XCTAssertEqual(VisualWork.Reason.looked(.web).line, "This goal worked with a web page.")
+        // (The offer comes after a plain message too, so it doesn't speak of a goal.)
+        XCTAssertEqual(VisualWork.Reason.files(["a.css"]).line, "The agent changed a.css.")
+        XCTAssertEqual(VisualWork.Reason.files(["a.css", "b.html"]).line, "The agent changed a.css and b.html.")
+        XCTAssertEqual(VisualWork.Reason.files(["a", "b", "c", "d"]).line, "The agent changed a and 3 other files that affect what you see.")
+        XCTAssertEqual(VisualWork.Reason.looked(.web).line, "The agent worked with a web page.")
+        XCTAssertEqual(VisualWork.Reason.files(["a", "b", "c", "d"]).what, "a and 3 other files")
+    }
+
+    // MARK: One turn
+
+    private func change(_ request: String = "carry on", files: [String] = [], tools: [String] = [],
+                        text: String? = nil) -> VisualWork.Change? {
+        VisualWork.change(request: request, files: files, tools: tools, roots: ["/p"], contents: { _ in text })
+    }
+
+    func testATurnMustHaveChangedSomethingToSee() throws {
+        let page = try XCTUnwrap(change(files: ["/p/api.py", "/p/web/index.html"]))
+        XCTAssertEqual(page.files, ["/p/web/index.html"])
+        XCTAssertEqual(page.sources, ["/p/web/index.html"])
+        XCTAssertEqual(page.reason, .files(["index.html"]))
+        // A goal is offered a picture for less; a turn that only talked or looked around isn't.
+        XCTAssertNil(change("make the button blue"))
+        XCTAssertNil(change("look at the docs", tools: ["browser_navigate", "browser_screenshot"]))
+        XCTAssertNil(change("look it up", files: ["/p/notes.md"], tools: ["browser_screenshot"]), "notes from a page aren't the page")
+        XCTAssertNil(change(files: ["/p/api.py"]))
+        XCTAssertNil(change(files: ["/p/api.py"], tools: ["browser_navigate", "browser_snapshot"]), "it only read something up")
+        XCTAssertNil(change(files: ["/p/tests/test_api.py"], tools: ["browser_screenshot"]))
+        // Code that was changed and then looked at shows on what it was looked at with.
+        let code = try XCTUnwrap(change(files: ["/p/api.py", "/p/README.md"], tools: ["browser_screenshot"]))
+        XCTAssertEqual(code.files, [])
+        XCTAssertEqual(code.sources, ["/p/api.py"])
+        XCTAssertEqual(code.reason, .looked(.web))
+    }
+
+    func testAChangeKnowsWhetherItMoves() {
+        XCTAssertEqual(change(files: ["/p/player.gd"])?.moves, true)
+        XCTAssertEqual(change("animate the menu", files: ["/p/a.html"])?.moves, true)
+        XCTAssertEqual(change(files: ["/p/a.html"])?.moves, false)
+    }
+
+    func testEachWayShowsItsOwnKindOfWork() throws {
+        func canShow(_ path: String, _ means: GoalScreenshot.Means, tools: [String] = []) throws -> Bool {
+            means.canShow(try XCTUnwrap(change(files: [path], tools: tools, text: "import SwiftUI")))
+        }
+        let screen = GoalScreenshot.Means(screen: true, browser: false, device: false)
+        let browser = GoalScreenshot.Means(screen: false, browser: true, device: false)
+        let device = GoalScreenshot.Means(screen: false, browser: false, device: true)
+        let files = GoalScreenshot.Means(screen: false, browser: false, device: false, files: true)
+        for path in ["/p/index.html", "/p/Menu.swift", "/p/player.gd", "/p/chart.png"] {
+            XCTAssertTrue(try canShow(path, screen), path)
+        }
+        XCTAssertTrue(try canShow("/p/index.html", browser))
+        XCTAssertFalse(try canShow("/p/player.gd", browser))
+        XCTAssertTrue(try canShow("/p/player.gd", browser, tools: ["browser_screenshot"]), "it was looked at there")
+        XCTAssertTrue(try canShow("/p/Menu.swift", device))
+        XCTAssertFalse(try canShow("/p/index.html", device))
+        XCTAssertTrue(try canShow("/p/chart.png", files))
+        XCTAssertFalse(try canShow("/p/index.html", files), "a page's source is no picture of it")
+        XCTAssertTrue(screen.files, "the two tools come together")
+        XCTAssertFalse(browser.files)
+    }
+
+    func testOnlyToolsThatDontSayWhatTheyWroteAreLookedAfter() {
+        XCTAssertFalse(VisualWork.mayLeaveFiles(["read_file", "edit", "write_file", "browser_screenshot", "view_image", "todo_write"]))
+        XCTAssertFalse(VisualWork.mayLeaveFiles([]))
+        for tool in ["run_shell_command", "process_start", "agent", "meshy_generate_3d", "a_plugin"] {
+            XCTAssertTrue(VisualWork.mayLeaveFiles(["read_file", tool]), tool)
+        }
     }
 
     // MARK: Files a command made
@@ -205,6 +269,48 @@ final class VisualWorkTests: XCTestCase {
         }
     }
 
+    // MARK: Whether it has to be seen moving
+
+    private func moves(_ goal: String = "do it", files: [String] = [], text: String? = nil) -> Bool {
+        VisualWork.movementMatters(goal: goal, files: files, contents: { _ in text })
+    }
+
+    func testGamesAndAnimationsHaveToBeSeenMoving() {
+        for file in ["player.gd", "levels/one.tscn", "water.gdshader", "wave.glsl", "Main.unity", "out/trailer.mp4", "walk.gif"] {
+            XCTAssertTrue(moves(files: ["/p/" + file]), file)
+        }
+        let code: [(String, String)] = [
+            ("app.js", "function loop() { requestAnimationFrame(loop) }"),
+            ("index.html", "<canvas id=\"game\"></canvas>"),
+            ("style.css", "@keyframes spin { to { rotate: 1turn } }"),
+            ("Card.tsx", "import { motion } from 'framer-motion'"),
+            ("Panel.swift", "withAnimation(.spring) { open.toggle() }"),
+            ("Board.swift", ".gesture(DragGesture().onChanged(move))"),
+            ("game.py", "import pygame"),
+            ("Ball.cs", "using UnityEngine;"),
+            ("main.cpp", "#include <SDL2/SDL.h>"),
+        ]
+        for (name, text) in code { XCTAssertTrue(moves(files: ["/p/" + name], text: text), name) }
+        for goal in ["Make the player jump higher in the game", "animate the menu", "add a page transition",
+                     "the cards should be draggable: drag to reorder", "fade in the hero image", "Fix the enemy movement",
+                     "slide in the sidebar", "keep it at 60 fps"] {
+            XCTAssertTrue(moves(goal), goal)
+        }
+    }
+
+    func testAPictureIsEnoughForWhatStandsStill() {
+        XCTAssertFalse(moves(files: ["/p/index.html", "/p/logo.svg", "/p/report.pdf"], text: "<h1>Hello</h1>"))
+        XCTAssertFalse(moves(files: ["/p/style.css"], text: "a { transition: color .2s }"),
+                       "nearly every page has one of these on its links")
+        XCTAssertFalse(moves(files: ["/p/View.swift"], text: "import SwiftUI\nstruct A: View { var body: some View { Text(\"a\") } }"))
+        XCTAssertFalse(moves(files: ["/p/Tests/player_test.gd"]), "a test isn't the game")
+        XCTAssertFalse(moves(files: ["/p/app.js"], text: nil), "gone, or not text")
+        for goal in ["make a landing page with a dark header", "Write three slides about the launch",
+                     "document the state transitions", "a chart of sales by month", "a page for fade-resistant paint"] {
+            XCTAssertFalse(moves(goal), goal)
+        }
+    }
+
     // MARK: The request
 
     func testTheRequestNamesOnlyTheToolsTheChatHas() {
@@ -218,6 +324,21 @@ final class VisualWorkTests: XCTestCase {
         XCTAssertFalse(web.contains("`screenshot`"))
         XCTAssertFalse(web.contains("device_screenshot"))
         XCTAssertFalse(GoalScreenshot.Means(screen: false, browser: false, device: false).any)
+    }
+
+    func testTheRequestAsksForAVideoOfWhatMoves() {
+        let screen = GoalScreenshot.Means(screen: true, browser: false, device: false)
+        let still = GoalScreenshot.request(goal: "g", means: screen)
+        XCTAssertFalse(still.contains("What moves"))
+        XCTAssertTrue(still.contains("clicked \"Take Screenshot\""))
+        let video = GoalScreenshot.request(goal: "make the ball bounce", means: screen, moves: true)
+        XCTAssertTrue(video.contains("clicked \"Record Video\""), video)
+        XCTAssertTrue(video.contains("`record_video`"), video)
+        XCTAssertTrue(video.contains("with `window` set to its name"), video)
+        XCTAssertTrue(video.contains("FINISHED GOAL: make the ball bounce\n\nBring the finished work up"), "a compaction looks for these")
+        XCTAssertTrue(GoalScreenshot.isPrompt(GoalScreenshot.bubble(moves: true)))
+        XCTAssertTrue(GoalScreenshot.isPrompt(GoalScreenshot.bubble(moves: false)))
+        XCTAssertFalse(GoalScreenshot.isPrompt("Take a screenshot"))
     }
 
     // MARK: The captures
@@ -260,6 +381,88 @@ final class VisualWorkTests: XCTestCase {
                        ["1.png"], "a part of the screen is not a window")
         XCTAssertEqual(GoalScreenshot.keep([shot("browser_screenshot", "http://localhost", 1), shot("screenshot", "screenshot", 2)])
             .map(\.name), ["1.png", "2.png"])
+    }
+
+    private func clip(_ target: String, _ name: String, isWorkFile: Bool = false) -> GoalScreenshot.Capture {
+        let file = AttachmentReference(name: name, kind: .file, bytes: 9, path: "/tmp/" + name)
+        return .init(tool: "record_video", target: target, clip: RecordedClip(file: file, seconds: 3, isWorkFile: isWorkFile))
+    }
+
+    func testClipsAreKeptBesidePictures() {
+        func names(_ captures: [GoalScreenshot.Capture]) -> [String] {
+            GoalScreenshot.kept(captures).map { $0.clip?.name ?? $0.picture.name }
+        }
+        XCTAssertEqual(names([shot("screenshot", "Game", 1), clip("Game", "a.mp4"), clip("Game", "b.mp4")]), ["1.png", "b.mp4"],
+                       "a second take of the same window takes the first one's place, not the picture's")
+        XCTAssertEqual(names([shot("screenshot", "screenshot", 1), clip("Game", "a.mp4")]), ["a.mp4"],
+                       "a clip of the window says more than the whole screen")
+        XCTAssertEqual(names([shot("screenshot", "Godot", 1), clip("trailer.mp4", "trailer.mp4", isWorkFile: true)]), ["trailer.mp4"],
+                       "it ended on a video it made")
+        XCTAssertEqual(names([shot("view_image", "mockup.png", 1), clip("Game", "a.mp4")]), ["a.mp4"])
+        XCTAssertEqual(GoalScreenshot.keep([shot("screenshot", "Game", 1), clip("Game", "a.mp4")]).map(\.name), ["1.png"],
+                       "a clip is never handed on as a picture")
+        XCTAssertTrue(shot("record_video", "walk.gif", 1).isFile, "a GIF the work made")
+    }
+
+    func testTheCardSaysWhatItIsOf() {
+        func subject(_ captures: GoalScreenshot.Capture...) -> String? { GoalScreenshot.subject(of: captures) }
+        XCTAssertNil(GoalScreenshot.subject(of: []))
+        XCTAssertEqual(subject(shot("browser_screenshot", "http://localhost:3000/cart/", 1)), "localhost:3000/cart")
+        XCTAssertEqual(subject(shot("browser_screenshot", "https://shop.test/#/cart", 1)), "shop.test/#/cart", "part of the address")
+        XCTAssertEqual(subject(shot("browser_batch", "http://localhost:3000#0", 1), shot("browser_batch", "http://localhost:3000#1", 2)),
+                       "localhost:3000")
+        XCTAssertEqual(subject(shot("browser_screenshot", "file:///p/index.html", 1)), "index.html")
+        XCTAssertEqual(subject(shot("browser_screenshot", "back#n4", 1)), "a web page")
+        XCTAssertEqual(subject(shot("browser_screenshot", "browser_screenshot", 1)), "a web page")
+        XCTAssertEqual(subject(shot("screenshot", "MyApp", 1), shot("screenshot", "MyApp Settings", 2)), "MyApp, MyApp Settings")
+        XCTAssertEqual(subject(shot("screenshot", "screenshot", 1)), "the screen")
+        XCTAssertEqual(subject(shot("screenshot", "0, 0, 50, 50", 1)), "a part of the screen")
+        XCTAssertEqual(subject(shot("device_screenshot", "iPhone 17", 1)), "iPhone 17")
+        XCTAssertEqual(subject(shot("device_screenshot", "current", 1)), "the device")
+        XCTAssertEqual(subject(shot("view_image", "/p/art/icon.png", 1)), "icon.png")
+        XCTAssertEqual(subject(clip("Godot", "Godot.mp4")), "Godot")
+        XCTAssertEqual(subject(clip("out/trailer.mp4", "trailer.mp4", isWorkFile: true)), "trailer.mp4")
+    }
+
+    /// A picture nobody asked for goes on a card only when it can be one of the work: the agent also takes pictures of what
+    /// it reads up on, and of the user's own windows.
+    func testACardThatNobodyAskedForShowsOnlyTheWork() throws {
+        let page = try XCTUnwrap(change(files: ["/p/index.html"]))
+        func shows(_ tool: String, _ target: String, _ work: VisualWork.Change? = nil) -> Bool {
+            GoalScreenshot.shows(work ?? page, in: shot(tool, target, 1))
+        }
+        for address in ["http://localhost:3000/cart", "localhost:3000", "http://192.168.1.20:8080/", "file:///p/index.html"] {
+            XCTAssertTrue(shows("browser_screenshot", address), address)
+        }
+        for address in ["https://developer.mozilla.org/en-US/docs", "https://example.com", "back#n4", "browser_screenshot"] {
+            XCTAssertFalse(shows("browser_screenshot", address), address)
+        }
+        XCTAssertTrue(shows("browser_batch", "http://localhost:3000#0"))
+        XCTAssertFalse(shows("browser_batch", "https://example.com#1"))
+        // On the screen, a window by its name; the rest of the desktop is the user's.
+        XCTAssertTrue(shows("screenshot", "MyApp"))
+        for look in ["screenshot", "0, 0, 800, 600", ""] { XCTAssertFalse(shows("screenshot", look), look) }
+        XCTAssertFalse(shows("screen_watch", "screen_watch"))
+        // A Mac app doesn't come up in a browser, and a chart not in an app on the phone.
+        let app = try XCTUnwrap(change(files: ["/p/Menu.swift"], text: "import SwiftUI"))
+        XCTAssertFalse(shows("browser_screenshot", "http://localhost:3000", app))
+        XCTAssertTrue(shows("device_screenshot", "iPhone 17", app))
+        XCTAssertFalse(shows("device_screenshot", "iPhone 17", try XCTUnwrap(change(files: ["/p/chart.png"]))))
+        XCTAssertTrue(shows("device_screenshot", "iPhone 17", try XCTUnwrap(change(files: ["/p/App/Assets.xcassets/icon.png"]))))
+        // Files are told by when they were made, which is the app's to know.
+        XCTAssertTrue(shows("view_image", "/p/chart.png"))
+        XCTAssertTrue(GoalScreenshot.shows(page, in: clip("Godot", "Godot.mp4")))
+    }
+
+    func testAModelThatIsGivenNoPicturesIsToldHowToMakeSure() {
+        let all = GoalScreenshot.Means(screen: true, browser: true, device: true)
+        let blind = GoalScreenshot.request(goal: "g", means: all, sees: false)
+        for word in ["You aren't given the pictures, only the user is.", "`browser_snapshot` for a page", "`device_ui` for a device",
+                     "`ui_tree` for an app", "FINISHED GOAL: g"] {
+            XCTAssertTrue(blind.contains(word), word)
+        }
+        XCTAssertFalse(blind.contains("Look at each capture"))
+        XCTAssertFalse(GoalScreenshot.request(goal: "g", means: all).contains("You aren't given"))
     }
 
     func testAtMostAFewPicturesAreKept() {

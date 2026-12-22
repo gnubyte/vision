@@ -161,6 +161,8 @@ public struct TurnPhaseState: Codable, Hashable, Sendable {
     public var evidence: [Evidence]
     /// Why the last validation failed (shown on the loopback banner).
     public var lastValidationFailure: String?
+    /// How many steps of its plan the turn left open, when it did.
+    public var stepsOpen: Int?
     /// When validation finished and results began.
     public var finishedAt: Date?
 

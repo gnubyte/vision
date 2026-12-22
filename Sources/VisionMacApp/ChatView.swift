@@ -169,6 +169,7 @@ private struct TranscriptView: View {
         let running = session.running
         let streamingID = session.streamingID
         let planPanelOpen = model.config.planPanelOpen
+        let planLive = session.planIsLive
         let workspaceURL = session.workspaceURL
         let lastID = entries.last?.id
         // Only the window's rows are laid out (and diffed on each streamed chunk): a page or two, not the whole chat.
@@ -207,6 +208,7 @@ private struct TranscriptView: View {
                                          masked: entry.message == nil ? nil : session.masked[entry.id],
                                          retryPrompt: entry.id == lastID ? retryPrompt : nil,
                                          planPanelOpen: planPanelOpen,
+                                         planLive: entry.todos != nil && planLive,
                                          workspaceURL: workspaceURL)
                                     .equatable()
                             case .tools(let group):
@@ -409,17 +411,18 @@ enum TranscriptLayout {
     static let toolGap: CGFloat = 4
 
     /// Whether an entry can fold into a run: a tool call that finished, worked or not. A skill being used and a call
-    /// that captured pictures stay on their own (they have something to show).
+    /// that captured pictures or a clip stay on their own (they have something to show).
     static func foldable(_ entry: ChatEntry) -> Bool {
         guard case .tool(let activity) = entry.kind else { return false }
         return activity.isFinished && activity.name != UseSkillTool.name && activity.images.isEmpty
+            && activity.clips.isEmpty
     }
 
     /// A call still running: not drawn in the transcript (the working row names it), and it doesn't break the run
     /// it sits in — when it finishes it joins the same line.
     static func inFlight(_ entry: ChatEntry) -> Bool {
         guard case .tool(let activity) = entry.kind else { return false }
-        return !activity.isFinished && activity.images.isEmpty
+        return !activity.isFinished && activity.images.isEmpty && activity.clips.isEmpty
     }
 
     /// `keepOut`: tool calls whose card the user opened, which stay on their own rather than fold into a run under
@@ -681,6 +684,7 @@ private struct ChatComposer: View {
             } else if let offer = session.screenshotOffer, !session.running {
                 ScreenshotOfferBanner(offer: offer, session: session)
             }
+            PlanStrip(session: session)
             // Always here, and nothing while no subagent runs: only the bar reads the subagents, which change with
             // every one of their tool calls, so those redraw the bar and not the composer.
             SubagentsBar(session: session)
@@ -1430,10 +1434,13 @@ private struct EntryRow: View, Equatable {
     /// The prompt to send again, on the last row only when it is an error and the chat is idle.
     let retryPrompt: String?
     let planPanelOpen: Bool
+    /// On the to-do list: the work it is for is still going on.
+    let planLive: Bool
     let workspaceURL: URL?
 
     nonisolated static func == (a: EntryRow, b: EntryRow) -> Bool {
         a.session === b.session && a.isStreaming == b.isStreaming && a.planPanelOpen == b.planPanelOpen
+            && a.planLive == b.planLive
             && a.retryPrompt == b.retryPrompt && a.masked == b.masked && a.workspaceURL == b.workspaceURL
             && a.entry == b.entry
     }
@@ -1486,7 +1493,9 @@ private struct EntryRow: View, Equatable {
             }
         case .todos(let items):
             // One quiet line; it opens to the list (the plan panel has it in full).
-            CollapsedTodoCard(items: items)
+            CollapsedTodoCard(items: items, live: planLive)
+        case .ticks(let ticks):
+            TicksRow(ticks: ticks)
         case .compaction(let note):
             CompactionCard(note: note)
         case .shots(let shots):
@@ -1787,6 +1796,9 @@ private struct ToolCard: View {
             if !activity.images.isEmpty {
                 ToolImageStrip(images: activity.images)
             }
+            if !activity.clips.isEmpty {
+                ToolClipStrip(clips: activity.clips)
+            }
 
             if expanded, let output = activity.output, !output.isEmpty {
                 // A build log can run to megabytes, and laying it out in one go froze the window: the first part
@@ -2012,9 +2024,30 @@ private struct SkillCard: View {
     }
 }
 
+/// "✓ Step 2 of 5: Add the option": what the agent ticked off its to-do list, at the point where it did.
+private struct TicksRow: View {
+    let ticks: PlanTicks
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.successTint)
+                .accessibilityLabel("Done")
+            Text(ticks.line)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.leading, Theme.gutter)
+    }
+}
+
 /// The agent's task list.
 private struct TodoCard: View {
     let items: [TodoItem]
+    let live: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -2022,7 +2055,7 @@ private struct TodoCard: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: item.status.icon)
                         .font(.system(size: 10))
-                        .foregroundStyle(item.status.tint)
+                        .foregroundStyle(item.status == .inProgress && !live ? .secondary : item.status.tint)
                     Text(item.content)
                         .font(.callout)
                         .strikethrough(item.status == .completed, color: .secondary)
@@ -2038,18 +2071,28 @@ private struct TodoCard: View {
     }
 }
 
-/// The to-do list as one quiet line — "To-do list · 3 of 7 done ›" — that opens to the items.
+/// The to-do list as one quiet line — "To-do list · 3 of 7 steps done ›" — that opens to the items. Once every step
+/// is done it says that with a check mark; when the work ended before, it says how many are open.
 private struct CollapsedTodoCard: View {
     let items: [TodoItem]
+    /// The work it is for is still going on.
+    let live: Bool
     @State private var expanded = false
 
     var body: some View {
+        let done = WorkPlan.isDone(items)
+        let headline = WorkPlan.headline(items, live: live)
         VStack(alignment: .leading, spacing: 4) {
             Button {
                 withAnimation(.easeOut(duration: 0.12)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 5) {
-                    Text("To-do list · \(items.filter { $0.status == .completed }.count) of \(items.count) done")
+                    if done {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.successTint)
+                    }
+                    Text(done ? headline : "To-do list · \(headline)")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     Image(systemName: "chevron.right")
@@ -2061,7 +2104,7 @@ private struct CollapsedTodoCard: View {
             }
             .buttonStyle(.plain)
             .padding(.leading, Theme.gutter)
-            if expanded { TodoCard(items: items) }
+            if expanded { TodoCard(items: items, live: live) }
         }
     }
 }
@@ -2259,7 +2302,7 @@ struct PhaseCard: View, Equatable {
         switch state.phase {
         case .planning: Theme.accent.opacity(0.35)
         case .execution, .validation: Theme.successTint.opacity(0.4)
-        case .results: Theme.successTint.opacity(0.55)
+        case .results: (state.stepsOpen == nil ? Theme.successTint : Theme.noticeTint).opacity(0.55)
         }
     }
 
@@ -2385,15 +2428,22 @@ struct PhaseCard: View, Equatable {
 
     // MARK: Results
 
+    /// What the results are headed: not a green "completed" over a plan with steps left.
+    nonisolated static func resultsTitle(_ state: TurnPhaseState) -> String {
+        guard let open = state.stepsOpen else { return "Completed with results" }
+        return "Ended with \(open) step\(open == 1 ? "" : "s") open"
+    }
+
     private var resultsBody: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let tint = state.stepsOpen == nil ? Theme.successTint : Theme.noticeTint
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
+                Image(systemName: state.stepsOpen == nil ? "checkmark.circle.fill" : "circle.lefthalf.filled")
                     .font(.system(size: 13))
-                    .foregroundStyle(Theme.successTint)
-                Text("Completed with results")
+                    .foregroundStyle(tint)
+                Text(Self.resultsTitle(state))
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Theme.successTint)
+                    .foregroundStyle(tint)
                 Spacer()
                 if let finished = state.finishedAt {
                     Text(finished, style: .time)

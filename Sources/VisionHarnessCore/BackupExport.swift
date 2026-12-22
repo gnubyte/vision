@@ -98,7 +98,7 @@ public enum BackupExport {
             let dir = support.appendingPathComponent(name, isDirectory: true)
             guard fm.fileExists(atPath: dir.path) else { continue }
             let target = out.appendingPathComponent("app-support/\(name)", isDirectory: true)
-            try? Self.copyTree(from: dir, to: target)
+            try? Self.copyTree(from: dir, to: target, skippingTakes: true)
             record("app-support/\(name)", target)
         }
 
@@ -262,7 +262,9 @@ public enum BackupExport {
 
     /// Recursive copy that tolerates unreadable files (records nothing; a
     /// backup should not fail because one cache file is locked).
-    static func copyTree(from: URL, to: URL) throws {
+    /// `skippingTakes`: without the clips the agents recorded on the way, which can be gigabytes. (The ones on a card are
+    /// kept beside them.)
+    static func copyTree(from: URL, to: URL, skippingTakes: Bool = false) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: to, withIntermediateDirectories: true)
         guard let entries = try? fm.contentsOfDirectory(atPath: from.path) else { return }
@@ -271,8 +273,9 @@ public enum BackupExport {
             let dst = to.appendingPathComponent(entry)
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: src.path, isDirectory: &isDir) else { continue }
+            if skippingTakes, WorkFiles.isTakes(src) { continue }
             if isDir.boolValue {
-                try? copyTree(from: src, to: dst)
+                try? copyTree(from: src, to: dst, skippingTakes: skippingTakes)
             } else {
                 if fm.fileExists(atPath: dst.path) { try? fm.removeItem(at: dst) }
                 try? fm.copyItem(at: src, to: dst)

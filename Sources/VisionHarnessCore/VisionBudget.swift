@@ -302,6 +302,51 @@ public final class AttachmentStore: @unchecked Sendable {
         }
     }
 
+    /// Keep a file that may be too large to hold in memory (a video): moved here when `moving`, copied otherwise.
+    /// Named by its content like everything else, so the same clip is kept once. Nil when it can't be read or the disk
+    /// refuses. Reads the whole file, so not for the main thread.
+    public func keep(fileAt file: URL, name: String, moving: Bool = false) -> AttachmentReference? {
+        guard let digest = Self.digest(of: file) else { return nil }
+        let kept = root.appendingPathComponent("\(digest)-\(Self.keptName(name))")
+        let files = FileManager.default
+        lock.lock(); defer { lock.unlock() }
+        if files.fileExists(atPath: kept.path) {
+            if moving { try? files.removeItem(at: file) }
+        } else {
+            do {
+                try files.createDirectory(at: root, withIntermediateDirectories: true)
+                if moving {
+                    try files.moveItem(at: file, to: kept)
+                } else {
+                    // By way of another name: half a file must never be taken for the whole one.
+                    let partial = root.appendingPathComponent(".\(UUID().uuidString)")
+                    defer { try? files.removeItem(at: partial) }
+                    try files.copyItem(at: file.resolvingSymlinksInPath(), to: partial)
+                    // (Dated by when it was kept, not by when it was made: old copies are cleared out by age.)
+                    try? files.setAttributes([.modificationDate: Date()], ofItemAtPath: partial.path)
+                    try files.moveItem(at: partial, to: kept)
+                }
+            } catch {
+                return nil
+            }
+        }
+        let size = (try? files.attributesOfItem(atPath: kept.path))?[.size] as? NSNumber
+        return AttachmentReference(name: name, kind: .file, bytes: size?.intValue ?? 0, path: kept.path)
+    }
+
+    /// The first 16 hex digits of a file's SHA-256, read a piece at a time.
+    private static func digest(of file: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        do {
+            while let piece = try handle.read(upToCount: 1 << 20), !piece.isEmpty { hasher.update(data: piece) }
+        } catch {
+            return nil
+        }
+        return hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
     /// A reference to a kept attachment, for the prompt history.
     public func reference(_ attachment: MessageAttachment) -> AttachmentReference {
         let saved = save(attachment)
@@ -334,4 +379,9 @@ public struct AttachmentReference: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var isImage: Bool { kind == .image }
+
+    /// A video that can be played where it is shown (an app's recording of the work, most often).
+    public var isClip: Bool {
+        kind == .file && ["mp4", "mov", "m4v"].contains((name as NSString).pathExtension.lowercased())
+    }
 }

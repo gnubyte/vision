@@ -219,15 +219,17 @@ private struct GeneralSettings: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 TurnCapSetting()
-                Toggle(isOn: Binding(get: { model.config.offersGoalScreenshots },
-                                     set: { model.config.offersGoalScreenshots = $0 })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Offer a screenshot when a goal is done")
-                        Text("When a /goal or a queue task changed something you can see, the chat offers to take a picture of the result. Click the picture to enlarge it.")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                Picker("Show the work after each iteration", selection: Binding(
+                    get: { model.config.workPictures },
+                    set: { model.config.workPictures = $0 })) {
+                    ForEach(WorkPictures.allCases, id: \.self) { choice in
+                        Text(choice.label).tag(choice)
                     }
                 }
+                Text(model.config.workPictures.detail)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help("After a message, and after each round of a /goal or a queue task, that changed something you can see. The pictures and videos are taken by the agent with the chat's own model. It uses only what the chat may do already; anything else is offered above the message box.")
                 Stepper(value: Binding(
                     get: { model.config.maxImagesPerRequest },
                     set: { model.config.maxImagesPerRequest = $0 }), in: 1...32) {

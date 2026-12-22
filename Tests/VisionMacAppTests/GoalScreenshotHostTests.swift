@@ -5,7 +5,8 @@ import SwiftUI
 @testable import VisionHarnessCore
 
 /// The picture of a finished goal, end to end against the fake model server: when it is offered, the turn that takes
-/// it, the pictures kept in the chat, and the popup's size. And the turn cap: none unless the user sets one.
+/// it, the pictures kept in the chat, and the popup's size. And the turn cap: none unless the user sets one. (The
+/// pictures a chat shows by itself: WorkPicturesHostTests.)
 @MainActor
 final class GoalScreenshotHostTests: XCTestCase {
     private var dir: URL!
@@ -35,6 +36,7 @@ final class GoalScreenshotHostTests: XCTestCase {
                                 vault: CredentialVault(directory: dir.appendingPathComponent("vault"), store: MemoryBlobStore()))
         made.retryPolicy = RetryPolicy(delay: { _ in 0.02 })
         made.goalErrorBackoff = { _ in 0.02 }
+        made.mayRecordScreen = { false }   // whatever the Mac these run on allows
         return made
     }
 
@@ -115,7 +117,7 @@ final class GoalScreenshotHostTests: XCTestCase {
     }
 
     func testTheOfferCanBeTurnedOff() async throws {
-        config.offersGoalScreenshots = false
+        config.workPictures = .off
         let vm = transport.newSession(cwd: project.path)
         try await finishGoal("say hello on the front page", writing: "index.html", in: vm)
         try await settle()
@@ -206,6 +208,7 @@ final class GoalScreenshotHostTests: XCTestCase {
 
     func testAPictureTheGoalDrewAndLookedAtCountsAndAMockUpItWasGivenDoesNot() async throws {
         config.preset = PermissionPreset.fullAccess.rawValue
+        config.workPictures = .ask   // (by itself, the chat would show the one it drew)
         try png().write(to: project.appendingPathComponent("mockup.png"))
         let given = transport.newSession(cwd: project.path)
         try await finishGoal("tidy the notes", calling: [("view_image", #"{"file_path":"mockup.png"}"#)], in: given)
@@ -468,12 +471,13 @@ final class GoalScreenshotHostTests: XCTestCase {
         // The card has the picture as it was captured, on disk.
         let shots = try XCTUnwrap(vm.entries.last?.shots)
         XCTAssertEqual(shots.goal, "say hello on the front page")
+        XCTAssertEqual(shots.subject, "page.png")
         XCTAssertEqual(shots.pictures.count, 1)
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(shots.pictures.first?.url)), picture)
 
         // The model isn't handed the card, and the chat's Markdown names the picture.
         XCTAssertEqual(AppTransport.replayMessages(vm.entries).count, AppTransport.replayMessages(Array(vm.entries.dropLast())).count)
-        XCTAssertTrue(transport.transcriptMarkdown(of: vm).contains("Screenshot of the finished work"))
+        XCTAssertTrue(transport.transcriptMarkdown(of: vm).contains("Screenshot of page.png:"))
 
         // After a relaunch it is still there.
         transport.log.flush(wait: true)
@@ -484,6 +488,39 @@ final class GoalScreenshotHostTests: XCTestCase {
         XCTAssertEqual(kept, shots)
         XCTAssertNotNil(kept.pictures.first?.url)
         XCTAssertNil(reopened.screenshotOffer)
+    }
+
+    /// A result that moves: the agent shows it with a video, which the card plays, also after a relaunch.
+    func testAClipOfTheResultIsShownAndKept() async throws {
+        let video = project.appendingPathComponent("demo.mp4")
+        try await DrawnClips.make(at: video)
+        let vm = transport.newSession(cwd: project.path)
+        try await finishGoal("say hello on the front page", writing: "index.html", in: vm)
+        try await waitUntil("the offer") { vm.screenshotOffer != nil }
+
+        FakeModelServer.reset { seen, _ in
+            seen.messages.contains { ($0["content"] ?? "").contains("Loaded demo.mp4") } ? .text("The hello slides in.")
+                : .toolCall("record_video", #"{"file":"demo.mp4"}"#)
+        }
+        XCTAssertTrue(transport.takeGoalScreenshot(vm))
+        try await waitUntil("the clip") { !vm.running && vm.entries.last?.shots != nil }
+
+        let shots = try XCTUnwrap(vm.entries.last?.shots)
+        XCTAssertEqual(shots.pictures.map(\.name), ["demo.mp4"], "the clip, not the frames the model was given of it")
+        XCTAssertEqual(shots.pictures.map(\.isClip), [true])
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(shots.pictures.first?.url)), try Data(contentsOf: video))
+        XCTAssertNotEqual(shots.pictures.first?.path, video.path, "the chat has a copy of its own")
+        let call = try XCTUnwrap(vm.entries.last { $0.tool?.name == "record_video" }?.tool)
+        XCTAssertEqual(call.clips, shots.pictures, "the call's own card plays it too")
+        XCTAssertTrue(call.images.isEmpty)
+        XCTAssertTrue(transport.transcriptMarkdown(of: vm).contains("Video of demo.mp4:"))
+
+        transport.log.flush(wait: true)
+        transport = makeTransport()
+        let reopened = try XCTUnwrap(transport.sessions.first { $0.id == vm.id })
+        transport.hydrate(reopened)
+        XCTAssertEqual(reopened.entries.compactMap(\.shots).first, shots)
+        XCTAssertNotNil(reopened.entries.last { $0.tool?.name == "record_video" }?.tool?.clips.first?.url)
     }
 
     func testARunThatTookNoPictureOffersAgain() async throws {
@@ -605,6 +642,10 @@ final class GoalScreenshotHostTests: XCTestCase {
         let rows = AppTransport.logRows(for: [ChatEntry(kind: .shots(shots))], sessionID: "s")
         XCTAssertEqual(rows.map(\.kind), ["shots"])
         XCTAssertEqual(AppTransport.replayEntries(rows).first?.shots, shots)
+        let named = WorkShots(goal: "ship it", subject: "localhost:3000", pictures: shots.pictures)
+        let namedRows = AppTransport.logRows(for: [ChatEntry(kind: .shots(named))], sessionID: "s")
+        XCTAssertEqual(AppTransport.replayEntries(namedRows).first?.shots, named)
+        XCTAssertEqual(shots.what, "the finished work", "a card from before it said what it is of")
         XCTAssertNil(WorkShots(goal: "g", stored: "not json"))
         XCTAssertNil(WorkShots(goal: "g", stored: "[]"))
         XCTAssertNil(WorkShots(goal: "g", stored: nil))
@@ -795,16 +836,30 @@ final class GoalScreenshotHostTests: XCTestCase {
 
     func testTheSettingsAreKept() {
         config.turnStepCap = 250
-        config.offersGoalScreenshots = false
+        XCTAssertEqual(config.workPictures, .automatic, "unless the user says otherwise")
+        config.workPictures = .ask
         let store = UserDefaults(suiteName: defaultsSuite)!
         var again = AppConfig(defaults: store, secrets: MemorySecretStore())
         XCTAssertEqual(again.turnStepCap, 250)
-        XCTAssertFalse(again.offersGoalScreenshots)
+        XCTAssertEqual(again.workPictures, .ask)
         config.turnStepCap = nil
         again = AppConfig(defaults: store, secrets: MemorySecretStore())
         XCTAssertNil(again.turnStepCap, "off is off again after a relaunch")
         // A number out of range in the settings file is brought into it rather than stopping every turn at once.
         store.set(0, forKey: "turn.stepCap.v1")
         XCTAssertEqual(AppConfig(defaults: store, secrets: MemorySecretStore()).turnStepCap, 5)
+    }
+
+    func testTheOldSwitchForTheOfferIsCarriedOver() {
+        let store = UserDefaults(suiteName: defaultsSuite)!
+        func pictures() -> WorkPictures { AppConfig(defaults: store, secrets: MemorySecretStore()).workPictures }
+        store.set(false, forKey: "goal.offerScreenshot.v1")
+        XCTAssertEqual(pictures(), .off, "off stays off")
+        store.set(true, forKey: "goal.offerScreenshot.v1")
+        XCTAssertEqual(pictures(), .automatic)
+        // What is chosen from now on counts more.
+        store.set(false, forKey: "goal.offerScreenshot.v1")
+        config.workPictures = .ask
+        XCTAssertEqual(pictures(), .ask)
     }
 }

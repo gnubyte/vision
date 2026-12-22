@@ -156,41 +156,25 @@ public struct WebFetchTool: ToolExecutor {
 
 public struct TodoWriteTool: ToolExecutor {
     public static let name = "todo_write"
+    // Nothing is required: a call sends the plan, or only what changed in it.
     public static let spec = ToolSpec(
         name: name,
-        description: "Create or replace the structured task list for the current session. Items: {content, status: pending|in_progress|completed}. Use for multi-step work so progress is visible to the user.",
+        description: "The plan the user follows a long job by. Write it once: todos = [{content, status: pending|in_progress|completed}]. After that send only what changed, by step number: current = the step you are starting (before you start it), done = steps that are finished and checked (right away, not at the end), drop = steps that aren't needed. {\"done\":[2],\"current\":3} ticks step 2 and starts step 3. Send todos again to add or reword steps, or for a new plan; an empty list clears it.",
         parameters: """
-        {"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["content","status"]},"description":"The complete updated task list"}},"required":["todos"]}
+        {"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["content","status"]},"description":"The plan's steps in order, to write or rewrite it. Leave it out to tick steps"},"done":{"type":"array","items":{"type":"integer"},"description":"Numbers of the steps that are finished and checked"},"current":{"type":"integer","description":"Number of the step you are starting now"},"drop":{"type":"array","items":{"type":"integer"},"description":"Numbers of steps that aren't needed any more"}}}
         """
     )
 
     public func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
-        guard let data = args.raw.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data),
-              let dict = obj as? [String: Any],
-              let items = dict["todos"] as? [[String: Any]] else {
-            return .init(output: "Error: 'todos' array required.")
+        let sent: [String: Any]
+        switch (args.raw.data(using: .utf8)).flatMap({ try? JSONSerialization.jsonObject(with: $0) }) {
+        case let fields as [String: Any]: sent = fields
+        // Some models send the list by itself.
+        case let list as [Any]: sent = ["todos": list]
+        default: sent = [:]
         }
-        let parsed: [TodoItem] = items.enumerated().compactMap { i, it in
-            guard let content = it["content"] as? String, !content.isEmpty else { return nil }
-            let status: TodoItem.Status
-            switch (it["status"] as? String)?.lowercased() {
-            case "in_progress", "inprogress": status = .inProgress
-            case "completed", "done": status = .completed
-            default: status = .pending
-            }
-            return TodoItem(id: "\(i + 1)", content: content, status: status)
-        }
-        let summary = parsed.map {
-            let mark: String
-            switch $0.status {
-            case .pending: mark = "☐"
-            case .inProgress: mark = "◐"
-            case .completed: mark = "✓"
-            }
-            return "\(mark) \($0.content)"
-        }.joined(separator: "\n")
-        return .init(output: summary.isEmpty ? "Task list cleared." : "Task list updated:\n\(summary)",
-                     todos: parsed.isEmpty ? [] : parsed)
+        let outcome = WorkPlan.apply(sent, to: context.todos, isOurs: context.todosAreCurrent,
+                                     isAGuess: context.todosAreAGuess)
+        return .init(output: outcome.output, todos: outcome.items)
     }
 }

@@ -22,6 +22,52 @@ enum ImageThumbnails {
         return CGImageDestinationFinalize(dest) ? out as Data : nil
     }
 
+    /// What a tool's card keeps of a picture: a small copy, or a GIF as it is, for the popup to play (unless it is huge).
+    static func card(from data: Data) -> Data {
+        if data.count < 12_000_000, isAnimated(data) { return data }
+        return make(from: data) ?? data
+    }
+
+    /// A picture as a card keeps it that the chat puts there by itself, after every turn: sharp in the popup, and a tenth of
+    /// what the capture of a large screen takes. A small one stays as it is, and so does a GIF, which plays.
+    static func forCard(_ picture: MessageAttachment) -> MessageAttachment {
+        let data = picture.data
+        guard data.count > 1_000_000, !isAnimated(data), let smaller = onWhite(data, maxEdge: 2_000),
+              smaller.count < data.count else { return picture }
+        let name = (picture.name as NSString).deletingPathExtension + ".jpg"
+        return MessageAttachment(kind: .image, name: name, data: smaller)
+    }
+
+    /// The picture as a JPEG of at most `maxEdge` pixels on its long side. What is see-through (the corners of a window)
+    /// becomes white: a JPEG would make it black.
+    private static func onWhite(_ data: Data, maxEdge: Int) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxEdge,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        let whole = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(whole)
+        context.draw(image, in: whole)
+        let out = NSMutableData()
+        guard let drawn = context.makeImage(),
+              let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, drawn, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? out as Data : nil
+    }
+
+    /// Whether it is a GIF with more than one picture in it.
+    static func isAnimated(_ data: Data) -> Bool {
+        guard data.starts(with: Array("GIF8".utf8)), let source = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
+        return CGImageSourceGetCount(source) > 1
+    }
+
     /// The picture decoded at most `maxEdge` pixels on its long side (ImageIO decodes it at that size, without the
     /// full-size bitmap), shown at that pixel size.
     static func image(from data: Data, maxEdge: Int) -> NSImage? {
@@ -39,7 +85,21 @@ enum ImageThumbnails {
 struct EnlargedImage: Identifiable {
     let id = UUID()
     let data: Data
-    var name: String = "Image"
+    var name: String
+    /// A clip instead of a picture: the file to play.
+    let clip: URL?
+
+    init(data: Data, name: String = "Image") {
+        self.data = data
+        self.name = name
+        clip = nil
+    }
+
+    init(clip: URL, name: String) {
+        data = Data()
+        self.name = name
+        self.clip = clip
+    }
 }
 
 /// The picture a chat shows large in a popup. The chat holds it, and presents the popup (`enlargesPictures`), not the
@@ -58,7 +118,11 @@ private struct EnlargesPictures: ViewModifier {
         content
             .environment(picture)
             .sheet(item: $picture.item) { item in
-                EnlargedImageSheet(item: item) { picture.item = nil }
+                if let clip = item.clip {
+                    ClipSheet(file: clip, name: item.name) { picture.item = nil }
+                } else {
+                    EnlargedImageSheet(item: item) { picture.item = nil }
+                }
             }
     }
 }
@@ -183,7 +247,10 @@ struct EnlargedImageSheet: View {
                            ?? CGSize(width: 1440, height: 860))
         let fitted = fit.size
         VStack(spacing: 10) {
-            if let image = NSImage(data: item.data) {
+            if ImageThumbnails.isAnimated(item.data) {
+                PlayingPicture(data: item.data)
+                    .imageMenu(.data(item.data), name: item.name)
+            } else if let image = NSImage(data: item.data) {
                 if fit.scrolls {
                     ScrollView(.vertical) {
                         Image(nsImage: image).resizable().scaledToFit()
@@ -248,6 +315,7 @@ private struct ToolFrameThumbnail: View {
                 Image(nsImage: image)
                     .resizable()
                     .scaledToFit()
+                    .overlay { if ImageThumbnails.isAnimated(data) { PlayMark(height: Self.height) } }
             } else {
                 Rectangle()
                     .fill(Theme.surface)
