@@ -480,6 +480,8 @@ public struct ProcessStartTool: ToolExecutor {
         }
         let cwdRaw = Self.string(args, "cwd")
         let cwd = context.policy.resolve(cwdRaw ?? ".").url
+        // It is a shell command like any other: not over a file another agent has, or a folder others are at work in.
+        if let refusal = await context.refusal(running: command, in: cwd).refusal { return refusal }
         let cols = UInt16(clamping: min(400, max(20, Self.int(args, "cols", default: 160))))
         let rows = UInt16(clamping: min(200, max(8, Self.int(args, "rows", default: 50))))
 

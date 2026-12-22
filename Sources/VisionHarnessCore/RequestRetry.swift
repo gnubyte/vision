@@ -38,15 +38,20 @@ public struct RetryPolicy: Sendable {
     /// Wait out a used-up plan allowance (Kimi Code's five-hour or weekly window, a coding plan's usage limit) and
     /// carry on by itself once it resets. False: such a refusal ends the turn at once.
     public var waitsOutUsageLimits: Bool
+    /// Give up (surface the error) rather than wait longer than this before another try: a server can ask for an hour,
+    /// a used-up plan for days. Nil = wait as long as it takes. A subagent that can move to another server sets this.
+    public var longestWait: TimeInterval?
 
     public init(enabled: Bool = true,
                 delay: @escaping @Sendable (Int) -> TimeInterval = RequestRetry.backoff(attempt:),
                 maxFailures: Int? = nil,
-                waitsOutUsageLimits: Bool = true) {
+                waitsOutUsageLimits: Bool = true,
+                longestWait: TimeInterval? = nil) {
         self.enabled = enabled
         self.delay = delay
         self.maxFailures = maxFailures
         self.waitsOutUsageLimits = waitsOutUsageLimits
+        self.longestWait = longestWait
     }
 
     /// Retry transient failures indefinitely with the standard backoff.

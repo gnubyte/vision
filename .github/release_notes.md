@@ -18,6 +18,39 @@ The Mac app is ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.26.0 — subagents on the model you already use
+
+**Allow subagents, per provider**
+
+- **The primary can run its own subagents.** Every model in **Settings ▸ AI
+  Models** has a **Subagent** switch, the primary included. With one provider,
+  the chat hands out parts of a job and they run side by side, next to it,
+  under the same address and key.
+- **How many, and which model.** Under each model that allows subagents you
+  set how many work at a time, and optionally another model of the same
+  provider for them, a cheaper or faster one. The route's editor has the same
+  in a **Subagents** section.
+- **Off means off.** Your choice is remembered whichever model leads. When no
+  model allows subagents, the chat isn't offered them at all. The card in
+  Settings, the model menu and `/agents` say where subagents run, or that they
+  are off and how to turn them on.
+- **Nothing changes until you choose.** A model you never set this for behaves
+  as before: the primary runs subagents, the others don't.
+
+**Work that doesn't collide**
+
+- **Agents name their files.** A file one agent is changing is refused to the
+  others until it is done, in every chat that works in that folder. Subagents
+  can't switch branches, stash or reset while others are at work in it.
+- **`delegate` puts tasks in order.** Tasks that name the same file, or need
+  another's result, run one after the other; the rest run side by side. The
+  report lists the files each one changed.
+- **A provider that says "slow down" is listened to.** It gets no new subagents
+  until it has rested, then fewer at a time, building up again. The chat you are
+  talking to is answered before its subagents, and chats share the places.
+- **The bar above the composer** no longer says subagents wait for a server while
+  they work on the only one there is.
+
 ## What's new in 0.25.0 — a picture of what a goal made, and chats that run until they're done
 
 **See the result**

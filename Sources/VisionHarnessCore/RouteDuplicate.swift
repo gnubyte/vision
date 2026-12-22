@@ -14,12 +14,18 @@ extension ProviderProfile {
     /// has. It starts out like a route that was just added — switched on, with no role (not a subagent server, not
     /// a backup; never the primary, which isn't stored on the route) — and without the key, which lives in the
     /// Keychain, not on the route.
+    ///
+    /// Two things about subagents need a choice. A "no" to them is kept: like the plan's terms it says what may be done
+    /// with this account, and a copy that quietly allowed it again (as a primary with nothing chosen does) would undo
+    /// it. The separate model for subagents is not: a copy is made to try another model, and its subagents should use
+    /// that one until the user picks something else.
     public func duplicate(among routes: [ProviderProfile]) -> ProviderProfile {
         var copy = self
         copy.name = Self.copyName(for: name, among: routes)
         copy.apiKey = nil
         copy.enabled = nil
-        copy.subagentWorker = nil
+        copy.subagentWorker = subagentWorker == false ? false : nil
+        copy.subagentModel = nil
         copy.backup = nil
         return copy
     }

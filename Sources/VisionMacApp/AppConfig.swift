@@ -84,12 +84,14 @@ public final class AppConfig {
     }
     /// Identity of the active route: `"<provider name>|<model>"`. The active
     /// route is the *main model*: the chat talks to it and it hands out subagent
-    /// tasks. Routes flagged `subagentWorker` take those tasks (see `AgentFleet`).
+    /// tasks. Routes that allow subagents take those tasks, the main one included
+    /// (see `allowsSubagents` and `AgentFleet`).
     public var activeRoute: String? {
         didSet { save(activeRoute, Keys.activeModel); routesChanged() }
     }
     /// When every subagent server is busy, let subagents use the main model's
-    /// server too. False keeps it free for the main agent.
+    /// server too. False keeps it free for the main agent. Means something only
+    /// when the main route allows subagents and other routes take them as well.
     public var subagentsUsePrimary: Bool = true {
         didSet { save(subagentsUsePrimary, Keys.subagentsUsePrimary); routesChanged() }
     }
@@ -308,8 +310,9 @@ public final class AppConfig {
     /// When a route of the same name and model exists and `isSame` says it is this one (the same box; the same
     /// plan with the same key), it is updated with what the guide knows — its address, certificate and key, and its
     /// privacy when `privacyChosen` — and keeps everything else the user set on it: context window, thinking,
-    /// temperature, headers, subagents at a time, interactive-only, roles. One that isn't the same is left alone,
-    /// and the new route gets a name of its own ("Strix Halo (evo-x2) 2"). The key goes to the Keychain.
+    /// temperature, headers, subagents (allowed, how many at once, their model), interactive-only, roles. One that
+    /// isn't the same is left alone, and the new route gets a name of its own ("Strix Halo (evo-x2) 2"). The key goes
+    /// to the Keychain.
     @discardableResult
     public func saveGuided(_ route: ProviderProfile, key: String, privacyChosen: Bool,
                            isSame: (ProviderProfile) -> Bool) -> (route: ProviderProfile, isNew: Bool) {
@@ -386,8 +389,9 @@ public final class AppConfig {
     /// serve subagents. Read by the settings and the model menu.
     public var mainRoute: ProviderProfile? { providers.first { $0.routeID == activeRoute } }
 
-    /// Routes flagged to serve subagents, the main model excluded (it cannot
-    /// be its own worker) and so are routes that are switched off. The fleet
+    /// Routes flagged to serve subagents, the main model excluded (it is the
+    /// fleet's primary, not one of its workers — see `mainTakesSubagents`) and
+    /// so are routes that are switched off. The fleet
     /// may still collapse machines that are the same server — see
     /// `AppTransport.workerRoutes`.
     public var flaggedWorkers: [ProviderProfile] {
@@ -442,6 +446,47 @@ public final class AppConfig {
         mainRoute.flatMap { $0.isInteractiveOnly ? $0 : nil }
     }
 
+    // MARK: Subagents
+
+    /// Whether subagents may run on a route: the user's choice on it or, when they never made one, whether it is the
+    /// main model (a lone model has always run its own subagents). A chat-only route can't run the tools a subagent
+    /// needs, whatever is stored on it. A switched-off route still says what its switch says; it just takes none.
+    public func allowsSubagents(_ route: ProviderProfile) -> Bool {
+        !route.isGuardianChatOnly && route.allowsSubagents(leading: route.routeID == activeRoute)
+    }
+
+    /// How many subagents may work on a route at once.
+    public func subagentLimit(_ route: ProviderProfile) -> Int {
+        route.subagentLimit(leading: route.routeID == activeRoute)
+    }
+
+    /// Whether subagents may run on the main model's own provider, next to the chat.
+    public var mainTakesSubagents: Bool {
+        guard let main = mainRoute else { return false }
+        return allowsSubagents(main)
+    }
+
+    /// The routes subagents run on, in the order they are used: the others, then the main one when it allows them
+    /// (alone, or also as overflow for the others). Empty: subagents are off.
+    public var subagentRoutes: [ProviderProfile] {
+        var routes = workerRoutes
+        if let main = mainRoute, allowsSubagents(main), routes.isEmpty || subagentsUsePrimary { routes.append(main) }
+        return routes
+    }
+
+    /// Whether more work at once on a route costs more or runs into a limit sooner: a service that bills by use, or
+    /// a plan with a quota. Your own hardware is neither.
+    public nonisolated static func isMetered(_ route: ProviderProfile) -> Bool {
+        route.kind == .bedrock || route.kind == .guardian || route.isInteractiveOnly || !route.isSelfHosted
+    }
+
+    /// The model subagents use on a route when it isn't the route's own; nil when it is (nothing set, a blank, or
+    /// the same model again).
+    public nonisolated static func otherSubagentModel(of route: ProviderProfile) -> String? {
+        let model = (route.subagentModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.isEmpty || model == route.model ? nil : model
+    }
+
     /// How a route is named next to a subagent: the route's own name (e.g. "Spark 2").
     public nonisolated static func routeLabel(_ route: ProviderProfile) -> String {
         route.name.isEmpty ? route.model : route.name
@@ -474,13 +519,15 @@ public final class AppConfig {
     /// main model stays in it as a subagent server, so swapping who leads never
     /// drops a machine: three servers before, three servers after. Its own
     /// settings are untouched, and a route that was a subagent server keeps
-    /// that flag for when it steps down again.
+    /// that flag for when it steps down again. One the user said no to for
+    /// subagents stays off them.
     public func makeMain(_ routeID: String) {
         guard routeID != activeRoute, let index = providers.firstIndex(where: { $0.routeID == routeID }) else { return }
         // The main model is always switched on.
         if !providers[index].isEnabled { providers[index].enabled = nil }
         if let old = providers.firstIndex(where: { $0.routeID == activeRoute }),
-           !providers[old].isSubagentWorker,
+           // Only a route nobody decided about: a stored no is the user's.
+           providers[old].subagentWorker == nil,
            // A fleet exists when some route besides the current main serves subagents — the route
            // about to become main included: {A main, B worker} must stay two servers after B leads.
            providers.contains(where: { $0.isEnabled && $0.isSubagentWorker && $0.routeID != activeRoute }) {
@@ -489,11 +536,12 @@ public final class AppConfig {
         activeRoute = routeID
     }
 
-    /// Tick or untick "use for subagents" on a route.
+    /// Allow subagents on a route, or not. Both answers are stored, so a route the user said no to stays off
+    /// subagents when it becomes the main model too.
     public func setSubagentWorker(_ routeID: String, _ on: Bool) {
         guard let index = providers.firstIndex(where: { $0.routeID == routeID }),
-              providers[index].isSubagentWorker != on else { return }
-        providers[index].subagentWorker = on ? true : nil
+              providers[index].subagentWorker != on else { return }
+        providers[index].subagentWorker = on
     }
 
     /// How many subagents may work on a route at once (nil = the default).
@@ -501,6 +549,16 @@ public final class AppConfig {
         guard let index = providers.firstIndex(where: { $0.routeID == routeID }),
               providers[index].subagentParallel != count else { return }
         providers[index].subagentParallel = count
+    }
+
+    /// The model subagents use on a route; nil, a blank or the route's own model = the route's own.
+    public func setSubagentModel(_ routeID: String, _ model: String?) {
+        guard let index = providers.firstIndex(where: { $0.routeID == routeID }) else { return }
+        var edited = providers[index]
+        edited.subagentModel = model
+        let value = Self.otherSubagentModel(of: edited)
+        guard providers[index].subagentModel != value else { return }
+        providers[index].subagentModel = value
     }
 
     private func routesChanged() {

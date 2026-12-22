@@ -521,6 +521,7 @@ struct ProviderEditor: View {
                         .font(.caption).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                subagentsSection
                 Section("Custom Headers") {
                     ForEach($headerRows) { $row in
                         HStack(spacing: 8) {
@@ -597,6 +598,76 @@ struct ProviderEditor: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// Whether this route leads, which decides what "never chosen" means for subagents: it is the main model, or a new
+    /// route (saving one makes it the main model).
+    private var leads: Bool {
+        original.routeID == model.config.activeRoute
+            || !model.config.providers.contains { $0.routeID == original.routeID }
+    }
+
+    /// Whether subagents may run here, how many at once, and which model they use.
+    @ViewBuilder
+    private var subagentsSection: some View {
+        let allowed = !draft.isGuardianChatOnly && draft.allowsSubagents(leading: leads)
+        Section("Subagents") {
+            Toggle("Allow subagents", isOn: Binding(get: { allowed }, set: { draft.subagentWorker = $0 }))
+                .disabled(draft.isGuardianChatOnly)
+            Text(draft.isGuardianChatOnly
+                 ? "This model can only chat: it can't run the tools a subagent needs."
+                 : "The chat hands parts of a job to subagents, which run side by side. While this is the primary model they work next to the chat, under the same address and key; otherwise this route takes them for whichever model leads.")
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if allowed { subagentRows }
+        }
+    }
+
+    @ViewBuilder
+    private var subagentRows: some View {
+        Picker("At the same time", selection: Binding(
+            get: { draft.subagentLimit(leading: leads) },
+            set: { draft.subagentParallel = $0 })) {
+            ForEach(AppConfig.subagentChoices(for: draft, leading: leads), id: \.self) { count in
+                Text("\(count)").tag(count)
+            }
+        }
+        if !AppConfig.isMetered(draft) {
+            Text(AppConfig.oneSlotAdvice)
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        TextField("Subagents' model", text: Binding(get: { draft.subagentModel ?? "" }, set: { draft.subagentModel = $0 }),
+                  prompt: Text("same as above"))
+            .font(Theme.mono(11)).fontDesign(.monospaced)
+        if !models.isEmpty {
+            Picker("Discovered", selection: Binding(
+                get: { AppConfig.otherSubagentModel(of: draft) ?? "" },
+                set: { draft.subagentModel = $0 })) {
+                Text("Same as above").tag("")
+                ForEach(AppConfig.subagentModelChoices(for: draft, served: models), id: \.self) { Text($0).tag($0) }
+            }
+        }
+        Text("Leave blank for the model above. Another one the same server offers can be cheaper or faster; its context window is the server's figure, not the one set above. A server of your own that serves a single model keeps using that one.")
+            .font(.caption).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        if let cost = AppConfig.subagentCost(of: [draft]) {
+            Text(cost)
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// What is typed in the editor, as it is stored: no stray spaces, the key left out (it lives in the Keychain),
+    /// and a model for subagents only when it is another one than the route's own.
+    nonisolated static func tidied(_ draft: ProviderProfile) -> ProviderProfile {
+        var profile = draft
+        profile.apiKey = nil
+        profile.name = profile.name.trimmingCharacters(in: .whitespaces)
+        profile.model = profile.model.trimmingCharacters(in: .whitespaces)
+        profile.baseURL = profile.baseURL.trimmingCharacters(in: .whitespaces)
+        profile.subagentModel = AppConfig.otherSubagentModel(of: profile)
+        return profile
+    }
+
     /// The self-signed certificate this route trusts, with a way to forget it — or, when the server showed one
     /// this Mac doesn't trust, the fingerprint and a way to trust it.
     @ViewBuilder
@@ -660,11 +731,7 @@ struct ProviderEditor: View {
     }
 
     private func save() {
-        var profile = draft
-        profile.apiKey = nil
-        profile.name = profile.name.trimmingCharacters(in: .whitespaces)
-        profile.model = profile.model.trimmingCharacters(in: .whitespaces)
-        profile.baseURL = profile.baseURL.trimmingCharacters(in: .whitespaces)
+        var profile = Self.tidied(draft)
         let config = model.config
 
         if profile.name.isEmpty || profile.model.isEmpty || profile.baseURL.isEmpty {
@@ -698,7 +765,7 @@ struct ProviderEditor: View {
         profile.isPrivate = AppConfig.privacy(after: profile, was: original)
 
         // A new route becomes the main model; editing an existing one leaves it what it was — the
-        // main model, a spare, or a subagent server — in its place in the list.
+        // main model, a spare — in its place in the list, with subagents as chosen here.
         if existed {
             config.replace(original, with: profile)
             if profile.routeID != original.routeID { config.setAPIKey("", for: original) }

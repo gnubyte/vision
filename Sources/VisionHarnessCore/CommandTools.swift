@@ -23,6 +23,15 @@ public struct RunShellCommandTool: ToolExecutor {
         guard let command = Self.string(args, "command"), !command.isEmpty else {
             return .init(output: "Error: command is required.")
         }
+        // Not when it would change a file another agent has, or the whole folder under agents at work in it.
+        let shared = await context.refusal(running: command, in: context.workspace)
+        if let refusal = shared.refusal { return refusal }
+        let result = await run(command, args: args, in: context)
+        guard let note = shared.note else { return result }
+        return ToolResult(output: result.output + "\n" + note, files: result.files, failed: result.failed)
+    }
+
+    private func run(_ command: String, args: JSONString, in context: ToolContext) async -> ToolResult {
         let timeoutSec = min(600, max(5, Self.int(args, "timeout", default: 120)))
         // A timeout the model chose says how long it expects this to take, quiet stretches included.
         let idle = PTY.idleLimit(TimeInterval(timeoutSec), explicitTimeout: JSONArgs.dictionary(args)["timeout"] != nil)

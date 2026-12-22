@@ -188,6 +188,9 @@ public struct EngineConfig: Sendable {
     /// The chat that owns the background processes this run starts (handed to the tools as
     /// `ToolContext.processOwner`; a subagent keeps its parent's).
     public var processOwner: String?
+    /// Who this run is to the other agents in the folder (see `WorkspaceClaims`). Set for a subagent's run; nil = the
+    /// chat's own agent.
+    var claimant: Claimant?
     /// How many pictures one request may carry, and how much of the window they may take. Older pictures roll
     /// off (see `ImageRollOff`); a server that names a lower limit corrects this for the rest of the run.
     public var imageBudget: ImageBudget = .standard
@@ -268,6 +271,8 @@ public struct Engine: Sendable {
     /// Messages the user sends while this engine runs: read before each model call, so the model can change course
     /// mid-run instead of the message waiting for the run to end. Nil: no steering.
     public let steering: SteeringInbox?
+    /// Which files agents are changing right now, shared by every chat of the app. Nil = nobody keeps track.
+    public let claims: WorkspaceClaims?
 
     public init(client: any LLMClient,
                 registry: ToolRegistry,
@@ -287,9 +292,11 @@ public struct Engine: Sendable {
                 roster: AgentRoster? = nil,
                 agentTypes: AgentCatalog? = nil,
                 fileLedger: FileLedger = FileLedger(),
-                steering: SteeringInbox? = nil) {
+                steering: SteeringInbox? = nil,
+                claims: WorkspaceClaims? = nil) {
         self.fileLedger = fileLedger
         self.steering = steering
+        self.claims = claims
         self.client = client
         self.registry = registry
         self.systemPrompt = systemPrompt
@@ -339,6 +346,13 @@ public struct Engine: Sendable {
                     circles earlierCircles: CircleWatch? = nil,
                     progress: RunProgress? = nil,
                     sink: @escaping @Sendable (EngineEvent) -> Void) async throws -> RunResult {
+        // The chat's own agent is at work in the folder for as long as it runs. It claims no files. (A subagent is
+        // entered by whoever started it, for its whole task.)
+        let claimant = config.claimant ?? Claimant(id: "chat:" + (config.processOwner ?? "-"), name: "the main agent",
+                                                   chat: config.processOwner, isSubagent: false)
+        if config.claimant == nil { claims?.begin(claimant, in: workspace) }
+        defer { if config.claimant == nil { claims?.end(claimant) } }
+
         var messages = input
         progress?.begin(baseCount: input.count)
         if !userText.isEmpty || !userAttachments.isEmpty {
@@ -354,7 +368,7 @@ public struct Engine: Sendable {
         }
         // Background agents that finished since the last turn report in.
         // (Taken first, then noted: `progress?.noteReports(take…())` would not take them at all without a tracker.)
-        let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents)
+        let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents, workspace: workspace)
         progress?.noteReports(reports)
         progress?.update(messages, progressed: false)
         var usage: LLMUsage? = nil
@@ -400,7 +414,7 @@ public struct Engine: Sendable {
         // Gives the model the reports of the background agents that have finished. One that failed is a failure like any
         // other call's: a model that starts it again each time is going in circles.
         func handOverReports() -> [BackgroundAgents.Job] {
-            let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents)
+            let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents, workspace: workspace)
             guard !reports.isEmpty else { return [] }
             progress?.noteReports(reports)
             progress?.update(messages)
@@ -434,7 +448,8 @@ public struct Engine: Sendable {
                         retry: config.retry, visionEnabled: config.visionEnabled,
                         temperature: config.temperature, maxOutputTokens: config.maxOutputTokens,
                         unattended: config.unattended, fileLedger: fileLedger,
-                        processOwner: config.processOwner)
+                        processOwner: config.processOwner,
+                        claims: claims, claimant: claimant)
         }
 
         // What the user sent while the run works joins the conversation here, between steps — never between a tool
@@ -589,6 +604,8 @@ public struct Engine: Sendable {
                     // The backoff, or what the server (or another chat on the route) asked for if longer, spread so
                     // chats that failed together don't retry together.
                     let delay = RequestRetry.wait(backoff: config.retry.delay(failures), after: error)
+                    // Longer than this run is to wait on one server: another one may take the task now.
+                    if let longest = config.retry.longestWait, delay > longest { throw error }
                     sink(.retrying(attempt: failures, delay: delay, reason: RequestRetry.reason(for: error)))
                     if let override = RequestRetry.sleepOverride {
                         override(delay)
@@ -1088,13 +1105,15 @@ public struct Engine: Sendable {
         !takeBackgroundResults(&messages, from: pool).isEmpty
     }
 
-    /// Like `appendBackgroundResults`, returning the jobs whose reports were taken.
+    /// Like `appendBackgroundResults`, returning the jobs whose reports were taken. The files they changed are named
+    /// relative to `workspace`.
     @discardableResult
-    static func takeBackgroundResults(_ messages: inout [LLMMessage], from pool: BackgroundAgents?) -> [BackgroundAgents.Job] {
+    static func takeBackgroundResults(_ messages: inout [LLMMessage], from pool: BackgroundAgents?,
+                                      workspace: URL? = nil) -> [BackgroundAgents.Job] {
         guard let pool else { return [] }
         let finished = pool.takeUnreported()
         guard !finished.isEmpty else { return [] }
-        let notice = BackgroundAgents.notice(for: finished)
+        let notice = BackgroundAgents.notice(for: finished, workspace: workspace)
         if let last = messages.indices.last, messages[last].role == .user {
             messages[last].content = (messages[last].content ?? "") + "\n\n" + notice
         } else {
@@ -1127,10 +1146,11 @@ public struct Engine: Sendable {
         var timeout = call.name == AgentTool.name || call.name == DelegateTool.name
             ? max(config.toolTimeout, 3_600) : config.toolTimeout
         // A shell command has a timeout of its own, which the model may set as high as 600s: the watchdog waits
-        // a little longer than that, so the command's real output comes back instead of a bare "timed out".
+        // a little longer than that, so the command's real output comes back instead of a bare "timed out". And it may
+        // wait first for a file another agent is changing.
         if call.name == RunShellCommandTool.name {
             let asked = min(600, max(5, JSONArgs.int(arguments, "timeout", default: 120)))
-            timeout = max(timeout, TimeInterval(asked + 15))
+            timeout = max(timeout, TimeInterval(asked + 15) + (claims == nil ? 0 : WorkspaceClaims.longestWait))
         }
         // A Meshy model waits for Meshy as long as the call asked (up to 25 minutes), then downloads it: the watchdog
         // gives it that and room to save the file, so the model the user paid for isn't dropped at the default limit.

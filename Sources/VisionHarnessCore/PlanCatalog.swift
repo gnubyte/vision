@@ -306,14 +306,18 @@ public enum PlanCatalog {
     ]
 
     /// The routes with any retired model moved to its replacement (a context window pinned to the old model goes
-    /// back to Auto), and each move made. Only routes recognised as a plan's (by address) are touched. A route's
+    /// back to Auto), and each move made. The model a route's subagents use moves the same way; that is no part of the
+    /// route's identity, so it isn't among the moves. Only routes recognised as a plan's (by address) are touched. A route's
     /// identity is its name and model, so whoever stored the old one (the main-model setting, the route's key in the
     /// Keychain) must follow it: `moves` says from what to what.
     public static func movingOffRetiredModels(_ routes: [ProviderProfile])
         -> (routes: [ProviderProfile], moves: [(from: ProviderProfile, to: ProviderProfile)]) {
         var moves: [(from: ProviderProfile, to: ProviderProfile)] = []
         let moved = routes.map { route -> ProviderProfile in
-            guard let plan = plan(for: route), let next = retiredModels[plan.id]?[route.model] else { return route }
+            guard let plan = plan(for: route), let retired = retiredModels[plan.id] else { return route }
+            var route = route
+            if let forSubagents = route.subagentModel, let next = retired[forSubagents] { route.subagentModel = next }
+            guard let next = retired[route.model] else { return route }
             var updated = route
             updated.model = next
             updated.contextWindow = nil

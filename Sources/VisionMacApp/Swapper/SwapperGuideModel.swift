@@ -35,7 +35,7 @@ enum ModelRole: String, CaseIterable, Identifiable {
 
     var detail: String {
         switch self {
-        case .primary: "Answers you, and hands out side tasks. Whatever led before keeps helping as a subagent server."
+        case .primary: "Answers you, and hands out side tasks. The current primary stays, and can help with those as a subagent."
         case .subagent: "Takes side tasks from the primary, in parallel."
         case .backup: "Takes over a turn when the primary stops answering."
         }

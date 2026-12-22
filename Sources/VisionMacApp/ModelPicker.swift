@@ -165,22 +165,30 @@ struct ModelPickerPopover: View {
     @ViewBuilder
     private var footer: some View {
         let config = model.config
-        if config.providers.count > 1 {
-            DisclosureGroup("Subagent servers", isExpanded: $showSubagents) {
+        // Where subagents may run, the primary's own provider among them. (A chat-only route can't run the tools a
+        // subagent needs, and one that is switched off isn't used.)
+        let routes = config.providers.filter { $0.isEnabled && !$0.isGuardianChatOnly }
+        if !routes.isEmpty {
+            DisclosureGroup(isExpanded: $showSubagents) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 3) {
-                        // A chat-only route can't run the tools a subagent needs.
-                        ForEach(config.providers.filter { $0.routeID != config.activeRoute && !$0.isGuardianChatOnly }, id: \.routeID) { provider in
-                            Toggle(isOn: Binding(get: { provider.isSubagentWorker },
-                                                 set: { config.setSubagentWorker(provider.routeID, $0) })) {
-                                Text(provider.displayName).font(.system(size: 11)).lineLimit(1)
-                            }
-                            .toggleStyle(.checkbox)
+                        if config.subagentRoutes.isEmpty {
+                            Text("Off: the chat does everything itself. Tick a model to let it hand out side tasks; the primary can take them too.")
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        ForEach(routes, id: \.routeID) { provider in
+                            subagentToggle(provider)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 110)
+            } label: {
+                HStack(spacing: 6) {
+                    Text("Subagents")
+                    Text(subagentStatus).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                }
             }
             .font(.system(size: 11))
         }
@@ -204,6 +212,27 @@ struct ModelPickerPopover: View {
             Spacer()
             footerButton("Configure…") { openModelsSettings() }
         }
+    }
+
+    private func subagentToggle(_ provider: ProviderProfile) -> some View {
+        let config = model.config
+        return Toggle(isOn: Binding(get: { config.allowsSubagents(provider) },
+                                    set: { config.setSubagentWorker(provider.routeID, $0) })) {
+            HStack(spacing: 5) {
+                Text(provider.displayName).lineLimit(1).truncationMode(.middle)
+                if provider.routeID == config.activeRoute {
+                    Text("primary").foregroundStyle(.secondary).fixedSize()
+                }
+            }
+            .font(.system(size: 11))
+        }
+        .toggleStyle(.checkbox)
+    }
+
+    /// Where they run, next to the footer's title: "on Spark 2, Amazon Bedrock", or "off".
+    private var subagentStatus: String {
+        let routes = model.config.subagentRoutes
+        return routes.isEmpty ? "off" : "on " + routes.map { AppConfig.routeLabel($0) }.joined(separator: ", ")
     }
 
     private func footerButton(_ title: String, action: @escaping () -> Void) -> some View {
@@ -259,9 +288,9 @@ struct ModelPickerPopover: View {
         let config = model.config
         var parts = [provider.name]
         if provider.isGuardianChatOnly { parts.append("chat only, no tools here") }
-        if provider.routeID != config.activeRoute {
-            if model.transport.workerRoutes.contains(where: { $0.routeID == provider.routeID }) { parts.append("subagents") }
-            if config.backupRoutes.contains(where: { $0.routeID == provider.routeID }) { parts.append("backup") }
+        if config.subagentRoutes.contains(where: { $0.routeID == provider.routeID }) { parts.append("subagents") }
+        if provider.routeID != config.activeRoute, config.backupRoutes.contains(where: { $0.routeID == provider.routeID }) {
+            parts.append("backup")
         }
         parts.append(provider.isPrivateRoute ? "private" : "masked")
         return parts.joined(separator: " · ")

@@ -45,6 +45,13 @@ public struct AgentRun: Identifiable, Sendable, Hashable {
 
     public var isRunning: Bool { status == .running }
 
+    /// Whether it can't work yet: it waits for a server, or for files another agent is changing.
+    public var isWaiting: Bool { isRunning && activity.hasPrefix("waiting ") }
+
+    /// Where it is, in a word or two: its server, or that it waits. Nil while it works on the only server there is,
+    /// which nobody names.
+    public var place: String? { isWaiting ? "waiting" : server }
+
     public func elapsed(at now: Date = Date()) -> TimeInterval {
         (finishedAt ?? now).timeIntervalSince(startedAt)
     }

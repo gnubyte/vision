@@ -54,6 +54,11 @@ public struct ToolContext: Sendable {
     /// The chat whose background processes (`process_start` and friends) this run sees and owns: the root chat's
     /// id, which subagents inherit. Nil = processes that belong to no chat.
     public let processOwner: String?
+    /// Which files other agents are changing right now, in this chat and in the others: a tool that is about to
+    /// change one asks first (see `refusal(changing:)`). Nil = nobody keeps track.
+    public let claims: WorkspaceClaims?
+    /// Who this run is to the claims: one subagent's task, or the chat's own agent.
+    public let claimant: Claimant?
     /// Where a tool that works for a long time (a subagent) notes the files it changes as it goes, for the engine to
     /// read when it stops waiting for the call. Set for each call; nil = nobody asks.
     var filesSoFar: FilesSoFar?
@@ -67,7 +72,8 @@ public struct ToolContext: Sendable {
                 fleet: AgentFleet? = nil, roster: AgentRoster? = nil, agentTypes: AgentCatalog? = nil,
                 retry: RetryPolicy? = nil, visionEnabled: Bool = true,
                 temperature: Double? = nil, maxOutputTokens: Int? = nil, unattended: Bool = false,
-                fileLedger: FileLedger? = nil, processOwner: String? = nil) {
+                fileLedger: FileLedger? = nil, processOwner: String? = nil,
+                claims: WorkspaceClaims? = nil, claimant: Claimant? = nil) {
         self.workspace = workspace
         self.policy = policy
         self.client = client
@@ -90,6 +96,8 @@ public struct ToolContext: Sendable {
         self.unattended = unattended
         self.fileLedger = fileLedger
         self.processOwner = processOwner
+        self.claims = claims
+        self.claimant = claimant
     }
 }
 
@@ -128,6 +136,9 @@ public final class FileLedger: @unchecked Sendable {
         let stamp = Self.stamp(of: url)
         lock.withLock { seen[Self.key(url)] = stamp }
     }
+
+    /// Whether the agent has read or written `url`.
+    public func hasSeen(_ url: URL) -> Bool { lock.withLock { seen[Self.key(url)] != nil } }
 
     /// Whether `url` is no longer as the agent last saw it. False for a file it has never read or written (there
     /// is nothing to compare with), and for one that is unchanged.
@@ -186,15 +197,20 @@ public struct ToolResult: Sendable {
     /// output doesn't start with "Error:". The engine counts it as a failure when it looks for a run going in circles
     /// (see `CircleWatch`); the tool card shows the call as it always did.
     public var failed: Bool
+    /// The files the call did not change because another agent has them (the output says so): whoever started the
+    /// agent that asked is told which, and can finish them.
+    public var refused: [RefusedFile]
 
     public init(output: String, files: [FileChange] = [], todos: [TodoItem]? = nil,
-                images: [MessageAttachment] = [], originals: [MessageAttachment] = [], failed: Bool = false) {
+                images: [MessageAttachment] = [], originals: [MessageAttachment] = [], failed: Bool = false,
+                refused: [RefusedFile] = []) {
         self.output = output
         self.files = files
         self.todos = todos
         self.images = images
         self.originals = originals
         self.failed = failed
+        self.refused = refused
     }
 }
 

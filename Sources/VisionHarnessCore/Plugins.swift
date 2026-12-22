@@ -147,6 +147,11 @@ public struct PluginTool: ToolExecutor {
     }
 
     public func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
+        // A patch names the files it changes: another agent may be changing one of them right now. (What the
+        // command itself changes is asked about by the shell tool.)
+        let patched = FileEdits.edits(tool: name, arguments: args, output: "", changes: [], base: context.workspace.path)
+            .filter { $0.path.hasPrefix("/") }.map { URL(fileURLWithPath: $0.path) }
+        if let refusal = await context.refusal(changing: patched) { return refusal }
         let command = Self.interpolate(declaration.command, with: JSONArgs.dictionary(args))
         if declaration.requiresApproval ?? true {
             let approved = await context.requestPermission("plugin-\(UUID().uuidString)",

@@ -99,6 +99,40 @@ final class InteractiveOnlyTests: XCTestCase {
         unattended.release()
     }
 
+    func testUnattendedWorkIsNotOfferedSubagentsItCouldNotUse() async throws {
+        // The primary takes no subagents, and the only model that does is for interactive use: a chat with you has
+        // them, a goal doesn't, so its model isn't sent after tools that can only refuse.
+        let config = transport.config
+        let plan = config.providers[0], spark = config.providers[1]
+        config.makeMain(spark.routeID)
+        config.setSubagentWorker(spark.routeID, false)
+        config.setSubagentWorker(plan.routeID, true)
+        transport.refreshFleet()
+        let vm = transport.newSession(cwd: dir.path)
+
+        transport.send("hello", sessionID: vm.id)
+        let chat = try await requestOfTheTurn(in: vm, asking: "hello")
+        XCTAssertTrue(chat.tools.contains("agent") && chat.tools.contains("delegate"), "\(chat.tools)")
+
+        transport.send("/goal build the thing", sessionID: vm.id)
+        let goal = try await requestOfTheTurn(in: vm, asking: "build the thing")
+        for tool in AppTransport.subagentTools { XCTAssertFalse(goal.tools.contains(tool), "\(tool) is not offered") }
+        XCTAssertTrue(goal.tools.contains("process_start"), "\(goal.tools)")
+        let prompt = try XCTUnwrap(goal.messages.first { $0["role"] == "system" }?["content"])
+        XCTAssertFalse(prompt.contains("`delegate`"), "and the prompt doesn't speak of them")
+        XCTAssertFalse(prompt.contains("--- Subagent servers ---"))
+    }
+
+    /// The chat's first request that asks `text`, once the turn it belongs to is over.
+    private func requestOfTheTurn(in vm: SessionVM, asking text: String) async throws -> SeenRequest {
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if !vm.running, let request = FakeModelServer.seen.first(where: { $0.lastUser.contains(text) }) { return request }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return try XCTUnwrap(nil as SeenRequest?, "no turn asked \(text), or it never ended")
+    }
+
     func testAGoalStopsWhenThePrimaryBecomesInteractiveOnly() async throws {
         let config = transport.config
         config.makeMain(config.providers[1].routeID)

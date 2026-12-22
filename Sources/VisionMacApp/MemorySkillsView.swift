@@ -330,11 +330,14 @@ struct MemorySkillsView: View {
 
     private var previewText: String {
         let modelName = model.config.activeProvider?.model ?? "model"
+        // The prompt says nothing of subagents while no provider allows them.
+        let coding = model.config.subagentRoutes.isEmpty
+            ? AppTransport.withoutSubagents(AppTransport.defaultSystemPrompt) : AppTransport.defaultSystemPrompt
         if global {
             // What a chat without a project starts from (its skills and the vault are added per chat).
             let chat = model.selectedSession ?? SessionVM(id: "preview", title: "", cwd: nil, preset: model.config.asPreset)
             let folder = model.transport.scratchFolder(for: chat)
-            return AppTransport.basePrompt(for: chat, workspace: folder, coding: AppTransport.defaultSystemPrompt,
+            return AppTransport.basePrompt(for: chat, workspace: folder, coding: coding,
                                            model: modelName, projectContext: nil, home: model.transport.skillLocations.home)
         }
         guard let project = model.project else { return "Open a project to see its prompt." }
@@ -342,6 +345,6 @@ struct MemorySkillsView: View {
                                                           model: modelName,
                                                           preset: model.config.asPreset)
         let supplement = context?.promptSupplement(environment: environment) ?? environment
-        return AppTransport.defaultSystemPrompt + "\n\n" + supplement
+        return coding + "\n\n" + supplement
     }
 }

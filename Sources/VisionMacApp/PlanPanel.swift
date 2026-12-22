@@ -168,7 +168,8 @@ struct PlanPanel: View {
                                         .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                                 }
                             }
-                            Text([run.server ?? (model.transport.fleet.servers.count > 1 ? "waiting for a server" : nil), run.activity]
+                            // (What it does says so when it still waits for a server; a lone server isn't named.)
+                            Text([run.server, run.activity]
                                 .compactMap { $0 }.joined(separator: " · "))
                                 .font(.caption).foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.tail)

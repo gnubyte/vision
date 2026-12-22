@@ -48,9 +48,12 @@ public final class AppTransport {
     @ObservationIgnored private var vaultGrants: [String: VaultGrants] = [:]
     /// Per chat: background subagents it launched.
     @ObservationIgnored private var backgroundPools: [String: BackgroundAgents] = [:]
-    /// The model servers subagents run on: the main route is the primary, the routes flagged "Use for
-    /// subagents" are workers. One per app, shared by every chat, so two chats can't both fill the same Spark.
+    /// The model servers subagents run on: the main route is the primary, the other routes that allow subagents
+    /// are workers. One per app, shared by every chat, so two chats can't both fill the same Spark.
     @ObservationIgnored let fleet = AgentFleet()
+    /// Which files agents are changing right now, and whose they are. One per app, like the fleet: two chats may
+    /// work in the same folder.
+    @ObservationIgnored let claims = WorkspaceClaims()
     /// Per chat: every subagent it started — waiting for a server, working, finished.
     @ObservationIgnored var rosters: [String: AgentRoster] = [:]
     /// Worker route → what the server said it serves, and when (a Spark may have swapped models since).
@@ -286,6 +289,9 @@ public final class AppTransport {
         var backups: [ProviderProfile]
         /// The subagent servers and their privacy are in the prompt and the agent tools' descriptions.
         var servers: [SubagentServers.Entry]
+        /// How many subagents can be at work at once, as far as the prompt and the tools tell it apart: 0 (their tools
+        /// and what the prompt says of them are gone), 1 (one after the other) or 2 (more).
+        var subagentPlaces = 2
         /// Unattended work (a queue task, `/goal`): no backups or subagent servers that are interactive-only.
         var unattended: Bool
         /// Folders added to this chat are in the prompt and the permission boundary.
@@ -496,13 +502,7 @@ public final class AppTransport {
     you need together instead of one at a time. Keep the final reply short: what changed, what you checked, \
     what's left.
 
-    Parallel and background work: for a well-scoped side task, launch a subagent with `agent` — pick an \
-    `agent_type` (explore: read-only research; plan; review; worker: makes changes). To fan several \
-    independent tasks out at once use `delegate`; with several model servers configured they run on \
-    different machines. With run_in_background: true a subagent works while you continue (several can run \
-    at once); you're told when each finishes, and agent_status / agent_stop manage them. Long-running \
-    programs go in `process_start`. Follow-up work that can happen later, unattended, goes on the task \
-    queue with `queue_task`.
+    \(AppTransport.parallelWork)
 
     Rules that matter:
     - Never claim a command succeeded unless you ran it and saw the output.
@@ -2228,7 +2228,12 @@ public final class AppTransport {
         let policy = PermissionPolicy(preset: vm.preset, workspaceRoot: workspace, additionalRoots: extras)
         let model = (client as? any ProviderClient)?.profile.model ?? "model"
 
-        var prompt = Self.basePrompt(for: vm, workspace: workspace, coding: basePrompt, model: model,
+        // Nobody allows subagents, or only plans for interactive use do and this is unattended work: the chat isn't
+        // offered their tools and isn't told about them.
+        let subagentPlaces = fleet.places(unattended: unattended)
+        let takesSubagents = subagentPlaces > 0
+        let coding = takesSubagents ? basePrompt : Self.withoutSubagents(basePrompt)
+        var prompt = Self.basePrompt(for: vm, workspace: workspace, coding: coding, model: model,
                                      projectContext: extras == additionalRoots ? projectContext : nil,
                                      home: skillLocations.home, additionalRoots: extras)
         // The harness's own memory: durable facts about the user and their
@@ -2242,7 +2247,8 @@ public final class AppTransport {
         prompt += "\n\n" + Self.vaultPrompt(vault.all)
         // Which subagent servers may see sensitive data.
         let servers = subagentServerEntries
-        if let note = SubagentServers.note(servers) { prompt += "\n\n--- Subagent servers ---\n" + note }
+        if takesSubagents, let note = SubagentServers.note(servers) { prompt += "\n\n--- Subagent servers ---\n" + note }
+        if subagentPlaces == 1 { prompt += "\n\n" + Self.oneSubagentAtATime }
         if vm.preset == .plan {
             prompt += """
 
@@ -2319,7 +2325,7 @@ public final class AppTransport {
         chatBoxes[sessionID] = chatBox
         extra.append(ListChatsTool(directory: { [chatBox] in chatBox.get() }))
         extra.append(ReadChatTool(directory: { [chatBox] in chatBox.get() }))
-        extra.append(contentsOf: ToolRegistry.backgroundAgentTools())
+        if takesSubagents { extra.append(contentsOf: ToolRegistry.backgroundAgentTools()) }
         if vm.preset != .plan {
             extra.append(QueueAddTool(add: { [weak self] title, details, front, start in
                 await self?.agentQueueTask(title: title, details: details, front: front, start: start,
@@ -2367,7 +2373,8 @@ public final class AppTransport {
         extra.append(contentsOf: ToolRegistry.integrationTools(keys: config.integrationKeys,
                                                                speechDefaults: { ReadAloudSettings.speechDefaults },
                                                                only: integrations))
-        let registry = builtins.adding(extra)
+        let everything = builtins.adding(extra)
+        let registry = takesSubagents ? everything : everything.removing(Self.subagentTools)
 
         var engineConfig = EngineConfig(maxIterations: stepCap(for: vm),
                                         model: model,
@@ -2421,7 +2428,8 @@ public final class AppTransport {
             roster: roster(for: sessionID),
             agentTypes: agentCatalog(for: vm),
             fileLedger: fileLedger(for: sessionID),
-            steering: steeringInbox(for: sessionID)
+            steering: steeringInbox(for: sessionID),
+            claims: claims
         )
         engines[sessionID] = engine
         return engine
@@ -2722,7 +2730,8 @@ public final class AppTransport {
 
     private func backgroundPool(for sessionID: String) -> BackgroundAgents {
         if let existing = backgroundPools[sessionID] { return existing }
-        let pool = BackgroundAgents()
+        // As many at once as the providers that take subagents can work on (within reason), as they are set at the time.
+        let pool = BackgroundAgents(limit: { [fleet] in BackgroundAgents.limit(capacity: fleet.capacity) })
         pool.onChange = { [weak self] job in
             Task { @MainActor [weak self] in self?.backgroundJobChanged(job, sessionID: sessionID) }
         }
@@ -4440,7 +4449,8 @@ public final class AppTransport {
                             skills: skillState.signature, computerTools: config.computerToolsEnabled,
                             browser: config.browserToolsEnabled && ludworksBrowser != nil,
                             vision: visionOn(for: profile), vault: vault.revision, agents: prepared.agentsStamp,
-                            backups: backups, servers: subagentServerEntries, unattended: unattended,
+                            backups: backups, servers: subagentServerEntries,
+                            subagentPlaces: min(2, fleet.places(unattended: unattended)), unattended: unattended,
                             folders: vm.additionalFolders, agentMode: vm.isAgent,
                             agentSkills: config.agentSavesSkills, imageLimit: imageLimit(for: profile),
                             devices: deviceBlock(for: vm), integrations: config.configuredIntegrations,
@@ -5758,6 +5768,12 @@ public final class AppTransport {
         var p = provider
         if let served = routeInfo[provider.routeID]?.servedModel, !served.isEmpty { p.model = served }
         return p
+    }
+
+    /// The models a route's server listed when it was last asked (empty: not asked, or it didn't say).
+    func servedModels(of route: ProviderProfile) -> [String] {
+        _ = routeRevision
+        return routeInfo[route.routeID]?.servedModels ?? []
     }
 
     /// Ask the server what it serves and how big its window is, then return the

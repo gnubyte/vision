@@ -173,12 +173,15 @@ public struct WriteFileTool: ToolExecutor {
             return .init(output: "Error: file_path and content are required.")
         }
         let (url, _) = context.policy.resolve(raw)
+        // Another agent may be changing this file right now.
+        if let refusal = await context.refusal(changing: [url]) { return refusal }
         var isDir: ObjCBool = false
         let existed = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
         // Replacing a whole file with what the model remembers of it throws away whatever changed since it looked.
         if existed, context.fileLedger?.changedSinceSeen(url) == true {
             return .init(output: FileLedger.staleMessage(url))
         }
+        if existed, let unseen = context.unseenWork(in: url) { return unseen }
         do {
             // Rewriting an existing file keeps its BOM and line endings. Content that
             // already uses CRLF is stored as written, so it is not converted twice.
@@ -218,6 +221,8 @@ public struct EditTool: ToolExecutor {
         guard old != new else {
             return .init(output: "Error: old_string and new_string are the same, so nothing would change.")
         }
+        // Another agent may be changing this file right now.
+        if let refusal = await context.refusal(changing: [url]) { return refusal }
 
         // Read, change and write back as one step: another agent editing this file
         // waits its turn and then starts from what this edit left.
@@ -234,6 +239,7 @@ public struct EditTool: ToolExecutor {
                 }
                 do {
                     try FileText.write(to: url, text: new, format: .default)
+                    context.fileLedger?.note(url)
                     return .init(output: "Created \(url.lastPathComponent) with the new block.",
                                  files: [FileChange(url, .created)])
                 } catch {

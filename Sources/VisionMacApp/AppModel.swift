@@ -705,6 +705,7 @@ final class AppModel {
             if let existing = old.first(where: { $0.routeID == route.routeID }) {
                 route.subagentWorker = existing.subagentWorker
                 route.subagentParallel = existing.subagentParallel
+                route.subagentModel = existing.subagentModel
                 route.enabled = existing.enabled
                 route.backup = existing.backup
                 route.isPrivate = existing.isPrivate

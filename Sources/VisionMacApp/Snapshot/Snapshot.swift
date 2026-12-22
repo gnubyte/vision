@@ -19,7 +19,8 @@ import VisionHarnessCore
 //
 //   --snapshot <folder>         where the PNGs go (or VISION_SNAPSHOT_DIR)
 //   --snapshot-scenes a,b       only these scenes (chat, code, code-agent, code-narrow, chat-new, prompt-history,
-//                               setup, settings-models, settings-general, settings-turn-cap, code-focus, code-vscode, chat-steering,
+//                               setup, settings-models, settings-models-subagents, settings-models-single,
+//                               settings-general, settings-turn-cap, code-focus, code-vscode, chat-steering,
 //                               composer-history, settings-themes, theme-picker, mode-hop, goal-screenshot,
 //                               goal-screenshot-large)
 //   --snapshot-theme <id>       draw every scene in this colour theme (an id from ThemeCatalog)
@@ -33,6 +34,10 @@ enum Snapshot {
     enum Scene: String, CaseIterable, Sendable {
         case chat, code, setup
         case models = "settings-models"
+        /// The same page when only the primary allows subagents: they run on its own provider, with another model.
+        case modelsSubagents = "settings-models-subagents"
+        /// The same page with one model in the list.
+        case modelsSingle = "settings-models-single"
         /// Code mode with no file open: the editor pane is away and the agent has the room.
         case codeAgent = "code-agent"
         /// The prompt history, opened on the main chat, with one prompt unfolded.
@@ -70,6 +75,9 @@ enum Snapshot {
     /// The rows the `chat-steering` and `goal-screenshot` scenes added to the main chat, from this index on (taken
     /// away again after).
     private static var stagedRowsFrom: Int?
+
+    /// The model list as it was before a scene changed it (put back after).
+    private static var routesBefore: [ProviderProfile]?
 
     /// The small window the `code-narrow` scene uses.
     static let narrowWindowSize = NSSize(width: 980, height: 640)
@@ -341,6 +349,23 @@ enum Snapshot {
             model.mode = .chat
             model.settingsTab = .models
             model.showSettings = true
+        case .modelsSubagents:
+            model.mode = .chat
+            let config = model.config
+            routesBefore = config.providers
+            for worker in config.workerRoutes { config.setSubagentWorker(worker.routeID, false) }
+            if let main = config.mainRoute {
+                config.setSubagentWorker(main.routeID, true)
+                config.setSubagentModel(main.routeID, "openai.gpt-oss-120b-1:0")
+            }
+            model.settingsTab = .models
+            model.showSettings = true
+        case .modelsSingle:
+            model.mode = .chat
+            routesBefore = model.config.providers
+            if let main = model.config.mainRoute { model.config.providers = [main] }
+            model.settingsTab = .models
+            model.showSettings = true
         case .codeAgent:
             model.config.planPanelOpen = false
             model.config.editorPane = .whenFileOpen
@@ -584,6 +609,10 @@ enum Snapshot {
         switch scene {
         case .setup: model.showWizard = false
         case .models, .general, .themes: model.showSettings = false
+        case .modelsSubagents, .modelsSingle:
+            model.showSettings = false
+            if let routes = routesBefore { model.config.providers = routes }
+            routesBefore = nil
         case .turnCap:
             model.showSettings = false
             model.config.turnStepCap = nil

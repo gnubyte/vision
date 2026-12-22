@@ -368,6 +368,25 @@ final class ModelRequestsTests: XCTestCase {
         XCTAssertEqual(RequestRetry.hint(for: named), RequestRetry.quotaWait)
     }
 
+    func testWhoWatchesTheCooldownIsToldOfEachNewOrLongerHold() {
+        let cooldown = RouteCooldown()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let told = Recorder<String>()
+        let ticket = cooldown.observe { [unowned cooldown] key in
+            // It may look: the hold is in place and the lock is free.
+            let left = cooldown.active(key, now: start)?.until.timeIntervalSince(start) ?? 0
+            told.add("\(key) \(Int(left))")
+        }
+        cooldown.hold("a", for: 10, status: 429, body: "", now: start)
+        cooldown.hold("a", for: 5, status: 429, body: "", now: start)    // it rests longer already
+        cooldown.hold("b", for: 0, status: 429, body: "", now: start)    // no wait at all
+        cooldown.hold("a", for: 20, status: 429, body: "", now: start)
+        XCTAssertEqual(told.all, ["a 10", "a 20"])
+        cooldown.stopObserving(ticket)
+        cooldown.hold("c", for: 10, status: 429, body: "", now: start)
+        XCTAssertEqual(told.all.count, 2)
+    }
+
     // MARK: The per-host gate
 
     func testTheGateAdmitsInOrderAndAStoppedWaiterLeavesTheQueue() async throws {
@@ -417,6 +436,112 @@ final class ModelRequestsTests: XCTestCase {
         XCTAssertEqual(gate.load(key: key).waiting, 0)
         first.release() // a second release does nothing
         XCTAssertEqual(gate.load(key: key).running, 0)
+    }
+
+    func testSubagentsQueueBehindEveryOtherRequestAndThePositionsSaySo() async throws {
+        let gate = ModelRequestGate()
+        let key = "polite.test:80"
+        let blocker = try await gate.acquire(key: key, limit: 1)
+        let order = Recorder<String>()
+        let positions = Recorder<String>()
+
+        func waiter(_ name: String, subagent: Bool) -> Task<Void, Error> {
+            Task {
+                let slot = try await ModelRequestGate.$isSubagent.withValue(subagent) {
+                    try await ModelRequestGate.$waitObserver.withValue({ ahead in
+                        positions.add("\(name):\(ahead.map(String.init) ?? "go")")
+                    }) {
+                        try await gate.acquire(key: key, limit: 1)
+                    }
+                }
+                order.add(name)
+                slot.release()
+            }
+        }
+        func position(_ name: String) -> String? { positions.all.last { $0.hasPrefix(name + ":") } }
+
+        let sub1 = waiter("sub1", subagent: true)
+        try await waitUntil("sub1 to queue") { position("sub1") == "sub1:0" }
+        let sub2 = waiter("sub2", subagent: true)
+        try await waitUntil("sub2 to queue") { position("sub2") == "sub2:1" }
+        // The user's own chats come later and go first; the subagents hear that they moved back.
+        let chat1 = waiter("chat1", subagent: false)
+        try await waitUntil("chat1 to go ahead") { position("chat1") == "chat1:0" && position("sub2") == "sub2:2" }
+        let chat2 = waiter("chat2", subagent: false)
+        try await waitUntil("chat2 to go behind chat1") { position("chat2") == "chat2:1" && position("sub2") == "sub2:3" }
+        XCTAssertEqual(position("sub1"), "sub1:2")
+        XCTAssertEqual(position("chat1"), "chat1:0")
+        XCTAssertEqual(gate.load(key: key).waiting, 4)
+
+        blocker.release()
+        for task in [chat1, chat2, sub1, sub2] { try await task.value }
+        XCTAssertEqual(order.all, ["chat1", "chat2", "sub1", "sub2"], "first come, first served within each kind")
+        for name in ["chat1", "chat2", "sub1", "sub2"] { XCTAssertEqual(position(name), name + ":go") }
+        XCTAssertEqual(gate.load(key: key).running, 0)
+    }
+
+    func testChatsThatKeepAServerBusyDontHoldASubagentOffForEver() async throws {
+        // Chats that ask again as soon as they are answered: there is always one of them in line.
+        let gate = ModelRequestGate()
+        let key = "busy.test:80"
+        let blocker = try await gate.acquire(key: key, limit: 1)
+        let order = Recorder<String>()
+        let sub = Task {
+            let slot = try await ModelRequestGate.$isSubagent.withValue(true) {
+                try await gate.acquire(key: key, limit: 1)
+            }
+            order.add("sub")
+            slot.release()
+        }
+        try await waitUntil("the subagent to queue") { gate.load(key: key).waiting == 1 }
+        var chats: [Task<Void, Error>] = []
+        for number in 1...7 {
+            chats.append(Task {
+                let slot = try await gate.acquire(key: key, limit: 1)
+                order.add("chat\(number)")
+                slot.release()
+            })
+            try await waitUntil("chat\(number) to queue") { gate.load(key: key).waiting == number + 1 }
+        }
+        blocker.release()
+        try await sub.value
+        for chat in chats { try await chat.value }
+        XCTAssertEqual(ModelRequestGate.mostAheadOfASubagent, 4)
+        XCTAssertEqual(order.all, ["chat1", "chat2", "chat3", "chat4", "sub", "chat5", "chat6", "chat7"])
+        XCTAssertEqual(gate.load(key: key).running, 0)
+    }
+
+    func testAStoppedChatRequestLetsTheSubagentsBehindItMoveUp() async throws {
+        let gate = ModelRequestGate()
+        let key = "polite-stop.test:80"
+        let blocker = try await gate.acquire(key: key, limit: 1)
+        let heard = Recorder<Int?>()
+        let sub = Task {
+            let slot = try await ModelRequestGate.$isSubagent.withValue(true) {
+                try await ModelRequestGate.$waitObserver.withValue({ heard.add($0) }) {
+                    try await gate.acquire(key: key, limit: 1)
+                }
+            }
+            slot.release()
+        }
+        try await waitUntil("the subagent to queue") { heard.all == [0] }
+        let chat = Task { try await gate.acquire(key: key, limit: 1).release() }
+        try await waitUntil("the chat to go ahead") { heard.all == [0, 1] }
+        chat.cancel()
+        try await waitUntil("the subagent to move up") { heard.all == [0, 1, 0] }
+        blocker.release()
+        try await sub.value
+        XCTAssertEqual(heard.all, [0, 1, 0, nil])
+    }
+
+    func testASubagentTakesAFreeSlotLikeAnyOther() async throws {
+        let gate = ModelRequestGate()
+        XCTAssertFalse(ModelRequestGate.isSubagent, "a request is the chat's own unless it says otherwise")
+        let slot = try await ModelRequestGate.$isSubagent.withValue(true) {
+            try await gate.acquire(key: "free.test:80", limit: 1)
+        }
+        XCTAssertEqual(gate.load(key: "free.test:80").running, 1)
+        slot.release()
     }
 
     func testARouteWithoutALimitNeverWaitsAndASlotDroppedUnreleasedIsGivenBack() async throws {

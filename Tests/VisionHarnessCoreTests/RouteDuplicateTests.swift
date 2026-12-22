@@ -9,7 +9,7 @@ final class RouteDuplicateTests: XCTestCase {
                                     maxOutputTokens: 8_000, contextWindow: 524_288, customHeaders: ["X-Org": "acme"],
                                     reasoningEffort: "high", vision: false, subagentWorker: true, subagentParallel: 3,
                                     pinnedCertificate: "3A:9F", enabled: false, backup: true, isPrivate: true,
-                                    interactiveOnly: true)
+                                    interactiveOnly: true, subagentModel: "accounts/fireworks/models/glm-5p3-flash")
         route.imagesPerRequest = 2
         route.guardianProxied = true
         return route
@@ -44,6 +44,19 @@ final class RouteDuplicateTests: XCTestCase {
         XCTAssertNil(copy.enabled)
         XCTAssertFalse(copy.isSubagentWorker)
         XCTAssertFalse(copy.isBackup)
+        XCTAssertNil(copy.subagentWorker)
+        XCTAssertNil(copy.subagentModel, "a copy is there to try another model: its subagents use that one")
+    }
+
+    func testANoToSubagentsHoldsForTheCopyToo() {
+        // The same account: a copy that is made the primary must not quietly allow what the user switched off.
+        var route = full()
+        route.subagentWorker = false
+        let copy = route.duplicate(among: [route])
+        XCTAssertEqual(copy.subagentWorker, false)
+        XCTAssertFalse(copy.allowsSubagents(leading: true))
+        route.subagentWorker = nil
+        XCTAssertNil(route.duplicate(among: [route]).subagentWorker)
     }
 
     func testBedrockKeepsItsProfileAndRegion() {

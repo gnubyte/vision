@@ -460,6 +460,24 @@ final class AgentTypesTests: XCTestCase {
         XCTAssertEqual(seen.all.last?.status, .done)
     }
 
+    func testARunOnTheOnlyServerStopsSayingItWaitsOnceItHasItsPlace() async throws {
+        // One provider: the server isn't named, so what the run does is all that says it got to work.
+        let roster = AgentRoster()
+        let seen = FleetLog<AgentRun>()
+        roster.onChange = { seen.append($0) }
+        let client = ScriptedClient(turns: [.init(text: "the report")])
+        let fleet = AgentFleet()
+        fleet.configure([fleetServer("main", client, primary: true)])
+        _ = await AgentTool().execute(args: #"{"description":"scan","prompt":"p"}"#, in: context(client, fleet: fleet, roster: roster))
+        let waiting = try XCTUnwrap(seen.all.firstIndex { $0.isWaiting }, "it waits for a place first")
+        XCTAssertEqual(seen.all[waiting].place, "waiting")
+        let after = try XCTUnwrap(seen.all[(waiting + 1)...].first)
+        XCTAssertEqual(after.activity, "thinking")
+        XCTAssertFalse(after.isWaiting)
+        XCTAssertNil(after.place, "a lone server is not named")
+        XCTAssertFalse(seen.all[(waiting + 1)...].contains { $0.isWaiting })
+    }
+
     func testAFailedRunIsRecordedAsFailed() async throws {
         let roster = AgentRoster()
         let client = FlakyClient(failures: Int.max, error: LLMError.http(401, "no key"), turns: [])

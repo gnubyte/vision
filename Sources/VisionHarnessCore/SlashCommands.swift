@@ -59,7 +59,7 @@ public enum SlashCommand: Equatable, Sendable {
         .init(usage: "/skill <name>|new <what>", summary: "Select/deselect a skill for this chat, or have the model write a new one"),
         .init(usage: "/queue", summary: "Start the task queue — it works queued tasks one at a time, unattended"),
         .init(usage: "/git-sync on|off", summary: "Keep this chat's branch synced with origin before turns (fetch/pull/push, never force)"),
-        .init(usage: "/agents", summary: "Show the model servers subagents run on, how busy each is, and what is running now"),
+        .init(usage: "/agents", summary: "Show where subagents run (or that they are off), how busy each server is, and what is running now"),
         .init(usage: "/awake [on|off|display]", summary: "Keep the computer from sleeping while it's on (display: keep the screen on too)"),
         .init(usage: "/periscope [on|off|export]", summary: "Record open-model chats for Periscope training, or export this chat's capture now"),
         .init(usage: "/teach [fact]", summary: "Teach your private models: add a fact to your knowledge pack, or (bare) have the model propose facts from this chat"),

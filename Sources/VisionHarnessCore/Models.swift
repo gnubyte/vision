@@ -185,14 +185,15 @@ public struct ProviderProfile: Codable, Hashable, Sendable {
     public var awsProfile: String?
     /// Bedrock: the AWS Region to call (e.g. "us-east-1").
     public var awsRegion: String?
-    /// Use this server for subagents while another route is the main model —
-    /// a second DGX Spark takes the side tasks so they run in parallel with
-    /// the main one. Kept on every route, including the main one, so swapping
-    /// the main model never forgets which servers were helping; it only takes
-    /// effect while the route is not the main one. Nil = not a worker.
+    /// "Allow subagents": whether subagents may run on this provider, also
+    /// while it is the main one (they then work next to the chat, on the same
+    /// server or under the same key). True and false are the user's choice and
+    /// hold wherever the route stands; nil = never chosen: allowed while the
+    /// route leads, not otherwise. Ask `allowsSubagents(leading:)`.
     public var subagentWorker: Bool?
-    /// How many subagents may work on this server at once (nil = 2 for a
-    /// worker, 4 for the main route).
+    /// How many subagents may work on this provider at once (nil = 4 while it
+    /// leads, 2 otherwise). Ask `subagentLimit(leading:)`, which also keeps to
+    /// what the server takes at a time.
     public var subagentParallel: Int?
     /// SHA-256 fingerprint ("3A:9F:…:C2", as openssl prints it) of a
     /// self-signed certificate this server is trusted to present — a Spark
@@ -218,6 +219,10 @@ public struct ProviderProfile: Codable, Hashable, Sendable {
     /// `--parallel`): more wait their turn in the app (see `ModelRequestGate`), where Stop works and no network
     /// timer runs. Nil = no limit, the right thing for hosted services and for servers that batch (vLLM, SGLang).
     public var maxParallelRequests: Int?
+    /// The model subagents use here, under the same address and key: a cheaper or faster one of a hosted service, or
+    /// another one a self-hosted server serves. Nil or blank = the route's own `model`. The route's `contextWindow`,
+    /// `maxOutputTokens` and `imagesPerRequest` describe its own model and don't apply to another one.
+    public var subagentModel: String?
 
     public init(kind: Kind, name: String, baseURL: String, apiKey: String? = nil,
                 model: String, temperature: Double? = nil, maxOutputTokens: Int? = nil,
@@ -227,7 +232,8 @@ public struct ProviderProfile: Codable, Hashable, Sendable {
                 awsProfile: String? = nil, awsRegion: String? = nil,
                 subagentWorker: Bool? = nil, subagentParallel: Int? = nil,
                 pinnedCertificate: String? = nil, enabled: Bool? = nil, backup: Bool? = nil,
-                isPrivate: Bool? = nil, interactiveOnly: Bool? = nil, maxParallelRequests: Int? = nil) {
+                isPrivate: Bool? = nil, interactiveOnly: Bool? = nil, maxParallelRequests: Int? = nil,
+                subagentModel: String? = nil) {
         self.kind = kind
         self.name = name
         self.baseURL = baseURL
@@ -249,6 +255,7 @@ public struct ProviderProfile: Codable, Hashable, Sendable {
         self.isPrivate = isPrivate
         self.interactiveOnly = interactiveOnly
         self.maxParallelRequests = maxParallelRequests
+        self.subagentModel = subagentModel
     }
 
     /// Stable identity for a configured route: survives reordering, and two
@@ -258,8 +265,19 @@ public struct ProviderProfile: Codable, Hashable, Sendable {
     /// The identity of a route with this name and model.
     public static func routeID(name: String, model: String) -> String { "\(name)|\(model)" }
 
-    /// Whether this route is flagged to serve subagents (see `subagentWorker`).
+    /// Whether the user explicitly allowed subagents here (see `subagentWorker`): such a route helps out while
+    /// another one leads.
     public var isSubagentWorker: Bool { subagentWorker ?? false }
+    /// Whether subagents may run on this route while it leads (`leading`: it is the main model) or while it doesn't:
+    /// the user's choice, else yes for the main model and no for the others.
+    public func allowsSubagents(leading: Bool) -> Bool { subagentWorker ?? leading }
+    /// How many subagents may work here at once: the user's number (4 for the main model and 2 for the others when they
+    /// chose none), from 1 to 16, and never more than the server takes at a time (`maxParallelRequests`).
+    public func subagentLimit(leading: Bool) -> Int {
+        let wanted = min(max(subagentParallel ?? (leading ? 4 : 2), 1), 16)
+        guard let requests = maxParallelRequests, requests > 0 else { return wanted }
+        return min(wanted, requests)
+    }
     /// Whether the route is switched on (see `enabled`).
     public var isEnabled: Bool { enabled ?? true }
     /// Whether the route takes over when the main model fails (see `backup`).

@@ -22,6 +22,54 @@ final class ProviderFoundationTests: XCTestCase {
         XCTAssertNil(profiles[0].subagentWorker)
         XCTAssertFalse(profiles[0].isSubagentWorker)
         XCTAssertNil(profiles[0].subagentParallel)
+        XCTAssertNil(profiles[0].subagentModel)
+    }
+
+    func testARouteSavedWithoutAModelForSubagentsReadsAndWritesAsBefore() throws {
+        let saved = #"{"kind":"openAICompat","name":"Spark","baseURL":"http://spark:8002/v1","model":"qwen","subagentWorker":true}"#
+        let old = try JSONDecoder().decode(ProviderProfile.self, from: Data(saved.utf8))
+        XCTAssertEqual(old, ProviderProfile(kind: .openAICompat, name: "Spark", baseURL: "http://spark:8002/v1",
+                                            model: "qwen", subagentWorker: true))
+        let written = String(decoding: try JSONEncoder().encode(old), as: UTF8.self)
+        XCTAssertFalse(written.contains("subagentModel"), "an older build reads what this one saves: \(written)")
+
+        var picked = old
+        picked.subagentModel = "qwen-small"
+        let again = try JSONDecoder().decode(ProviderProfile.self, from: JSONEncoder().encode(picked))
+        XCTAssertEqual(again.subagentModel, "qwen-small")
+        XCTAssertEqual(again.routeID, old.routeID, "another model for subagents doesn't make it another route")
+    }
+
+    // MARK: Subagents on a route
+
+    private func route(subagents: Bool? = nil, parallel: Int? = nil, requests: Int? = nil) -> ProviderProfile {
+        ProviderProfile(kind: .openAICompat, name: "R", baseURL: "http://r.local/v1", model: "m",
+                        subagentWorker: subagents, subagentParallel: parallel, maxParallelRequests: requests)
+    }
+
+    func testARouteWithNoChoiceMadeAllowsSubagentsWhileItLeads() {
+        XCTAssertTrue(route().allowsSubagents(leading: true))
+        XCTAssertFalse(route().allowsSubagents(leading: false))
+        // The user's choice holds in both places.
+        for leading in [true, false] {
+            XCTAssertTrue(route(subagents: true).allowsSubagents(leading: leading))
+            XCTAssertFalse(route(subagents: false).allowsSubagents(leading: leading))
+        }
+        XCTAssertFalse(route(subagents: false).isSubagentWorker)
+    }
+
+    func testHowManySubagentsARouteTakesAtOnce() {
+        XCTAssertEqual(route().subagentLimit(leading: true), 4)
+        XCTAssertEqual(route().subagentLimit(leading: false), 2)
+        XCTAssertEqual(route(parallel: 6).subagentLimit(leading: true), 6)
+        XCTAssertEqual(route(parallel: 6).subagentLimit(leading: false), 6)
+        XCTAssertEqual(route(parallel: 0).subagentLimit(leading: true), 1)
+        XCTAssertEqual(route(parallel: 99).subagentLimit(leading: true), 16)
+        // Never more than the server takes at a time; 0 there means no limit.
+        XCTAssertEqual(route(requests: 1).subagentLimit(leading: true), 1)
+        XCTAssertEqual(route(parallel: 6, requests: 3).subagentLimit(leading: false), 3)
+        XCTAssertEqual(route(parallel: 3, requests: 8).subagentLimit(leading: false), 3)
+        XCTAssertEqual(route(requests: 0).subagentLimit(leading: true), 4)
     }
 
     func testABedrockRouteWithWorkerSettingsRoundTrips() throws {
