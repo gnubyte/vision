@@ -369,7 +369,7 @@ final class GoalScreenshotHostTests: XCTestCase {
 
             // Not Now is an answer: what comes later doesn't ask again.
             transport.dismissScreenshotOffer(vm)
-            transport.reconsiderGoalScreenshot(vm)
+            transport.reconsiderGoalScreenshot(vm, searchingSince: .distantPast)
             try await settle()
             XCTAssertNil(vm.screenshotOffer)
             try FileManager.default.removeItem(at: project.appendingPathComponent("signup.html"))

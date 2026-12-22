@@ -2745,7 +2745,7 @@ public final class AppTransport {
             vm.addFileEdits(job.files)
             if vm.running { phasesFilesChanged(vm, count: vm.changedFiles.count) }
             onFilesChanged?(job.files)
-            reconsiderGoalScreenshot(vm)
+            reconsiderGoalScreenshot(vm, searchingSince: nil)
         }
         let verb = job.status == .done ? "finished" : job.status.rawValue
         defer {
@@ -3646,6 +3646,7 @@ public final class AppTransport {
         // (A naming request already talking to the model stops: it never runs beside the chat's own turn.)
         let generation = beginRun(vm, automatic: automatic)
         // What the turn starts from, to tell afterwards whether it changed files or finished its step list.
+        let began = Date()
         let editsBefore = vm.fileEdits.count
         let planDoneBefore = Self.stepListDone(vm.todos)
         // While it runs, what the user sends goes into this turn (see `steer`).
@@ -3684,7 +3685,8 @@ public final class AppTransport {
                 }
                 vm.acceptsSteering = false
                 settleLeftoverSteering(vm, sendNow: endedByItself)
-                if automatic { reconsiderGoalScreenshot(vm) }
+                // (Not over work the user has just stopped.)
+                if automatic, endedByItself { reconsiderGoalScreenshot(vm, searchingSince: began) }
                 // A background agent that finished while the turn wrote its last reply: nobody else hands its report
                 // over. (Nothing happens when a message just sent has started the next turn.)
                 if endedByItself { continueAfterBackgroundAgents(vm) }

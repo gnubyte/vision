@@ -744,7 +744,8 @@ public struct Engine: Sendable {
                 default:
                     circles.note(call, output: resultOutput, failed: failed)
                 }
-                if circles.sameFailureInARow >= 3 {
+                // (Not about agent_status: several agents that failed alike look the same without their numbers.)
+                if circles.sameFailureInARow >= 3, call.name != AgentStatusTool.name {
                     // (A command run again until something is up fails the same way each time, too.)
                     let waiting = call.name == RunShellCommandTool.name
                         ? " If it is waiting for something, use one command that loops until it's ready, or process_start and process_read."

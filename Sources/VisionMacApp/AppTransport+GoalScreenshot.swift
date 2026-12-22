@@ -49,8 +49,29 @@ extension AppTransport {
     /// from disk off the main thread, and the offer is dropped if the user has asked the chat for something else by
     /// then. (The chat carrying on by itself, with what its background agents found, is no reason to drop it.)
     func offerGoalScreenshot(_ vm: SessionVM, goal: String, since start: Date, generation: Int) {
+        let finished = FinishedGoal(goal: goal, start: start, generation: generation)
+        plainGoals[vm.id] = finished
+        // A queue task picked back up doesn't know when it first began (`start` is the distant past). Its folder isn't
+        // searched then: everything in there would count.
+        offerPicture(of: finished, in: vm, searchingSince: start == .distantPast ? nil : start)
+    }
+
+    /// Something was added to a goal's work after the model had called it finished, by one of its background agents or
+    /// by the chat carrying on with what they found: there may be something to look at now. (Once an offer has been
+    /// made, that was it: Not Now stays an answer.) The project folder is only searched for what was made since `date`:
+    /// other chats may have been working in it meanwhile.
+    func reconsiderGoalScreenshot(_ vm: SessionVM, searchingSince date: Date?) {
+        guard let last = plainGoals[vm.id] else { return }
+        guard isLastAskedRun(vm, last.generation) else {
+            plainGoals[vm.id] = nil
+            return
+        }
+        offerPicture(of: last, in: vm, searchingSince: date)
+    }
+
+    private func offerPicture(of finished: FinishedGoal, in vm: SessionVM, searchingSince date: Date?) {
         guard config.offersGoalScreenshots, captureMeans(for: vm).any else { return }
-        plainGoals[vm.id] = .init(goal: goal, start: start, generation: generation)
+        let (goal, start, generation) = (finished.goal, finished.start, finished.generation)
         let base = workingFolder(of: vm)
         // The files it changed last, each once. (From the newest back, and only as far as the goal goes: a long chat
         // isn't walked whole.) What was done to a file last is what counts: one it made and then deleted is nothing
@@ -69,13 +90,11 @@ extension AppTransport {
         let viewed = calls.filter { $0.name == "view_image" && $0.isOk == true }
             .map { FileEdits.resolve($0.preview, base: base.path) }
         let roots = [base.path] + vm.additionalFolders
-        // A queue task picked back up doesn't know when it first began (`start` is the distant past): its chat, which
-        // holds nothing else, does. Its folder isn't searched then: everything in there would count.
-        let resumed = start == .distantPast
-        let began = resumed ? vm.startedAt ?? start : start
+        // (A queue task picked back up: its chat, which holds nothing else, knows when it began.)
+        let began = start == .distantPast ? vm.startedAt ?? start : start
         Task { [weak self, weak vm] in
             let reason = await Task.detached(priority: .utility) {
-                let made = resumed ? [] : VisualWork.made(since: start, in: base)
+                let made = date.map { VisualWork.made(since: $0, in: base) } ?? []
                 let files = AppTransport.goalResults(edited: edited, viewed: viewed, made: made, since: began)
                 return VisualWork.reason(goal: goal, files: files, tools: tools, roots: roots,
                                          contents: AppTransport.startOfFile)
@@ -84,18 +103,6 @@ extension AppTransport {
                   isLastAskedRun(vm, generation), plainGoals.removeValue(forKey: vm.id) != nil else { return }
             vm.screenshotOffer = .init(goal: goal, reason: reason)
         }
-    }
-
-    /// Something was added to a goal's work after the model had called it finished, by one of its background agents or
-    /// by the chat carrying on with what they found: there may be something to look at now. (Once an offer has been
-    /// made, that was it: Not Now stays an answer.)
-    func reconsiderGoalScreenshot(_ vm: SessionVM) {
-        guard let last = plainGoals[vm.id] else { return }
-        guard isLastAskedRun(vm, last.generation) else {
-            plainGoals[vm.id] = nil
-            return
-        }
-        offerGoalScreenshot(vm, goal: last.goal, since: last.start, generation: last.generation)
     }
 
     /// What a goal left on disk to look at: the files its tools edited, then the pictures it opened that are its own

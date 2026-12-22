@@ -310,10 +310,20 @@ final class CompactionTests: XCTestCase {
     func testAPictureSentToGoOnWithIsNoOtherRequest() {
         let request = "Port the parser to Swift."
         let steps = Array(longTurn("", rounds: 40).dropFirst())
-        for (words, carried) in [("continue", "continue (with an attachment)"), ("", "(an attachment, without words)")] {
-            let sent = longTurn(request, rounds: 3) + [.assistant("Paused."), .user(words, attachments: picture.attachments)]
-            XCTAssertEqual(planned(sent + steps)?.request, request + Compaction.goAheadMark + carried)
+        // The picture itself, or what stands in for it: the model can't take it, or it went to make room.
+        let refused = AttachmentDigest.prepare(text: "", attachments: picture.attachments ?? [], options: .init(vision: false)).text
+        XCTAssertTrue(refused.contains("was not sent"), refused)
+        let gone = "[1 earlier picture the user attached rolled off: the server takes 4 at most. a.png is on disk.]"
+        for note in ["", refused, gone] {
+            for (words, carried) in [("continue", "continue (with an attachment)"), ("", "(an attachment, without words)")] {
+                let text = [words, note].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                let message = LLMMessage.user(text, attachments: note.isEmpty ? picture.attachments : nil)
+                let sent = longTurn(request, rounds: 3) + [.assistant("Paused."), message]
+                XCTAssertEqual(planned(sent + steps)?.request, request + Compaction.goAheadMark + carried, text)
+            }
         }
+        let drawn = "Build this page.\n\n" + gone
+        XCTAssertEqual(planned(longTurn(drawn, rounds: 40))?.request, drawn, "where its picture went is part of a request")
     }
 
     func testAYesAfterThePictureOfAGoalIsAboutTheGoal() {
@@ -322,6 +332,11 @@ final class CompactionTests: XCTestCase {
         let taken = longTurn("Port the parser.", rounds: 3) + [.assistant("Done."), .user(shot)]
         XCTAssertEqual(planned(taken + steps)?.request, shot, "while it is being taken, that is the request")
         XCTAssertEqual(planned(taken + [.assistant("The title is cut off. Shall I fix it?"), .user("yes")] + steps)?.request,
+                       "Port the parser." + Compaction.goAheadMark + "yes")
+        // Also when a compaction came while it was being taken.
+        let earlier: [LLMMessage] = [.system(Compaction.summaryHeader + "All ported.\n\n\(Compaction.requestHeader)\n\(shot)")]
+        XCTAssertEqual(planned(earlier + steps)?.request, shot)
+        XCTAssertEqual(planned(earlier + [.assistant("Shall I fix the title?"), .user("yes")] + steps)?.request,
                        "Port the parser." + Compaction.goAheadMark + "yes")
     }
 
