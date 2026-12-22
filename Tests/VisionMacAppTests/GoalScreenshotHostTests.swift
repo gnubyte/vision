@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import SwiftUI
 @testable import VisionMacApp
 @testable import VisionHarnessCore
 
@@ -287,6 +288,47 @@ final class GoalScreenshotHostTests: XCTestCase {
     }
 
     // MARK: The popup
+
+    /// The card as the transcript shows it: a row of a lazy stack that scrolls.
+    private struct Row: View {
+        let shots: WorkShots
+        var body: some View {
+            ScrollView {
+                LazyVStack(alignment: .leading) { WorkShotsCard(shots: shots) }
+            }
+        }
+    }
+
+    func testAClickOnThePictureOpensItLarge() async throws {
+        let kept = transport.attachments.reference(MessageAttachment(kind: .image, name: "page.png", data: png(1600, 1000)))
+        let host = NSHostingView(rootView: Row(shots: WorkShots(goal: "g", pictures: [kept])))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 420),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer {
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            window.close()
+        }
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 1_500_000_000)   // the picture is read and decoded off the main thread
+        XCTAssertNil(window.attachedSheet)
+
+        // The picture is 480 × 300 under the card's title, at its left edge.
+        let point = NSPoint(x: Theme.gutter + 240, y: 420 - 180)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                         timestamp: ProcessInfo.processInfo.systemUptime,
+                                                         windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                         clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+            window.sendEvent(event)
+        }
+        try await waitUntil("the popup") { window.attachedSheet != nil }
+        try await waitUntil("the popup's size, well over the 480 points of the picture in the chat") {
+            (window.attachedSheet?.frame.width ?? 0) > 800
+        }
+    }
 
     func testThePopupOpensAsLargeAsThePictureAndTheScreenAllow() {
         let screen = CGSize(width: 1440, height: 860)
