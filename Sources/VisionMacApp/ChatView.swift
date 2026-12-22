@@ -239,8 +239,9 @@ private struct TranscriptView: View {
                         TurnFooter(session: session)
                     }
                     // The end of the transcript, for SwiftUI's own scroll if the scroll view behind it can't be
-                    // reached (following is otherwise the driver's).
+                    // reached (following is otherwise the driver's), and for the driver to see that it is there.
                     Color.clear.frame(height: 1).id(bottomAnchor)
+                        .background { TranscriptEndMarker(driver: scroll.driver) }
                         .padding(.top, Theme.rowSpacing)
                 }
                 .padding(.horizontal, Theme.contentPadding)

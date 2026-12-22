@@ -359,6 +359,76 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertTrue(scroll.following)
     }
 
+    /// A transcript whose last row the lazy stack may or may not have laid out: `endShown` stands for that.
+    @Observable @MainActor
+    final class End { var shown = true }
+
+    struct TranscriptWithAnEnd: View {
+        let end: End
+        let scroll: TranscriptScroll
+        var body: some View {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(0..<100, id: \.self) { Text("Row \($0)").frame(height: 20) }
+                    if end.shown {
+                        Color.clear.frame(height: 1)
+                            .background { TranscriptEndMarker(driver: scroll.driver) }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .background(alignment: .topLeading) {
+                    TranscriptScrollProbe(driver: scroll.driver).frame(width: 1, height: 1)
+                }
+            }
+        }
+    }
+
+    /// Pinned to an end that isn't laid out, the chat was an empty pane until something scrolled it: the end is
+    /// brought in instead, and left alone once it is there (or when it won't come).
+    func testAnEndThatIsNotThereIsBroughtIn() throws {
+        let end = End()
+        let scroll = TranscriptScroll()
+        let driver = scroll.driver
+        var broughtIn = 0
+        driver.fallbackScrollToEnd = { _ in broughtIn += 1 }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: TranscriptWithAnEnd(end: end, scroll: scroll))
+        defer { window.close() }
+        window.contentView?.layoutSubtreeIfNeeded()
+        spin(0.6)
+        XCTAssertTrue(driver.endInView, "laid out, at the bottom of the window")
+        scroll.contentChanged()
+        spin(0.6)
+        XCTAssertEqual(broughtIn, 0, "an end that is there is left alone")
+
+        end.shown = false
+        spin(0.1)
+        driver.fallbackScrollToEnd = { _ in
+            broughtIn += 1
+            end.shown = true
+        }
+        scroll.contentChanged()
+        spin(1)
+        XCTAssertEqual(broughtIn, 1, "brought in once")
+        XCTAssertTrue(driver.endInView)
+        XCTAssertLessThan(abs(try XCTUnwrap(driver.position()).distanceFromBottom), 1)
+        XCTAssertTrue(scroll.following)
+
+        // One that never comes: a few tries, not one after another for good.
+        driver.fallbackScrollToEnd = { _ in broughtIn += 1 }
+        end.shown = false
+        broughtIn = 0
+        scroll.contentChanged()
+        spin(2)
+        XCTAssertLessThanOrEqual(broughtIn, TranscriptScrollDriver.maxEndAttempts)
+        let tries = broughtIn
+        spin(0.6)
+        XCTAssertEqual(broughtIn, tries)
+        XCTAssertLessThan(abs(try XCTUnwrap(driver.position()).distanceFromBottom), 1, "and still at the end")
+    }
+
     func testAScrollWithNoScrollEventsBehindItStillBreaksAwayAndComesBack() throws {
         let (rows, scroll, scrollView, window) = try hosted(300)
         defer { window.close() }

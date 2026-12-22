@@ -116,7 +116,7 @@ private struct WorkShotThumbnail: View {
             guard let path = picture.path else { missing = true; return }
             // Twice the height, for a Retina screen, and wide enough for a wide window.
             let edge = Int(height * 2 * 2)
-            let decoded = await Task.detached(priority: .utility) {
+            let decoded = await Task.detached(priority: .userInitiated) {
                 DecodedImage((try? Data(contentsOf: URL(fileURLWithPath: path))).flatMap {
                     ImageThumbnails.image(from: $0, maxEdge: edge)
                 })

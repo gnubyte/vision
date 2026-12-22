@@ -460,8 +460,11 @@ enum Snapshot {
             guard scene == .goalShotLarge else { break }
             await pause(1.5)
             // A click on the picture, which sits this far above the window's lower edge at the end of the chat.
-            click(NSPoint(x: 718, y: 376), in: window)
-            await pause(1.0)
+            // Once it is there: on a busy machine it is read and decoded a while after the row shows.
+            for _ in 0..<8 where window.attachedSheet == nil {
+                click(NSPoint(x: 718, y: 376), in: window)
+                await pause(1.0)
+            }
             note("goal-screenshot-large: the popup is \(window.attachedSheet.map { "\($0.frame.size)" } ?? "not open")")
         }
     }

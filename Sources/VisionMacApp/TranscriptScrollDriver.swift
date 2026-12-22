@@ -16,7 +16,8 @@ import AppKit
 final class TranscriptScrollDriver {
     /// Tells the observed side (the jump button) when following turns on or off.
     var onFollowingChanged: ((Bool) -> Void)?
-    /// Used only if the scroll view behind the transcript couldn't be found: SwiftUI's own scroll to the end.
+    /// SwiftUI's own scroll to the end: used if the scroll view behind the transcript couldn't be found, and when the
+    /// end it was pinned to turns out to be empty (see `checkEnd`).
     var fallbackScrollToEnd: ((_ animated: Bool) -> Void)?
     /// Brings a row to the top of the visible area with SwiftUI's own scroll, which lays it out even when the lazy stack
     /// hasn't (set by the transcript). Used to find the row held in place when the first, rough step missed it.
@@ -123,6 +124,16 @@ final class TranscriptScrollDriver {
     /// even once no page is left above.
     var isHoldingRows: Bool { topAnchor != nil }
 
+    /// The view at the very end of the content (`TranscriptEndMarker`). The lazy stack makes it when it lays the end out.
+    fileprivate(set) weak var endMarker: NSView?
+    private var endCheckScheduled = false
+    /// How many times in a row the end was brought in without coming into view.
+    private var endAttempts = 0
+    /// How long after a pin the end is looked for: a few frames, for the stack to lay out what is there.
+    static let endCheckDelay: TimeInterval = 0.1
+    /// After this many tries in a row the end is left alone until it is seen again or asked for.
+    static let maxEndAttempts = 6
+
     /// How long after the last trackpad event or scrolling key the person counts as done scrolling.
     static let quietInterval: TimeInterval = 0.25
     /// The same for a plain mouse wheel, whose notches come one by one: a slow scroll up, a notch at a time, is one
@@ -150,7 +161,9 @@ final class TranscriptScrollDriver {
         // Back to the end (or a chat shown afresh): rows held in place for a page that just came in above would pull
         // the transcript back from where it is going.
         switch event {
-        case .userSent, .jumpRequested, .chatSwitched, .appeared: endTopAnchor()
+        case .userSent, .jumpRequested, .chatSwitched, .appeared:
+            endTopAnchor()
+            endAttempts = 0
         default: break
         }
         let wasFollowing = state.following
@@ -789,6 +802,7 @@ final class TranscriptScrollDriver {
         }
         // An animated scroll in flight is followed by a pin when it lands.
         guard !animating else { return }
+        scheduleEndCheck()
         let clip = scroll.contentView
         let target = bottomOrigin(clip: clip, doc: doc)
         guard abs(target.y - clip.bounds.origin.y) > 0.5 else { return }
@@ -831,6 +845,82 @@ final class TranscriptScrollDriver {
             scroll.reflectScrolledClipView(clip)
             scrollingProgrammatically = false
         }
+    }
+
+    // MARK: The end really being there
+
+    private func scheduleEndCheck() {
+        guard fallbackScrollToEnd != nil, !endCheckScheduled else { return }
+        endCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.endCheckDelay) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.endCheckScheduled = false
+                self.checkEnd()
+            }
+        }
+    }
+
+    /// Whether the end of the content is laid out and in view, give or take the space under it.
+    var endInView: Bool {
+        guard let marker = endMarker, let clip = scrollView?.contentView, marker.isDescendant(of: clip) else { return false }
+        let end = marker.convert(marker.bounds, to: clip)
+        return end.maxY >= clip.bounds.minY - 40 && end.minY <= clip.bounds.maxY + 40
+    }
+
+    /// Pinned to the end, the last row must be there to see. The content's height is partly the lazy stack's guess (the
+    /// rows it hasn't laid out), and when many rows arrive while a chat is first shown, the guessed end can lie past
+    /// everything it lays out: the chat stayed empty until something scrolled it. Found empty, the end is brought in:
+    /// by SwiftUI's own scroll, then (that does nothing where it takes itself to be there already) by going up a
+    /// screenful and back.
+    private func checkEnd() {
+        guard state.following, !state.isUserScrolling, !animating, topAnchor == nil,
+              let scroll = scrollView, let doc = scroll.documentView, scroll.window != nil,
+              scroll.contentView.bounds.height > 1 else { return }
+        guard !endInView else {
+            endAttempts = 0
+            return
+        }
+        // Not at the end of the content yet (it grew meanwhile): there first.
+        if let position = position(), abs(position.distanceFromBottom) > 2 {
+            schedulePin(animated: false)
+            return
+        }
+        guard endAttempts < Self.maxEndAttempts else { return }
+        endAttempts += 1
+        if endAttempts % 2 == 1 {
+            fallbackScrollToEnd?(false)
+        } else {
+            let clip = scroll.contentView
+            var up = bottomOrigin(clip: clip, doc: doc)
+            up.y += doc.isFlipped ? -clip.bounds.height : clip.bounds.height
+            scrollingProgrammatically = true
+            clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: up, size: clip.bounds.size)).origin)
+            scroll.reflectScrolledClipView(clip)
+            doc.layoutSubtreeIfNeeded()
+            scrollingProgrammatically = false
+        }
+        // Back to the end as it is now, and looked at again.
+        schedulePin(animated: false)
+    }
+}
+
+/// A tiny view at the very end of the transcript, so the driver can tell whether the end is really there
+/// (`TranscriptScrollDriver.checkEnd`).
+struct TranscriptEndMarker: NSViewRepresentable {
+    let driver: TranscriptScrollDriver
+
+    func makeNSView(context: Context) -> MarkerView {
+        let view = MarkerView()
+        driver.endMarker = view
+        return view
+    }
+
+    func updateNSView(_ view: MarkerView, context: Context) { driver.endMarker = view }
+
+    final class MarkerView: NSView {
+        // Never in the way of a click or a text selection.
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }
 
