@@ -67,6 +67,11 @@ struct WorkShotsCard: View {
         .sheet(item: $enlarged) { item in
             EnlargedImageSheet(item: item) { enlarged = nil }
         }
+        .task {
+            // Only for the app's own pictures of itself (`Snapshot`).
+            guard Snapshot.opensWorkShot, let url = shots.pictures.first?.url, let data = await ImageSource.file(url).load() else { return }
+            enlarged = EnlargedImage(data: data, name: "Finished work")
+        }
     }
 }
 
