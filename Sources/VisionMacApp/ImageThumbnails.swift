@@ -177,8 +177,8 @@ struct EnlargedImageSheet: View {
             }
         }
         .padding(14)
-        .frame(minWidth: Self.smallest.width, idealWidth: fitted.width, maxWidth: max(1400, fitted.width),
-               minHeight: Self.smallest.height, idealHeight: fitted.height, maxHeight: max(1000, fitted.height))
+        // (A size of its own, not a range: given one, a sheet opens at the smallest it allows, whatever the ideal is.)
+        .frame(width: fitted.width, height: fitted.height)
     }
 }
 

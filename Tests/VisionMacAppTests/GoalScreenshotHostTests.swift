@@ -325,9 +325,13 @@ final class GoalScreenshotHostTests: XCTestCase {
             window.sendEvent(event)
         }
         try await waitUntil("the popup") { window.attachedSheet != nil }
-        try await waitUntil("the popup's size, well over the 480 points of the picture in the chat") {
-            (window.attachedSheet?.frame.width ?? 0) > 800
-        }
+        try await Task.sleep(nanoseconds: 700_000_000)   // it grows into place
+        let opened = try XCTUnwrap(window.attachedSheet?.frame.size)
+        let screen = try XCTUnwrap(NSScreen.main?.visibleFrame.size)
+        let meant = EnlargedImageSheet.fit(CGSize(width: 1600, height: 1000), on: screen).size
+        XCTAssertEqual(opened.width, meant.width, accuracy: 2, "as large as the picture and the screen allow")
+        XCTAssertEqual(opened.height, meant.height, accuracy: 2)
+        XCTAssertGreaterThan(opened.width, 600, "larger than the 480 points it has in the chat")
     }
 
     func testThePopupOpensAsLargeAsThePictureAndTheScreenAllow() {
