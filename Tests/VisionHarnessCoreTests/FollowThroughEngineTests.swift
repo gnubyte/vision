@@ -65,7 +65,7 @@ final class FollowThroughEngineTests: XCTestCase {
 
     /// `count` steps that each call the tool with something different.
     private func work(_ count: Int, from start: Int = 0) -> [Script.Turn] {
-        (start..<start + count).map { .init(calls: [ToolCall(id: "w\($0)", name: "echo", arguments: JSONString(#"{"text":"step \#($0)"}"#))]) }
+        (start..<start + count).map { .init(calls: [ToolCall(id: "w\($0)", name: "echo", arguments: #"{"text":"step \#($0)"}"#)]) }
     }
 
     func testWithoutAStepCapARunGoesOnUntilTheModelIsDone() async throws {
