@@ -229,6 +229,17 @@ final class ToolRobustnessTests: XCTestCase {
         XCTAssertEqual(result.output, "red\nthree")
     }
 
+    func testACommandThatDidNotWorkIsMarkedAsFailed() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let failed = await RunShellCommandTool().execute(args: JSONString(#"{"command":"echo no; exit 3"}"#),
+                                                         in: context(root))
+        XCTAssertTrue(failed.failed, "an exit code says it, not the first word of the output")
+        XCTAssertTrue(failed.output.hasPrefix("Command exited with code 3."), failed.output)
+        let worked = await RunShellCommandTool().execute(args: JSONString(#"{"command":"echo yes"}"#), in: context(root))
+        XCTAssertFalse(worked.failed)
+    }
+
     // MARK: The engine
 
     /// A client whose turns can end for any reason ("length": the reply ran into the output limit).

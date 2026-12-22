@@ -446,8 +446,9 @@ see on the screen. The separate look at a picture and several of the rules below
 - **Saying isn't doing.** A reply that ends on what the model will do next ("Let me click Save.") and calls
   nothing, a tool call written as text that couldn't be read, or a reply cut off by the output limit no longer
   ends the run: the model is told what happened and asked to make the call, or, if the work is done, to say so
-  and give the result. Twice in a row at most, six times a run. A question back to you ("let me know…"), a plan
-  for later ("I'll check once it builds") or a plain chat reply ends the turn as before.
+  and give the result. Twice in a row at most (ten times for an answer that is only too long for one reply); a
+  tool call starts the count again. If it still stops short, the chat says so. A question back to you ("let me
+  know…"), a plan for later ("I'll check once it builds") or a plain chat reply ends the turn as before.
 - **Click what you see.** Screenshots are downscaled, and Retina pixels aren't points, so a position read off
   the picture used to land somewhere else. Each screenshot result now says how the picture maps to the screen,
   and `mouse` takes the position as seen: `coordinates: "picture"` (pixels in the last screenshot) or
@@ -468,12 +469,15 @@ see on the screen. The separate look at a picture and several of the rules below
 - **Room to finish.** A chat turn has no step cap: it works until it is done, you press Stop, or an error ends
   it, as a `/goal` does. **Settings ▸ General ▸ Cap how long a turn can run** sets one if you want it (worth
   having on a model you pay for by the token); the chat then pauses there, and "continue" carries on. A `/goal`
-  or a queue task works in rounds of up to 100 steps (or your cap), saving its progress after each, and goes on by
-  itself. A run that only repeats the same failing calls is stopped after 30 repeats, and says so; a goal that does
-  it three rounds in a row pauses for you. Subagents keep their own limits (30 steps, or what their agent file says).
+  or a queue task isn't held to it: it works in rounds of up to 100 steps, saving its progress after each, and goes
+  on by itself. A chat waiting for its background agents picks the work up again each time they finish (with a cap
+  set, three times at most, and not while it is paused). A run that only repeats itself, the same failing call or
+  the same look at the same files, is told so from the third time and stopped after 30 repeats; a goal that does it
+  three rounds in a row pauses for you. Subagents keep their own limits (30 steps, or what their agent file says).
 - **Compaction keeps verified apart from claimed.** The summary marks each result as confirmed by a tool or
   only attempted, and says plainly when the task is still in progress, so a model doesn't come back from a
-  compaction believing it has finished.
+  compaction believing it has finished. Your request itself is carried over word for word (a very long one with its
+  middle left out), so a long turn never works from a summary of what you asked.
 
 ### Sturdier app
 
@@ -830,11 +834,14 @@ large as your screen allows, with **Copy** and **Save…**; right-click works to
 at the size they were captured (`…/Vision/attachments`), so they are still there, and still sharp, after a relaunch.
 
 - **When it offers.** The goal changed something you can see (a page, a stylesheet, a SwiftUI or React view, a Godot
-  scene, a picture), it worked with an app, a web page or a phone, or its own words were about something visible. A
-  goal with nothing to show gets no offer. (The core's `VisualWork`.)
-- **Permission.** Your click lets the agent look at the screen for that one turn, without another question. Running
-  a command or using the mouse still asks, unless the chat has Full access. The picture goes to the chat's model; a
-  model that can't take pictures still gets one taken for you.
+  scene, a picture, slides, a PDF, a video), itself, through a subagent or with a command that made it; it worked in
+  an app, a web page or a phone; or its own words were about something visible. A goal with nothing to show gets no
+  offer. (The core's `VisualWork`.)
+- **Permission.** Your click lets the agent look at the screen for that one turn, without another question. Commands
+  and the mouse follow the chat's permission preset as always: a command that changes things, or using the mouse,
+  asks unless the chat has Full access. Git sync waits until your next message, so nothing is pushed or pulled before
+  you have seen the picture. The picture goes to the chat's model; a model that can't take pictures still gets one
+  taken for you.
 - **Turning it off.** **Not Now** drops the offer, and so does your next message. **Settings ▸ General ▸ Offer a
   screenshot when a goal is done** stops them altogether. A chat whose model can't use this Mac's tools
   (a person's thread, a Guardian chat route) offers nothing.

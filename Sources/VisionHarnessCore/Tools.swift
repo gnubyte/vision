@@ -179,14 +179,19 @@ public struct ToolResult: Sendable {
     /// The same pictures at the size they were captured, when `images` holds smaller copies made for the model
     /// (one for one). Only the user is shown these.
     public var originals: [MessageAttachment]
+    /// The call ran but what it ran didn't work (a command that exited with an error, or ran out of time), though its
+    /// output doesn't start with "Error:". The engine counts it as a failure when it looks for a run going in circles
+    /// (see `CircleWatch`); the tool card shows the call as it always did.
+    public var failed: Bool
 
     public init(output: String, files: [FileChange] = [], todos: [TodoItem]? = nil,
-                images: [MessageAttachment] = [], originals: [MessageAttachment] = []) {
+                images: [MessageAttachment] = [], originals: [MessageAttachment] = [], failed: Bool = false) {
         self.output = output
         self.files = files
         self.todos = todos
         self.images = images
         self.originals = originals
+        self.failed = failed
     }
 }
 

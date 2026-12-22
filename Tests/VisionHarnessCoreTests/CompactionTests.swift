@@ -115,8 +115,148 @@ final class CompactionTests: XCTestCase {
         }
         // The 100k-char message must have been clipped, not included whole.
         XCTAssertFalse(prompt.contains(huge))
-        XCTAssertTrue(prompt.contains("…[truncated]"))
+        XCTAssertTrue(prompt.contains(Compaction.gapMark))
         XCTAssertTrue(prompt.contains("<conversation>"))
+    }
+
+    func testClippingKeepsTheStartAndTheEnd() {
+        let text = "START" + String(repeating: "x", count: 5_000) + "END"
+        let clipped = Compaction.clip(text, 300)
+        XCTAssertTrue(clipped.hasPrefix("START"))
+        XCTAssertTrue(clipped.hasSuffix("END"))
+        XCTAssertTrue(clipped.contains(Compaction.gapMark), "the gap is marked")
+        XCTAssertEqual(clipped.count, 300)
+        XCTAssertEqual(Compaction.clip(clipped, 300), clipped, "cut once, however often it is carried on")
+        XCTAssertEqual(Compaction.clip("short", 300), "short")
+    }
+
+    func testTheUsersMessagesGetALargerShareOfTheSummary() {
+        let asked = "ASK" + String(repeating: "u", count: 20_000)
+        var msgs: [LLMMessage] = [.user(asked)]
+        for i in 0..<20 {
+            msgs.append(.assistant(String(repeating: "v", count: 20_000)))
+            msgs.append(.toolResult(id: "c\(i)", name: "echo", output: String(repeating: "w", count: 20_000)))
+        }
+        // What the harness wrote is no message of the user's.
+        msgs.append(LLMMessage(role: .user, content: String(repeating: "q", count: 20_000), imageSource: "follow-through"))
+        let prompt = Compaction.summaryPrompt(for: msgs, budgetTokens: 11_250)   // 45 shares of 1,000 characters
+        func longest(_ letter: Character) -> Int {
+            prompt.split(whereSeparator: { $0 != letter }).map(\.count).max() ?? 0
+        }
+        XCTAssertGreaterThan(longest("u"), 2 * longest("v"))
+        XCTAssertGreaterThan(longest("u"), 2 * longest("q"))
+        XCTAssertGreaterThan(longest("v"), longest("w"))
+        XCTAssertLessThan(prompt.count, 60_000, "still inside the budget it is given")
+    }
+
+    // MARK: - One long turn
+
+    /// One request, then `rounds` steps that each call a tool.
+    private func longTurn(_ request: String, rounds: Int, resultSize: Int = 4_000) -> [LLMMessage] {
+        var out: [LLMMessage] = [.user(request)]
+        for i in 0..<rounds {
+            out.append(.assistant("", calls: [ToolCall(id: "c\(i)", name: "echo", arguments: "{}")]))
+            out.append(.toolResult(id: "c\(i)", name: "echo", output: String(repeating: "r", count: resultSize)))
+        }
+        return out
+    }
+
+    func testAStepWhoseResultsFillTheWindowIsStillCompactedBefore() {
+        // Several big files read in the last step: they alone are more than the part that is kept.
+        var msgs = longTurn("Port the parser.", rounds: 6)
+        let calls = (0..<4).map { ToolCall(id: "big\($0)", name: "echo", arguments: "{}") }
+        msgs.append(.assistant("", calls: calls))
+        for call in calls {
+            msgs.append(.toolResult(id: call.id, name: "echo", output: String(repeating: "f", count: 13_000)))
+        }
+        let used = TokenEstimate.request(systemPrompt: "", messages: msgs)
+        for assistantToo in [false, true] {
+            guard let plan = Compaction.plan(usedTokens: used, limit: 16_000, transcript: msgs,
+                                             allowAssistantBoundary: assistantToo) else {
+                XCTFail("the window is full and the older steps can go")
+                continue
+            }
+            XCTAssertEqual(plan.toKeep.map(\.role), [.assistant, .tool, .tool, .tool, .tool], "the last step, whole")
+            XCTAssertEqual(plan.toSummarize.count + plan.toKeep.count, msgs.count)
+            XCTAssertEqual(plan.request, "Port the parser.")
+        }
+    }
+
+    // MARK: - The user's request, word for word
+
+    /// The plan for a transcript that has filled a window of 32,000 tokens.
+    private func planned(_ msgs: [LLMMessage]) -> Compaction.Plan? {
+        Compaction.plan(usedTokens: 32_000, limit: 32_000, transcript: msgs)
+    }
+
+    func testARequestThatIsFoldedAwayIsCarriedWordForWord() async {
+        let request = "Port the parser to Swift.\nKeep every test; don't touch `lexer.c`."
+        guard let plan = planned(longTurn(request, rounds: 40)) else { return XCTFail("expected a plan") }
+        XCTAssertEqual(plan.toKeep.first?.role, .assistant)
+        XCTAssertEqual(plan.request, request)
+        let note = "Task: a port.\n\nKey facts:\n- The project is a parser."
+        let client = ScriptedClient(turns: [.init(text: note)])
+        let summary = await Compaction.summarize(client: client, plan: plan)
+        XCTAssertEqual(summary, "\(note)\n\n\(Compaction.requestHeader)\n\(request)")
+        XCTAssertEqual(Compaction.keyFacts(from: summary ?? ""), ["The project is a parser."],
+                       "the request is not a fact to remember")
+    }
+
+    func testARequestInTheKeptTailIsNotRepeated() {
+        var msgs = longTurn("An older request.", rounds: 40)
+        msgs += [.assistant("Done."), .user("Now the lexer."), .assistant("On it.")]
+        guard let plan = planned(msgs) else { return XCTFail("expected a plan") }
+        XCTAssertTrue(plan.toKeep.contains(.user("Now the lexer.")))
+        XCTAssertNil(plan.request)
+    }
+
+    func testARequestIsCarriedThroughASecondCompaction() async {
+        let request = "Port the parser to Swift."
+        let earlier = "Half of it is done.\n\n\(Compaction.requestHeader)\n\(request)"
+        var msgs: [LLMMessage] = [.system(Compaction.summaryHeader + earlier)]
+        msgs += longTurn("", rounds: 40).dropFirst()
+        guard let plan = planned(msgs) else { return XCTFail("expected a plan") }
+        XCTAssertEqual(plan.request, request)
+        let client = ScriptedClient(turns: [.init(text: "Nearly there.")])
+        let summary = await Compaction.summarize(client: client, plan: plan)
+        XCTAssertEqual(summary, "Nearly there.\n\n\(Compaction.requestHeader)\n\(request)",
+                       "once, not once per compaction")
+        let prompt = client.requests.first?.messages.first?.content ?? ""
+        XCTAssertTrue(prompt.contains("Half of it is done."))
+        XCTAssertFalse(prompt.contains(Compaction.requestHeader), "it is put back word for word anyway")
+    }
+
+    func testARequestReplacedByANewerOneIsStillShownToTheSummary() {
+        let earlier = "Half of it is done.\n\n\(Compaction.requestHeader)\nPort the parser."
+        let msgs: [LLMMessage] = [.system(Compaction.summaryHeader + earlier), .user("continue"), .assistant("ok")]
+        let prompt = Compaction.summaryPrompt(for: msgs, budgetTokens: 1_000, request: "continue")
+        XCTAssertTrue(prompt.contains("User: Port the parser."), "nothing else would carry it")
+    }
+
+    func testOnlyTheUsersOwnMessageIsTheRequest() {
+        let request = "Port the parser to Swift."
+        let report = "[Automatic message: a background agent finished. Not from the user.]"
+        var msgs: [LLMMessage] = [.user(request + "\n\n" + report)]
+        msgs += [.assistant("Let me look."),
+                 LLMMessage(role: .user, content: "Follow through.", imageSource: FollowThrough.source),
+                 .assistant("Looking."),
+                 .user(SteeringInbox.header + "\nAnd keep the comments."),
+                 .assistant("I will."),
+                 .user("(Automatic \u{2014} not from the user.) Your background agents finished:")]
+        msgs += longTurn("", rounds: 40).dropFirst()
+        XCTAssertEqual(planned(msgs)?.request, request)
+        XCTAssertTrue(SteeringInbox.header.hasPrefix(Compaction.steeringOpener), "the two are spelled the same")
+    }
+
+    func testAVeryLongRequestKeepsItsStartAndItsEnd() async {
+        let request = "Fix this log:\n" + String(repeating: "line\n", count: 20_000) + "Only touch the parser."
+        guard let plan = planned(longTurn(request, rounds: 60)) else { return XCTFail("expected a plan") }
+        let summary = await Compaction.summarize(client: ScriptedClient(turns: [.init(text: "Note.")]), plan: plan)
+        let carried = Compaction.parts(of: summary ?? "").request ?? ""
+        XCTAssertEqual(carried.count, Compaction.requestLimit(window: 32_000))
+        XCTAssertTrue(carried.hasPrefix("Fix this log:"))
+        XCTAssertTrue(carried.hasSuffix("Only touch the parser."))
+        XCTAssertEqual(Compaction.requestLimit(window: 1_000_000), 24_000)
     }
 
     // MARK: - Overflow parsing (OpenAIClient helpers)

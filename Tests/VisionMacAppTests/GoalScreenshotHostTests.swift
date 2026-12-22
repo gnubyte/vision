@@ -78,6 +78,16 @@ final class GoalScreenshotHostTests: XCTestCase {
         try await waitUntil("the goal to finish") { !vm.running && notes(vm).contains("✅ Goal complete") }
     }
 
+    /// Runs a goal whose agent makes these calls, one after the other, and finishes.
+    private func finishGoal(_ goal: String, calling calls: [(tool: String, arguments: String)], in vm: SessionVM) async throws {
+        FakeModelServer.reset { seen, _ in
+            let done = seen.messages.filter { $0["role"] == "tool" }.count
+            return done < calls.count ? .toolCall(calls[done].tool, calls[done].arguments) : .text("Made it.\nGOAL_COMPLETE")
+        }
+        transport.send("/goal \(goal)", sessionID: vm.id)
+        try await waitUntil("the goal to finish") { !vm.running && notes(vm).contains("✅ Goal complete") }
+    }
+
     /// The offer is worked out after the goal ends: give it time to not appear.
     private func settle() async throws { try await Task.sleep(nanoseconds: 300_000_000) }
 
@@ -151,6 +161,150 @@ final class GoalScreenshotHostTests: XCTestCase {
         transport.send("/goal-resume", sessionID: vm.id)
         try await waitUntil("the offer") { !vm.running && vm.screenshotOffer != nil }
         XCTAssertEqual(vm.screenshotOffer?.reason, .files(["index.html"]))
+    }
+
+    func testAProjectInAFolderCalledTestIsAProjectLikeAnyOther() async throws {
+        config.preset = PermissionPreset.fullAccess.rawValue
+        let work = dir.appendingPathComponent("test", isDirectory: true)
+        let added = dir.appendingPathComponent("spec", isDirectory: true)
+        for folder in [work, added] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let vm = transport.newSession(cwd: work.path)
+        vm.additionalFolders = [added.path]
+        try await finishGoal("tidy the notes", calling: [
+            ("write_file", #"{"file_path":"style.css","content":"a {}"}"#),
+            ("write_file", #"{"file_path":"\#(added.path)/other.css","content":"a {}"}"#),
+        ], in: vm)
+        try await waitUntil("the offer") { vm.screenshotOffer != nil }
+        XCTAssertEqual(vm.screenshotOffer?.reason, .files(["style.css", "other.css"]))
+    }
+
+    func testAFileMadeAndDeletedAgainIsNothingToSee() async throws {
+        config.preset = PermissionPreset.fullAccess.rawValue
+        let vm = transport.newSession(cwd: project.path)
+        try await finishGoal("tidy the notes", calling: [
+            ("write_file", #"{"file_path":"draft.html","content":"hello"}"#),
+            ("run_shell_command", #"{"command":"rm draft.html"}"#),
+        ], in: vm)
+        XCTAssertEqual(vm.fileEdits.map(\.edit.operation), [.created, .deleted])
+        try await settle()
+        XCTAssertNil(vm.screenshotOffer)
+    }
+
+    func testWhatACommandMadeIsOfferedAfterWhatTheAgentWroteItself() async throws {
+        config.preset = PermissionPreset.fullAccess.rawValue
+        // Nothing in the command says what the script draws. (A picture that was there before isn't the goal's.)
+        try "echo drawn > chart.png".write(to: project.appendingPathComponent("draw.sh"), atomically: true, encoding: .utf8)
+        try png().write(to: project.appendingPathComponent("old.png"))
+        let vm = transport.newSession(cwd: project.path)
+        try await finishGoal("tidy the notes", calling: [
+            ("write_file", #"{"file_path":"style.css","content":"a {}"}"#),
+            ("run_shell_command", #"{"command":"sh draw.sh"}"#),
+        ], in: vm)
+        try await waitUntil("the offer") { vm.screenshotOffer != nil }
+        XCTAssertEqual(vm.screenshotOffer?.reason, .files(["style.css", "chart.png"]))
+    }
+
+    func testAPictureTheGoalDrewAndLookedAtCountsAndAMockUpItWasGivenDoesNot() async throws {
+        config.preset = PermissionPreset.fullAccess.rawValue
+        try png().write(to: project.appendingPathComponent("mockup.png"))
+        let given = transport.newSession(cwd: project.path)
+        try await finishGoal("tidy the notes", calling: [("view_image", #"{"file_path":"mockup.png"}"#)], in: given)
+        try await settle()
+        XCTAssertNil(given.screenshotOffer)
+
+        // (A build folder is left out when the project is searched for new files.)
+        try "mkdir -p build\ncat mockup.png > build/render.png"
+            .write(to: project.appendingPathComponent("render.sh"), atomically: true, encoding: .utf8)
+        let vm = transport.newSession(cwd: project.path)
+        try await finishGoal("tidy the notes", calling: [
+            ("run_shell_command", #"{"command":"sh render.sh"}"#),
+            ("view_image", #"{"file_path":"build/render.png"}"#),
+        ], in: vm)
+        try await waitUntil("the offer") { vm.screenshotOffer != nil }
+        XCTAssertEqual(vm.screenshotOffer?.reason, .files(["render.png"]))
+    }
+
+    func testAChatWithoutAProjectCountsWhatItsCommandsWrote() async throws {
+        config.preset = PermissionPreset.fullAccess.rawValue
+        let vm = transport.newSession(cwd: nil)
+        try await finishGoal("tidy the notes", calling: [
+            ("run_shell_command", #"{"command":"echo 'import pygame' > ball.py"}"#),
+        ], in: vm)
+        // The whole path, so that the file can be read (and opened from the panel, which shows it by its short name).
+        let written = transport.scratchFolder(for: vm).appendingPathComponent("ball.py").path
+        XCTAssertEqual(vm.fileEdits.map(\.edit.path), [written])
+        XCTAssertEqual(FileEdits.displayPath(written, root: ChangedFilesPanel.root(of: vm, in: transport)), "ball.py")
+        try await waitUntil("the offer") { vm.screenshotOffer != nil }
+        XCTAssertEqual(vm.screenshotOffer?.reason, .files(["ball.py"]))
+    }
+
+    func testWhatASubagentChangedIsOffered() async throws {
+        config.preset = PermissionPreset.fullAccess.rawValue
+        FakeModelServer.reset { seen, _ in
+            let working = seen.messages.last?["role"] == "tool"
+            if seen.messages.first?["content"]?.hasPrefix("You are a focused subagent") == true {
+                return working ? .text("Restyled it.") : .toolCall("write_file", #"{"file_path":"style.css","content":"a {}"}"#)
+            }
+            return working ? .text("Made it.\nGOAL_COMPLETE")
+                : .toolCall("agent", #"{"description":"restyle","prompt":"Restyle it"}"#)
+        }
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("/goal tidy the notes", sessionID: vm.id)
+        try await waitUntil("the offer") { !vm.running && vm.screenshotOffer != nil }
+        XCTAssertEqual(vm.screenshotOffer?.reason, .files(["style.css"]))
+    }
+
+    func testAQueueTaskPickedBackUpDoesNotCountEverythingInItsFolder() async throws {
+        try png().write(to: project.appendingPathComponent("old.png"))
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("hello", sessionID: vm.id)
+        try await waitUntil("the reply") { !vm.running && vm.entries.contains { $0.message?.text == "Hello." } }
+        // Resumed, it doesn't know when it first began.
+        transport.offerGoalScreenshot(vm, goal: "tidy the notes", since: .distantPast, generation: vm.runGeneration)
+        try await settle()
+        XCTAssertNil(vm.screenshotOffer)
+        // When it does, what was made since then counts.
+        transport.offerGoalScreenshot(vm, goal: "tidy the notes", since: Date().addingTimeInterval(-3_600),
+                                      generation: vm.runGeneration)
+        try await waitUntil("the offer") { vm.screenshotOffer != nil }
+        XCTAssertEqual(vm.screenshotOffer?.reason, .files(["old.png"]))
+    }
+
+    func testTheOfferOutlivesTheChatCarryingOnByItself() async throws {
+        config.preset = PermissionPreset.fullAccess.rawValue
+        FakeModelServer.reset { seen, _ in
+            if seen.messages.first?["content"]?.hasPrefix("You are a focused subagent") == true {
+                return .slow(0.6, "Three places.")
+            }
+            if seen.lastUser.contains("Your background agents finished") { return .text("Noted the three places.") }
+            switch seen.messages.filter({ $0["role"] == "tool" }).count {
+            case 0: return .toolCall("write_file", #"{"file_path":"index.html","content":"hello"}"#)
+            case 1: return .toolCall("agent", #"{"description":"look","prompt":"Look around","run_in_background":true}"#)
+            default: return .text("Made it.\nGOAL_COMPLETE")
+            }
+        }
+        let began = Date()
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("/goal say hello on the front page", sessionID: vm.id)
+        try await waitUntil("the chat to carry on") {
+            !vm.running && vm.entries.contains { $0.message?.text == "Noted the three places." }
+        }
+        try await waitUntil("the offer") { vm.screenshotOffer != nil }
+
+        // Also when it is worked out only after the chat has begun to carry on.
+        let goalRun = vm.runGeneration - 1
+        transport.dismissScreenshotOffer(vm)
+        transport.offerGoalScreenshot(vm, goal: "say hello on the front page", since: began, generation: goalRun)
+        try await waitUntil("the late offer") { vm.screenshotOffer != nil }
+
+        // Once the user has asked for something else it has passed.
+        FakeModelServer.reset { _, _ in .text("Sure.") }
+        transport.send("thanks, now the footer", sessionID: vm.id)
+        try await waitUntil("the reply") { !vm.running && vm.entries.contains { $0.message?.text == "Sure." } }
+        XCTAssertNil(vm.screenshotOffer)
+        transport.offerGoalScreenshot(vm, goal: "say hello on the front page", since: began, generation: goalRun)
+        try await settle()
+        XCTAssertNil(vm.screenshotOffer)
     }
 
     // MARK: Taking it
@@ -251,8 +405,11 @@ final class GoalScreenshotHostTests: XCTestCase {
         capture("c", 3)
         XCTAssertEqual(GoalScreenshot.keep(run.captures).map(\.name), ["2.png", "3.png"])
         XCTAssertEqual(run.captures.count, 2, "what was replaced isn't held on to")
+        tool("n3", "browser_navigate", "reload")
+        capture("c2", 7)   // loaded again, it is still the same page
+        XCTAssertEqual(GoalScreenshot.keep(run.captures).map(\.name), ["2.png", "7.png"])
         capture("d", 4, 5)
-        XCTAssertEqual(GoalScreenshot.keep(run.captures).map(\.name), ["2.png", "3.png", "4.png", "5.png"])
+        XCTAssertEqual(GoalScreenshot.keep(run.captures).map(\.name), ["2.png", "7.png", "4.png", "5.png"])
         // Another run's captures aren't its.
         vm.runGeneration &+= 1
         capture("e", 6)
@@ -272,6 +429,31 @@ final class GoalScreenshotHostTests: XCTestCase {
         try await waitUntil("the stop") { !vm.running && vm.screenshotOffer != nil }
         XCTAssertFalse(transport.grants(for: vm.id).has(.observe))
         XCTAssertFalse(notes(vm).contains("No picture was taken"), "the chat already says it was stopped")
+    }
+
+    /// Counts calls from any thread.
+    private final class Tally: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var value: Int { lock.withLock { count } }
+        func add() { lock.withLock { count += 1 } }
+    }
+
+    func testTakingAScreenshotLeavesGitAlone() async throws {
+        config.gitAutoSync = true
+        try FileManager.default.createDirectory(at: project.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        let calls = Tally()
+        transport.gitSync = GitSync(runner: { _, _, _ in
+            calls.add()
+            return (code: 1, output: "")
+        })
+        let vm = transport.newSession(cwd: project.path)
+        transport.shotRuns[vm.id] = ShotRun(generation: vm.runGeneration, lent: false)
+        await transport.syncGitIfNeeded(vm, prompt: "show it")
+        XCTAssertEqual(calls.value, 0, "a pull could change the work it is about to show")
+        transport.shotRuns[vm.id] = nil
+        await transport.syncGitIfNeeded(vm, prompt: "carry on")
+        XCTAssertGreaterThan(calls.value, 0)
     }
 
     // MARK: Storage
@@ -350,14 +532,22 @@ final class GoalScreenshotHostTests: XCTestCase {
         XCTAssertTrue(page.scrolls)
         XCTAssertGreaterThan(page.size.width, 1200)
         XCTAssertLessThanOrEqual(page.size.height, screen.height * 0.85 + 1)
+        // A phone's and a tablet's screen are looked at whole, however many pixels they have.
+        for pixels in [CGSize(width: 1206, height: 2622), CGSize(width: 1080, height: 2520), CGSize(width: 2064, height: 2752)] {
+            let device = EnlargedImageSheet.fit(pixels, on: screen)
+            XCTAssertFalse(device.scrolls, "\(pixels)")
+            XCTAssertLessThanOrEqual(device.size.height, screen.height * 0.85 + 1)
+        }
     }
 
     // MARK: The turn cap
 
-    /// The model calls a tool until it has `steps` results, then says it is done.
+    /// The model calls a tool until it has `steps` results, then says it is done. Every call is a new one: the same
+    /// one again and again would end the turn for going in circles.
     private func work(_ steps: Int, then last: String = "All done.") {
         FakeModelServer.reset { seen, _ in
-            seen.messages.filter { $0["role"] == "tool" }.count < steps ? .toolCall("list_directory", #"{"path":"."}"#) : .text(last)
+            let step = seen.messages.filter { $0["role"] == "tool" }.count
+            return step < steps ? .toolCall("glob", #"{"pattern":"step-\#(step).*"}"#) : .text(last)
         }
     }
 
@@ -392,9 +582,31 @@ final class GoalScreenshotHostTests: XCTestCase {
         work(12, then: "All done.\nGOAL_COMPLETE")
         let vm = transport.newSession(cwd: project.path)
         transport.send("/goal look around", sessionID: vm.id)
-        try await waitUntil("the goal") { !vm.running && notes(vm).contains("✅ Goal complete after 3 rounds") }
+        // In one round: the cap doesn't cut a goal into small pieces either.
+        try await waitUntil("the goal") { !vm.running && notes(vm).contains("✅ Goal complete after 1 round —") }
         XCTAssertEqual(toolCalls(vm), 12)
         XCTAssertFalse(notes(vm).contains("Paused after"))
+    }
+
+    func testHowManyStepsEachKindOfRunGets() {
+        let vm = transport.newSession(cwd: project.path)
+        XCTAssertNil(transport.stepCap(for: vm))
+        // Taking a picture isn't held to a small cap: starting the app could use it up.
+        transport.shotRuns[vm.id] = ShotRun(generation: vm.runGeneration, lent: false)
+        XCTAssertNil(transport.stepCap(for: vm))
+        config.turnStepCap = 5
+        XCTAssertEqual(transport.stepCap(for: vm), AppTransport.goalRoundSteps)
+        config.turnStepCap = 250
+        XCTAssertEqual(transport.stepCap(for: vm), 250)
+        transport.shotRuns[vm.id] = nil
+        XCTAssertEqual(transport.stepCap(for: vm), 250)
+        // A goal works in rounds of its own, whatever the cap.
+        vm.goal = .init(text: "look around", round: 1)
+        XCTAssertEqual(transport.stepCap(for: vm), AppTransport.goalRoundSteps)
+        config.turnStepCap = 5
+        XCTAssertEqual(transport.stepCap(for: vm), AppTransport.goalRoundSteps)
+        vm.goal = nil
+        XCTAssertEqual(transport.stepCap(for: vm), 5)
     }
 
     func testAGoalWithoutACapStillWorksInRounds() async throws {
@@ -411,7 +623,7 @@ final class GoalScreenshotHostTests: XCTestCase {
         FakeModelServer.reset { _, _ in .toolCall("read_file", #"{"file_path":"gone.txt"}"#) }
         let vm = transport.newSession(cwd: project.path)
         transport.send("read gone.txt", sessionID: vm.id)
-        try await waitUntil("the stop", timeout: 60) { !vm.running && notes(vm).contains("the same calls kept failing the same way") }
+        try await waitUntil("the stop", timeout: 60) { !vm.running && notes(vm).contains("the same calls kept giving the same result") }
         XCTAssertEqual(toolCalls(vm), CircleWatch.limit + 1)
     }
 
@@ -423,6 +635,21 @@ final class GoalScreenshotHostTests: XCTestCase {
         XCTAssertEqual(toolCalls(vm), (CircleWatch.limit + 1) * GoalProtocol.maxStalledRounds)
         XCTAssertNotNil(vm.goalCheckpoint, "it can be resumed")
         XCTAssertTrue(FakeModelServer.seen.contains { $0.lastUser.contains("go at it another way") })
+    }
+
+    func testAGoalNoticesACircleThatRunsAcrossTwoRounds() async throws {
+        // Eighty useful steps, then only the same failing call. Twenty of those fit into the first round.
+        FakeModelServer.reset { seen, _ in
+            let step = seen.messages.filter { $0["role"] == "tool" }.count
+            return step < 80 ? .toolCall("glob", #"{"pattern":"step-\#(step).*"}"#)
+                : .toolCall("read_file", #"{"file_path":"gone.txt"}"#)
+        }
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("/goal read gone.txt", sessionID: vm.id)
+        try await waitUntil("the pause", timeout: 60) { !vm.running && notes(vm).contains("⏸ Goal paused") }
+        // The second round goes on counting where the first one stopped; the two after it start afresh.
+        let circle = CircleWatch.limit + 1
+        XCTAssertEqual(toolCalls(vm), 80 + circle * GoalProtocol.maxStalledRounds)
     }
 
     func testTheSettingsAreKept() {

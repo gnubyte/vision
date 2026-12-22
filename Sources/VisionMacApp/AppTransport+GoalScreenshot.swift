@@ -39,30 +39,57 @@ extension AppTransport {
     }
 
     /// A goal finished: offer a picture of the result when there is something to look at. What it changed is read
-    /// from disk off the main thread, and the offer is dropped if the chat has started on something else by then.
+    /// from disk off the main thread, and the offer is dropped if the user has asked the chat for something else by
+    /// then. (The chat carrying on by itself, with what its background agents found, is no reason to drop it.)
     func offerGoalScreenshot(_ vm: SessionVM, goal: String, since start: Date, generation: Int) {
         guard config.offersGoalScreenshots, captureMeans(for: vm).any else { return }
-        let base = vm.workspaceURL
+        let base = workingFolder(of: vm)
         // The files it changed last, each once. (From the newest back, and only as far as the goal goes: a long chat
-        // isn't walked whole.)
-        var files: [String] = []
+        // isn't walked whole.) What was done to a file last is what counts: one it made and then deleted is nothing
+        // to look at.
+        var changed: [String] = []
         var known: Set<String> = []
         for record in vm.fileEdits.reversed().prefix(while: { $0.at >= start }) {
-            if files.count == 300 { break }
-            guard record.edit.operation != .deleted, known.insert(record.edit.path).inserted else { continue }
-            let path = record.edit.path
-            files.append(path.hasPrefix("/") ? path : base?.appendingPathComponent(path).path ?? path)
+            if changed.count == 300 { break }
+            let path = FileEdits.resolve(record.edit.path, base: base.path)
+            guard known.insert(path).inserted, record.edit.operation != .deleted else { continue }
+            changed.append(path)
         }
-        let changed = Array(files.reversed())
-        let tools = Array(vm.entries.reversed().prefix(while: { $0.at >= start }).compactMap { $0.tool?.name }.reversed())
+        let edited = Array(changed.reversed())
+        let calls = Array(vm.entries.reversed().prefix(while: { $0.at >= start }).compactMap { $0.tool }.reversed())
+        let tools = calls.map { $0.name }
+        let viewed = calls.filter { $0.name == "view_image" && $0.isOk == true }
+            .map { FileEdits.resolve($0.preview, base: base.path) }
+        let roots = [base.path] + vm.additionalFolders
+        // A queue task picked back up doesn't know when it first began (`start` is the distant past): its chat, which
+        // holds nothing else, does. Its folder isn't searched then: everything in there would count.
+        let resumed = start == .distantPast
+        let began = resumed ? vm.startedAt ?? start : start
         Task { [weak self, weak vm] in
             let reason = await Task.detached(priority: .utility) {
-                VisualWork.reason(goal: goal, files: changed, tools: tools, contents: AppTransport.startOfFile)
+                let made = resumed ? [] : VisualWork.made(since: start, in: base)
+                let files = AppTransport.goalResults(edited: edited, viewed: viewed, made: made, since: began)
+                return VisualWork.reason(goal: goal, files: files, tools: tools, roots: roots,
+                                         contents: AppTransport.startOfFile)
             }.value
             guard let self, let vm, let reason, sessions.contains(where: { $0 === vm }),
-                  isCurrentRun(vm, generation) else { return }
+                  isLastAskedRun(vm, generation) else { return }
             vm.screenshotOffer = .init(goal: goal, reason: reason)
         }
+    }
+
+    /// What a goal left on disk to look at: the files its tools edited, then the pictures it opened that are its own
+    /// work (written since `start`, not a mock-up it was given), then the files its commands made. Each once, and only
+    /// what still exists. The offer names the first one, so what the agent wrote itself comes before what a script
+    /// put out.
+    nonisolated static func goalResults(edited: [String], viewed: [String], made: [String], since start: Date) -> [String] {
+        let files = FileManager.default
+        let drawn = viewed.filter { path in
+            guard let at = (try? files.attributesOfItem(atPath: path))?[.modificationDate] as? Date else { return false }
+            return at >= start
+        }
+        var known: Set<String> = []
+        return (edited + drawn + made).filter { known.insert($0).inserted && files.fileExists(atPath: $0) }
     }
 
     /// The first 64 KB of a file as text: enough for its imports.
@@ -114,8 +141,10 @@ extension AppTransport {
         let pictures = images.filter { $0.kind == .image }
         var target = tool.preview
         if tool.name.hasPrefix("browser_") {
-            // A page is told from another by its address: the last one the browser was sent to.
-            target = vm.entries.last(where: { $0.tool?.name == "browser_navigate" })?.tool?.preview ?? target
+            // A page is told from another by its address: the last one the browser was sent to. (Loading a page again
+            // stays on it.)
+            target = vm.entries.last(where: { $0.tool?.name == "browser_navigate" && $0.tool?.preview != "reload" })?
+                .tool?.preview ?? target
         }
         if tool.name == "browser_batch" {
             // Several steps in one call: each picture is a view of its own.
@@ -153,11 +182,12 @@ extension AppTransport {
         let kept = (await keepOffMain(pictures) ?? []).filter { $0.path != nil }
         guard sessions.contains(where: { $0 === vm }) else { return }
         guard !kept.isEmpty else {
-            // Not over whatever the chat has gone on to since (after a Force Stop this can come much later).
-            guard !vm.running, isCurrentRun(vm, run.generation) else { return }
+            // Not over whatever the user has asked for since (after a Force Stop this can come much later). The chat may
+            // be carrying on by itself: the offer shows once it is done.
+            guard isLastAskedRun(vm, run.generation) else { return }
             vm.screenshotOffer = offer
             // (After an error or a Stop the chat already says what happened.)
-            if !stopped, vm.entries.last?.message?.role == .assistant {
+            if !stopped, !vm.running, vm.entries.last?.message?.role == .assistant {
                 recordNote("No picture was taken. **Take Screenshot** tries again.", in: vm)
             }
             return

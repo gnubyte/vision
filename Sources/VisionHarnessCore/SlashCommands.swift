@@ -202,7 +202,7 @@ public enum GoalProtocol {
         } else if let error {
             why = "The previous round was cut short by an error (\(error.prefix(300))). Check what state things are in and carry on."
         } else if stalled {
-            why = "The last round was stopped because the same calls kept failing the same way. Don't make them again: "
+            why = "The last round was stopped because the same calls kept giving the same result. Don't make them again: "
                 + "look at the real state of things and go at it another way."
         } else if hitIterationLimit {
             why = "You were cut off mid-work by the per-turn step limit. Pick up exactly where you left off."

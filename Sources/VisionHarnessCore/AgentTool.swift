@@ -65,10 +65,12 @@ public struct AgentTool: ToolExecutor {
             guard let pool = context.backgroundAgents else {
                 return ToolResult(output: "Error: background subagents aren't available here; call agent without run_in_background.")
             }
-            // The background run belongs to the pool (stop / agent_stop cancel it), not to this call.
-            let launched = pool.launch(description: desc, work: {
+            // The background run belongs to the pool (stop / agent_stop cancel it), not to this call. Which files it
+            // changed is read from its trace, which has the answer when it is stopped half way, too.
+            let trace = AttemptTrace()
+            let launched = pool.launch(description: desc, files: { trace.files }, work: {
                 let outcome = try await Self.runCore(prompt: prompt, description: desc, definition: definition,
-                                                     background: true, sensitive: sensitive, context: context)
+                                                     background: true, sensitive: sensitive, context: context, trace: trace)
                 return (outcome.ok, outcome.report)
             })
             switch launched {
@@ -79,12 +81,14 @@ public struct AgentTool: ToolExecutor {
             }
         }
 
+        let trace = AttemptTrace()
         do {
             let outcome = try await Self.runCore(prompt: prompt, description: desc, definition: definition,
-                                                 background: false, sensitive: sensitive, context: context)
-            return ToolResult(output: Self.present(description: desc, outcome: outcome))
+                                                 background: false, sensitive: sensitive, context: context, trace: trace)
+            return ToolResult(output: Self.present(description: desc, outcome: outcome), files: outcome.files)
         } catch {
-            return ToolResult(output: "Error: cancelled by user.")
+            // Stopped, but what it had changed by then stays changed.
+            return ToolResult(output: "Error: cancelled by user.", files: trace.files)
         }
     }
 
@@ -111,9 +115,10 @@ public struct AgentTool: ToolExecutor {
 
     /// The whole life of one subagent: wait for a server, run, fail over if the server dies, and keep the
     /// roster current. Throws only `CancellationError` (the run was stopped); every other way it can end is
-    /// an outcome.
+    /// an outcome. A caller that needs to know what a stopped run changed hands in the `trace`.
     static func runCore(prompt firstPrompt: String, description: String, definition: AgentDefinition,
-                        background: Bool, sensitive: Bool = false, context: ToolContext) async throws -> SubagentOutcome {
+                        background: Bool, sensitive: Bool = false, context: ToolContext,
+                        trace: AttemptTrace = AttemptTrace()) async throws -> SubagentOutcome {
         let roster = context.roster
         let runID = roster?.begin(description: description, agentType: definition.name, background: background)
         let clock = ContinuousClock()
@@ -128,7 +133,6 @@ public struct AgentTool: ToolExecutor {
         let choice = (context.fleet?.servers.count ?? 0) > 1
         func named(_ label: String?) -> String? { choice ? label : nil }
         var prompt = firstPrompt
-        let trace = AttemptTrace()
         do {
             while true {
                 var lease: FleetLease?
@@ -142,7 +146,8 @@ public struct AgentTool: ToolExecutor {
                     } catch let unavailable as FleetUnavailableError {
                         if let runID { roster?.finish(runID, status: .failed, report: unavailable.message) }
                         return SubagentOutcome(ok: false, report: unavailable.message, agentType: definition.name,
-                                               server: named(firstServer), elapsed: elapsed(), failovers: failovers)
+                                               server: named(firstServer), elapsed: elapsed(), failovers: failovers,
+                                               files: trace.files)
                     }
                     let leased = lease!
                     target = leased.target
@@ -153,7 +158,8 @@ public struct AgentTool: ToolExecutor {
                     if sensitive, (context.client as? any ProviderClient)?.profile.isPrivateRoute != true {
                         if let runID { roster?.finish(runID, status: .failed, report: AgentFleet.noPrivateServer) }
                         return SubagentOutcome(ok: false, report: AgentFleet.noPrivateServer, agentType: definition.name,
-                                               server: nil, elapsed: elapsed(), failovers: failovers)
+                                               server: nil, elapsed: elapsed(), failovers: failovers,
+                                               files: trace.files)
                     }
                     target = FleetTarget(client: context.client, model: context.model, contextWindow: context.contextWindow)
                 }
@@ -165,7 +171,8 @@ public struct AgentTool: ToolExecutor {
                     lease?.release()
                     if let runID { roster?.finish(runID, status: ok ? .done : .failed, report: report) }
                     return SubagentOutcome(ok: ok, report: report, agentType: definition.name,
-                                           server: named(lease?.label ?? firstServer), elapsed: elapsed(), failovers: failovers)
+                                           server: named(lease?.label ?? firstServer), elapsed: elapsed(),
+                                           failovers: failovers, files: trace.files)
                 } catch where error is CancellationError || Task.isCancelled {
                     lease?.abandon()
                     lease?.release()
@@ -186,7 +193,8 @@ public struct AgentTool: ToolExecutor {
                     let message = error.localizedDescription
                     if let runID { roster?.finish(runID, status: .failed, report: message) }
                     return SubagentOutcome(ok: false, report: message, agentType: definition.name,
-                                           server: named(lease?.label ?? firstServer), elapsed: elapsed(), failovers: failovers)
+                                           server: named(lease?.label ?? firstServer), elapsed: elapsed(),
+                                           failovers: failovers, files: trace.files)
                 }
             }
         } catch is CancellationError {
@@ -207,17 +215,43 @@ public struct AgentTool: ToolExecutor {
         "goal_blocked", "queue_task", "propose_skill",
     ]
 
-    /// What an attempt did that a retry must know about.
-    private final class AttemptTrace: @unchecked Sendable {
+    /// What a subagent did, over every attempt at its task: whether anything was changed (which a retry must know
+    /// about), and which files (which its caller is told, so that they show in the chat like the chat's own).
+    final class AttemptTrace: @unchecked Sendable {
         private let lock = NSLock()
         private var changed = false
+        private var changes = MergedFileChanges()
         var mutated: Bool { lock.withLock { changed } }
         func noteMutation() { lock.withLock { changed = true } }
+        /// The files changed so far, each once.
+        var files: [FileChange] { lock.withLock { changes.all } }
+        func note(_ files: [FileChange]) { lock.withLock { changes.add(files) } }
     }
 
-    /// A tool as the subagent's registry holds it: it notes when a call really starts running. Only a call that
-    /// got that far can have changed anything — not one that was denied, refused or left unrun — and only the
-    /// tool itself knows it was reached, past the permission and credential checks.
+    /// The files a finished call changed: the ones the tool reported, and for a shell command the ones its text
+    /// evidently changes (`FileEdits.shellEdits`), as for the chat's own commands.
+    static func changes(by tool: String, args: JSONString, result: ToolResult, in context: ToolContext) -> [FileChange] {
+        guard tool == RunShellCommandTool.name, !result.output.hasPrefix("Error:"),
+              let command = JSONArgs.string(args, "command") else { return result.files }
+        // The command ran with the real values of the credentials it named: a path with one in it is not passed on.
+        let secrets = context.vault?.valuesForRedaction() ?? []
+        var changes = result.files
+        for edit in FileEdits.shellEdits(command, base: context.workspace.path) where edit.path.hasPrefix("/") {
+            guard !secrets.contains(where: { edit.path.contains($0.value) }) else { continue }
+            let kind: FileChange.Kind
+            switch edit.operation {
+            case .created: kind = .created
+            case .modified: kind = .modified
+            case .deleted: kind = .deleted
+            }
+            changes.append(FileChange(URL(fileURLWithPath: edit.path), kind))
+        }
+        return changes
+    }
+
+    /// A tool as the subagent's registry holds it: it notes when a call really starts running, and what it changed.
+    /// Only a call that got that far can have changed anything — not one that was denied, refused or left unrun —
+    /// and only the tool itself knows it was reached, past the permission and credential checks.
     private struct WatchedTool: ToolExecutor {
         /// Unused: the registry looks a tool up by its instance name, which is the wrapped tool's.
         static let name = "watched"
@@ -231,7 +265,9 @@ public struct AgentTool: ToolExecutor {
 
         func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
             if !AgentTool.nonMutatingTools.contains(inner.name) { trace.noteMutation() }
-            return await inner.execute(args: args, in: context)
+            let result = await inner.execute(args: args, in: context)
+            trace.note(AgentTool.changes(by: inner.name, args: args, result: result, in: context))
+            return result
         }
     }
 
@@ -350,6 +386,34 @@ public struct AgentTool: ToolExecutor {
     }
 }
 
+/// Changes to files with each file once: where it was first touched, with what the changes to it come to.
+struct MergedFileChanges {
+    private(set) var all: [FileChange] = []
+    private var places: [String: Int] = [:]
+
+    mutating func add(_ changes: [FileChange]) {
+        for change in changes {
+            let path = PermissionPolicy.withoutPrivate(change.url.standardizedFileURL.path)
+            if let place = places[path] {
+                all[place] = FileChange(all[place].url, Self.merged(all[place].kind, then: change.kind))
+            } else {
+                places[path] = all.count
+                all.append(change)
+            }
+        }
+    }
+
+    /// What a file amounts to after `first` and then `next` (the same rules as the changed-files panel's).
+    private static func merged(_ first: FileChange.Kind, then next: FileChange.Kind) -> FileChange.Kind {
+        switch (first, next) {
+        case (_, .deleted): .deleted
+        case (.created, _): .created            // new, and edited since
+        case (.deleted, _): .modified           // deleted and written again: replaced
+        case (.modified, _): .modified
+        }
+    }
+}
+
 /// How a subagent's run ended.
 public struct SubagentOutcome: Sendable {
     public var ok: Bool
@@ -360,15 +424,18 @@ public struct SubagentOutcome: Sendable {
     public var elapsed: TimeInterval
     /// How many times its task moved to another server after one failed.
     public var failovers: Int
+    /// The files it changed, each once, in the order it first touched them — also when it failed half way.
+    public var files: [FileChange]
 
     public init(ok: Bool, report: String, agentType: String, server: String? = nil,
-                elapsed: TimeInterval = 0, failovers: Int = 0) {
+                elapsed: TimeInterval = 0, failovers: Int = 0, files: [FileChange] = []) {
         self.ok = ok
         self.report = report
         self.agentType = agentType
         self.server = server
         self.elapsed = elapsed
         self.failovers = failovers
+        self.files = files
     }
 
     /// "(explore agent · on spark-2 · 34s)" — empty for a plain general agent on the only server.

@@ -157,6 +157,34 @@ final class BackgroundAgentsTests: XCTestCase {
         XCTAssertEqual(Set(pool.takeUnreported().map(\.id)), [a.id, b.id])
     }
 
+    func testAnEndedJobSaysWhichFilesItChanged() async {
+        let page = FileChange(URL(fileURLWithPath: "/p/page.html"), .created)
+        let pool = BackgroundAgents()
+        let heard = FleetLog<BackgroundAgents.Job>()
+        pool.onChange = { heard.append($0) }
+        // (Whoever says which files may itself look at the pool: it is asked without the lock held.)
+        guard case .success(let done) = pool.launch(description: "done", files: { _ = pool.all; return [page] },
+                                                    work: { (true, "ok") }),
+              case .success(let failed) = pool.launch(description: "failed", files: { [page] }, work: { throw Kaput() }),
+              case .success(let stopped) = pool.launch(description: "stopped", files: { [page] }, work: {
+                  while !Task.isCancelled { try? await Task.sleep(nanoseconds: 10_000_000) }
+                  return (true, "")
+              }) else { return XCTFail("launch failed") }
+        let unsaid = pool.launch(description: "says nothing about files") { (true, "ok") }
+        guard case .success(let plain) = unsaid else { return XCTFail("launch failed") }
+        XCTAssertTrue(stopped.files.isEmpty, "not known while it runs")
+        pool.stop(stopped.id)
+        for id in [done.id, failed.id, plain.id] { _ = await pool.wait(id, timeout: 5) }
+        XCTAssertEqual(pool.job(done.id)?.files, [page])
+        XCTAssertEqual(pool.job(failed.id)?.files, [page])
+        XCTAssertEqual(pool.job(stopped.id)?.files, [page])
+        XCTAssertEqual(pool.job(plain.id)?.files, [])
+        // Whoever listens for the end of a job is told them, too.
+        let told = await fleetEventually { heard.all.filter { $0.status != .running }.count == 4 }
+        XCTAssertTrue(told)
+        XCTAssertTrue(heard.all.allSatisfy { $0.files == ($0.status == .running || $0.id == plain.id ? [] : [page]) })
+    }
+
     func testReportsThatNeverReachedTheModelCanBeAnnouncedAgain() async {
         let pool = BackgroundAgents()
         guard case .success(let done) = pool.launch(description: "done", work: { (true, "report") }),

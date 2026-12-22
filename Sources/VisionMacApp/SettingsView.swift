@@ -65,7 +65,7 @@ private struct TurnCapSetting: View {
                 Text("Cap how long a turn can run")
                 Text(model.config.turnStepCap == nil
                      ? "Off: a chat works until it's done, or you press Stop."
-                     : "From the next message, the chat pauses there and “continue” carries on. A /goal or a queue task keeps going past it.")
+                     : "From the next message, the chat pauses there and “continue” carries on. The cap doesn't apply to a /goal or a queue task.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

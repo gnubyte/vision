@@ -23,6 +23,8 @@ public final class BackgroundAgents: @unchecked Sendable {
         public var status: Status
         /// The subagent's final report (or the failure).
         public var report: String?
+        /// The files it changed, known once it has ended (also when it failed or was stopped).
+        public var files: [FileChange] = []
 
         public var elapsed: TimeInterval { (finishedAt ?? .now).timeIntervalSince(startedAt) }
     }
@@ -47,6 +49,10 @@ public final class BackgroundAgents: @unchecked Sendable {
     private final class Handle: @unchecked Sendable {
         var task: Task<Void, Never>?
         var stopRequested = false
+        /// Says which files the job has changed so far.
+        let files: (@Sendable () -> [FileChange])?
+
+        init(files: (@Sendable () -> [FileChange])?) { self.files = files }
     }
 
     private let lock = NSLock()
@@ -68,10 +74,10 @@ public final class BackgroundAgents: @unchecked Sendable {
 
     /// Start `work` in the background. Returns the job, or an error message when too many are already
     /// running. `work` may throw: a job that throws is reported as failed with the error's message, and
-    /// one that was stopped as stopped.
-    public func launch(description: String,
+    /// one that was stopped as stopped. `files` is asked, as the job ends, which files it changed.
+    public func launch(description: String, files: (@Sendable () -> [FileChange])? = nil,
                        work: @escaping @Sendable () async throws -> (ok: Bool, report: String)) -> Result<Job, BackgroundAgentsError> {
-        let handle = Handle()
+        let handle = Handle(files: files)
         // The limit is checked and the id taken in one step, so a refused launch doesn't use up an id.
         let registered: Job? = lock.withLock {
             guard jobs.values.count(where: { $0.status == .running }) < maxConcurrent else { return nil }
@@ -160,11 +166,15 @@ public final class BackgroundAgents: @unchecked Sendable {
     }
 
     private func finish(_ id: String, status: Status, report: String) {
+        // Asked without the lock held: whoever answers may have a lock of its own.
+        let ask = lock.withLock { handles[id]?.files }
+        let files = ask?() ?? []
         let job: Job? = lock.withLock {
             guard var job = jobs[id], job.status == .running else { return nil }
             job.status = status
             job.finishedAt = .now
             job.report = Self.capped(report)
+            job.files = files
             jobs[id] = job
             handles[id] = nil
             if status != .stopped { unreported.append(id) }

@@ -11,8 +11,10 @@ import Foundation
 // an automatic follow-up asking for the call (or, if the work really is done, the result) instead of ending the run.
 // It is deliberately narrow: only the reply's closing words count, a question to the user or anything that hands the
 // turn back ("let me know", "if you'd like", "once you…") never does, and the engine asks at most `maxInARow` times in
-// a row and `maxPerRun` times per hundred steps. Nothing runs on the model's behalf: the follow-up only hands the turn back to
-// it, and any call it then makes goes through the usual permission checks. (Qwen's live harness, a voice assistant,
+// a row (`maxCutOffInARow` for an answer that is only long). There is no total for a run: a tool call starts the count
+// again, since each stop it was asked past led to more work. When the count is used up the run ends and says what it
+// stopped short of (`RunResult.unfinished`). Nothing runs on the model's behalf: the follow-up only hands the turn back
+// to it, and any call it then makes goes through the usual permission checks. (Qwen's live harness, a voice assistant,
 // declines to repair spoken promises at all — there a promise is not the user's authorization. Here the user has
 // already given the task.)
 
@@ -27,15 +29,14 @@ public enum FollowThrough {
         case cutOff
     }
 
-    /// Follow-ups in a row (no tool call in between) before the run is allowed to end anyway.
+    /// Follow-ups in a row (no tool call in between) before the run is allowed to end anyway. A blank reply in the
+    /// middle of the work is asked again as often.
     public static let maxInARow = 2
-    /// Follow-ups in a run's first hundred steps, and in every hundred after that (see `allowance`).
-    public static let maxPerRun = 6
+    /// The same for a reply that ran into the output limit with something written: each one adds to the answer, so a
+    /// long one on a server with a small limit is let through — but not for ever, or a model that only repeats itself
+    /// would never stop. (One cut off before it wrote anything has `maxInARow`.)
+    public static let maxCutOffInARow = 10
 
-    /// How many automatic follow-ups a run may have had by `step`: `base` for every hundred steps. A chat has no step
-    /// cap by default, and a fixed count would end a run of thousands of steps early over a handful of stops that
-    /// each led to more work.
-    public static func allowance(_ base: Int, step: Int) -> Int { base * (1 + max(0, step) / 100) }
     /// Tags the automatic message (`LLMMessage.imageSource`), so it is never taken for the user's own words.
     public static let source = "follow-through"
 
@@ -43,12 +44,18 @@ public enum FollowThrough {
     /// step counts only once the model has been working with tools in this run, or when the reply ends on a colon
     /// (a call that never came) — a conversational "I'll write that up" in a plain chat is left alone.
     public static func gap(in reply: String, finishReason: String?, workedWithTools: Bool) -> Gap? {
-        if let finishReason, ["length", "max_tokens"].contains(finishReason.lowercased()) { return .cutOff }
+        if hitOutputLimit(finishReason) { return .cutOff }
         if hasToolCallMarkup(reply) { return .unreadableToolCall }
         guard let sentence = announcement(in: reply) else { return nil }
         if workedWithTools { return .announced(sentence) }
         let closing = closingLine(of: reply) ?? ""
         return closing.hasSuffix(":") ? .announced(sentence) : nil
+    }
+
+    /// Whether a reply ended because it used up its output tokens.
+    static func hitOutputLimit(_ finishReason: String?) -> Bool {
+        guard let finishReason else { return false }
+        return ["length", "max_tokens"].contains(finishReason.lowercased())
     }
 
     /// The automatic message for a gap.

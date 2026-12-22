@@ -63,16 +63,32 @@ public enum Compaction {
     /// (and a human reading it back from storage) knows what it is.
     public static let summaryHeader = "[Earlier conversation, compacted]\n"
 
+    /// Between a summary and the user's own request, which follows it word for word (see `Plan.request`).
+    public static let requestHeader = "[The user's request, word for word]"
+
     public struct Plan: Sendable {
         /// The older messages to summarize (a complete conversation: ends before
         /// a user turn, so no tool result is left orphaned).
         public let toSummarize: [LLMMessage]
-        /// The recent tail to keep verbatim; always starts with a user message.
+        /// The recent tail to keep verbatim: starts with a user message, or, when
+        /// the cut fell inside one long turn, with one of the assistant's steps.
         public let toKeep: [LLMMessage]
         /// The request size that triggered compaction.
         public let usedTokens: Int
         /// The window limit compaction is budgeted against.
         public let limit: Int
+        /// The user's own words that the kept tail is still working on, when they are in the part being folded away
+        /// (one long turn). `summarize` puts them back after the summary, so the work never goes on from somebody
+        /// else's account of what was asked. Nil when the kept tail has them.
+        public let request: String?
+
+        init(toSummarize: [LLMMessage], toKeep: [LLMMessage], usedTokens: Int, limit: Int, request: String? = nil) {
+            self.toSummarize = toSummarize
+            self.toKeep = toKeep
+            self.usedTokens = usedTokens
+            self.limit = limit
+            self.request = request
+        }
     }
 
     /// A compaction plan when the request is over budget and the transcript can
@@ -97,7 +113,9 @@ public enum Compaction {
     /// When the whole budget is taken by one long turn (a user message then
     /// dozens of tool round-trips) no user boundary exists inside the keep
     /// window; rather than give up and run into the server's hard limit, the
-    /// cut then falls back to an assistant boundary.
+    /// cut then falls back to an assistant boundary. The last step's results
+    /// can fill the keep window by themselves (several large files read at
+    /// once): the cut is then right before that step, which is kept whole.
     public static func plan(usedTokens: Int, limit: Int, transcript: [LLMMessage],
                             allowAssistantBoundary: Bool = false,
                             force: Bool = false) -> Plan? {
@@ -122,8 +140,11 @@ public enum Compaction {
                 if tokens >= keepBudget { break }
                 i -= 1
             }
-            // A forced compaction of a short chat: keep just the last exchange.
-            if force, boundary == nil || boundary == 0 {
+            // A forced compaction of a short chat: keep just the last exchange. And a last step whose results alone
+            // are over the budget: keep that step. (Not in the user-only pass, where the last exchange may be the
+            // whole of a long turn and there would be nothing left to fold.)
+            let nothingFits = boundary == nil && assistantToo
+            if nothingFits || (force && (boundary ?? 0) == 0) {
                 boundary = transcript.lastIndex { $0.role == .user || (assistantToo && $0.role == .assistant) }
             }
             guard let boundary, boundary > 0 else { return nil }
@@ -132,7 +153,8 @@ public enum Compaction {
             // Only a summary so far and nothing new to fold: not worth a call.
             let substantive = toSummarize.filter { !isSummary($0) }
             guard toSummarize.count >= minimum, !substantive.isEmpty else { return nil }
-            return Plan(toSummarize: toSummarize, toKeep: toKeep, usedTokens: usedTokens, limit: limit)
+            return Plan(toSummarize: toSummarize, toKeep: toKeep, usedTokens: usedTokens, limit: limit,
+                        request: request(foldedBefore: boundary, in: transcript))
         }
         return split(assistantToo: allowAssistantBoundary) ?? (allowAssistantBoundary ? nil : split(assistantToo: true))
     }
@@ -142,21 +164,78 @@ public enum Compaction {
         m.role == .system && (m.content ?? "").hasPrefix(summaryHeader)
     }
 
+    // MARK: The user's request
+
+    /// How a message the harness wrote for the model starts: never the user's own words. (The second is the app's
+    /// automatic turn, such as background agents reporting in.)
+    private static let automaticOpeners = ["[Automatic", "(Automatic"]
+    /// How a message sent into a running turn starts (`SteeringInbox.header`, spelled out because the iPhone app is
+    /// built without that file). It adds to the request, and doesn't replace it.
+    static let steeringOpener = "[The user sent this while you were working."
+
+    /// The request the messages from `cut` on are working on, when the message that made it is before the cut: the
+    /// newest one the user wrote themselves. A transcript that no longer has one was compacted before, and that
+    /// summary carries it.
+    static func request(foldedBefore cut: Int, in transcript: [LLMMessage]) -> String? {
+        let openers = automaticOpeners + [steeringOpener]
+        let index = transcript.lastIndex { m in
+            m.role == .user && m.imageSource == nil && !openers.contains { (m.content ?? "").hasPrefix($0) }
+        }
+        guard let index else {
+            return transcript[..<cut].last(where: isSummary).flatMap { parts(of: $0.content ?? "").request }
+        }
+        guard index < cut else { return nil }
+        var words = transcript[index].content ?? ""
+        // What the engine joined to the message afterwards (a background agent's report) isn't the user's.
+        if let note = words.range(of: "\n\n[Automatic message") { words = String(words[..<note.lowerBound]) }
+        words = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        return words.isEmpty ? nil : words
+    }
+
+    /// A compaction summary taken apart: the model's note, and the request carried under it.
+    static func parts(of summary: String) -> (note: String, request: String?) {
+        guard let mark = summary.range(of: "\n\n" + requestHeader + "\n") else { return (summary, nil) }
+        let request = String(summary[mark.upperBound...])
+        return (String(summary[..<mark.lowerBound]), request.isEmpty ? nil : request)
+    }
+
+    /// The most characters a request carried word for word may take: 8% of the window, and never more than 24,000.
+    static func requestLimit(window: Int) -> Int { min(24_000, Int(Double(window) * 4 * 0.08)) }
+
+    // MARK: Summarizing
+
+    /// A message the user sent has this many times the share of any other in the summarizing request: it is what the
+    /// work is for, and there are few of them among a long run's hundreds of tool results.
+    static let userShare = 4
+
     /// The prompt that turns `messages` into a continuity summary.
     ///
     /// Each message is capped at a share of `budgetTokens` (in characters) so
     /// the summarizing request itself fits comfortably inside the window even
     /// when it is asking about a transcript that nearly filled it.
+    ///
+    /// `request` is what `summarize` will put after the summary word for word
+    /// (`Plan.request`). An earlier summary's own copy of it is left out here;
+    /// one that a newer request has replaced is shown as something the user
+    /// said, since nothing else will carry it.
     public static func summaryPrompt(for messages: [LLMMessage], budgetTokens: Int,
-                                     focus: String? = nil) -> String {
+                                     focus: String? = nil, request: String? = nil) -> String {
         // Earlier summaries are carried forward whole (they are already
         // dense); everything else shares what is left of the budget.
-        let previous = messages.filter(isSummary).map { String(($0.content ?? "").dropFirst(summaryHeader.count)) }
+        let earlier = messages.filter(isSummary).map {
+            parts(of: String(($0.content ?? "").dropFirst(summaryHeader.count)))
+        }
+        let previous = earlier.map { $0.note }
+        let replaced = earlier.compactMap { $0.request }.filter { $0 != request }
         let rest = messages.filter { !isSummary($0) }
         let previousChars = previous.reduce(0) { $0 + $1.count }
-        let perMessage = max(300, (budgetTokens * 4 - previousChars) / max(1, rest.count))
+        func share(_ m: LLMMessage) -> Int { m.role == .user && m.imageSource == nil ? userShare : 1 }
+        let shares = rest.reduce(replaced.count * userShare) { $0 + share($1) }
+        let perShare = (budgetTokens * 4 - previousChars) / max(1, shares)
         var body = ""
+        for words in replaced { body += "User: \(clip(words, max(300, perShare * userShare)))\n" }
         for m in rest {
+            let perMessage = max(300, perShare * share(m))
             switch m.role {
             case .system:
                 body += "System: \(clip(m.content ?? "", perMessage / 4))\n"
@@ -212,7 +291,8 @@ public enum Compaction {
     public static func keyFacts(from summary: String) -> [String] {
         // Find the "Key facts" heading (case-insensitive, any markdown: bold,
         // ## heading, trailing colon), take its lines until the next heading.
-        let lines = summary.components(separatedBy: "\n")
+        // (In the model's note only: the user's request under it is no summary.)
+        let lines = parts(of: summary).note.components(separatedBy: "\n")
         var index: Int?
         for (i, line) in lines.enumerated() {
             let t = line.trimmingCharacters(in: .whitespaces)
@@ -244,8 +324,17 @@ public enum Compaction {
         return Array(facts.prefix(8))
     }
 
-    private static func clip(_ s: String, _ maxChars: Int) -> String {
-        s.count <= maxChars ? s : String(s.suffix(maxChars)) + " …[truncated]"
+    /// Where `clip` left something out.
+    static let gapMark = " …[middle left out]… "
+
+    /// `s` in at most `maxChars` characters: its start and its end, with the gap marked. A long message opens with what
+    /// is asked, and a command's output ends with what went wrong. (What is already that short comes back as it is, so
+    /// a request carried through many compactions is cut once.)
+    static func clip(_ s: String, _ maxChars: Int) -> String {
+        guard s.count > maxChars else { return s }
+        let room = max(0, maxChars - gapMark.count)
+        let head = room * 3 / 5
+        return String(s.prefix(head)) + gapMark + String(s.suffix(room - head))
     }
 
     /// Ask any `LLMClient` for a continuity summary of a compaction plan's
@@ -258,6 +347,10 @@ public enum Compaction {
     /// failure (network, empty result) so the caller can keep the transcript
     /// as-is rather than lose it.
     ///
+    /// When the cut fell inside a turn, the user's request follows the summary
+    /// word for word, under `requestHeader` (a very long one with its middle
+    /// left out).
+    ///
     /// Thinking is switched off for the summary call: it is a writing task,
     /// and a reasoning model at max effort would otherwise spend minutes (and
     /// the whole output budget) thinking before writing a word.
@@ -268,7 +361,7 @@ public enum Compaction {
                                  focus: String? = nil) async -> String? {
         // Big windows don't need a huge summary input: cap it so the call stays quick.
         let budget = min(Int(Double(plan.limit) * budgetFraction), 200_000)
-        let prompt = summaryPrompt(for: plan.toSummarize, budgetTokens: budget, focus: focus)
+        let prompt = summaryPrompt(for: plan.toSummarize, budgetTokens: budget, focus: focus, request: plan.request)
         let request = LLMRequest(systemPrompt: "You write concise, factual continuity notes for a coding agent.",
                                  messages: [.user(prompt)], tools: [],
                                  model: model, temperature: nil, maxTokens: maxOutputTokens,
@@ -286,7 +379,9 @@ public enum Compaction {
         // Stopped mid-summary: a cut-off summary must never replace history.
         guard finished, !Task.isCancelled else { return nil }
         let trimmed = stripThinking(text).trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        guard !trimmed.isEmpty else { return nil }
+        guard let words = plan.request else { return trimmed }
+        return trimmed + "\n\n" + requestHeader + "\n" + clip(words, requestLimit(window: plan.limit))
     }
 
     /// Drop an inline `<think>…</think>` block (servers without a reasoning

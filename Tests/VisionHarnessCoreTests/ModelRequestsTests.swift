@@ -640,6 +640,20 @@ final class CompactionBudgetTests: XCTestCase {
         XCTAssertEqual(tiny.head + tiny.tail, 6_000)
     }
 
+    func testTheResultsOfOneStepShareTheWindow() {
+        func total(_ window: Int?, _ calls: Int) -> Int {
+            let budget = Engine.toolResultBudget(contextWindow: window, calls: calls)
+            return budget.head + budget.tail
+        }
+        XCTAssertEqual(total(32_768, 1), Int(32_768.0 * 4 * 0.12), "a single call has what it always had")
+        XCTAssertEqual(total(32_768, 3), Int(32_768.0 * 4 * 0.12), "three fit in 40% as they are")
+        XCTAssertEqual(total(32_768, 8), Int(32_768.0 * 4 * 0.4) / 8)
+        XCTAssertLessThanOrEqual(8 * total(32_768, 8), Int(32_768.0 * 4 * 0.4))
+        XCTAssertEqual(total(32_768, 200), 2_000, "never so little that it says nothing")
+        XCTAssertEqual(total(1_000_000, 8), 40_000)
+        XCTAssertEqual(total(nil, 8), 40_000, "nothing is known about the window")
+    }
+
     /// A model that calls `echo` with a large argument on every step, then stops.
     private final class Busy: LLMClient, @unchecked Sendable {
         private let lock = NSLock()

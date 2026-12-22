@@ -29,19 +29,28 @@ final class FollowThroughEngineTests: XCTestCase {
         func listModels() async throws -> [String] { ["m"] }
     }
 
-    private func run(_ script: Script, iterations: Int? = 12) async throws -> RunResult {
+    private func run(_ script: Script, iterations: Int? = 12, tools: [any ToolExecutor] = [EchoTool()],
+                     circles: CircleWatch? = nil) async throws -> RunResult {
         let root = URL(fileURLWithPath: NSTemporaryDirectory())
-        let engine = Engine.autoApproving(client: script, registry: ToolRegistry(tools: [EchoTool()]),
+        let engine = Engine.autoApproving(client: script, registry: ToolRegistry(tools: tools),
                                           systemPrompt: "system",
                                           config: .init(maxIterations: iterations, toolTimeout: 5, model: "m"),
                                           workspace: root, policy: PermissionPolicy(preset: .workspaceWrite, workspaceRoot: root))
-        return try await engine.run(messages: [], userText: "go") { _ in }
+        return try await engine.run(messages: [], userText: "go", circles: circles) { _ in }
     }
 
     private let echo = ToolCall(id: "1", name: "echo", arguments: #"{"text":"hi"}"#)
 
     private func followUps(_ result: RunResult) -> [LLMMessage] {
         result.messages.filter { $0.role == .user && $0.imageSource == FollowThrough.source }
+    }
+
+    private func blankNotes(_ result: RunResult) -> Int {
+        result.messages.filter { $0.imageSource == "empty reply" }.count
+    }
+
+    private func toolOutputs(_ result: RunResult) -> [String] {
+        result.messages.filter { $0.role == .tool }.compactMap(\.content)
     }
 
     func testAnAnnouncedStepAfterToolWorkIsFollowedThrough() async throws {
@@ -53,6 +62,7 @@ final class FollowThroughEngineTests: XCTestCase {
         XCTAssertEqual(followUps(result).count, 1)
         XCTAssertTrue(followUps(result)[0].content?.contains("Now let me echo it again.") == true)
         XCTAssertEqual(result.messages.filter { $0.role == .tool }.count, 2, "the announced call did run")
+        XCTAssertNil(result.unfinished)
     }
 
     func testTheModelIsAskedAtMostTwiceInARow() async throws {
@@ -61,6 +71,7 @@ final class FollowThroughEngineTests: XCTestCase {
         XCTAssertEqual(followUps(result).count, FollowThrough.maxInARow)
         XCTAssertEqual(result.finalText, "Let me check.")
         XCTAssertFalse(result.hitIterationLimit)
+        XCTAssertEqual(result.unfinished, .announced("Let me check."), "the caller can say it stopped short")
     }
 
     /// `count` steps that each call the tool with something different.
@@ -79,6 +90,8 @@ final class FollowThroughEngineTests: XCTestCase {
         let result = try await run(Script(work(20)), iterations: 5)
         XCTAssertTrue(result.hitIterationLimit)
         XCTAssertEqual(result.messages.filter { $0.role == .tool }.count, 5)
+        XCTAssertNil(result.unfinished)
+        XCTAssertNotNil(result.circles, "the run that carries on is told what this one had repeated")
     }
 
     func testARunThatOnlyRepeatsItsFailuresIsStopped() async throws {
@@ -91,6 +104,58 @@ final class FollowThroughEngineTests: XCTestCase {
         XCTAssertTrue(result.stalled)
         XCTAssertFalse(result.hitIterationLimit)
         XCTAssertEqual(result.messages.filter { $0.role == .tool && $0.name == "no_such_tool" }.count, CircleWatch.limit + 1)
+        XCTAssertNil(result.circles, "a circle that was stopped isn't handed on, or the next run would stop at once")
+    }
+
+    /// A command that exits with an error every time, saying each time how long it took.
+    private final class FailingCommand: ToolExecutor, @unchecked Sendable {
+        static let name = RunShellCommandTool.name
+        static let spec = ToolSpec(name: name, description: "run", parameters: "{}")
+        private let lock = NSLock()
+        private var runs = 0
+        func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
+            let run = lock.withLock { () -> Int in runs += 1; return runs }
+            return ToolResult(output: "Command exited with code 1.\nbuild failed in \(run).\(run)s", failed: true)
+        }
+    }
+
+    func testACommandThatKeepsFailingIsToldSoAndThenStopped() async throws {
+        let make = ToolCall(id: "b", name: RunShellCommandTool.name, arguments: #"{"command":"make"}"#)
+        let result = try await run(Script(Array(repeating: Script.Turn(calls: [make]), count: 100)),
+                                   iterations: nil, tools: [FailingCommand()])
+        XCTAssertTrue(result.stalled, "an exit code is a failure, though the output doesn't start with Error:")
+        let outputs = toolOutputs(result)
+        XCTAssertEqual(outputs.count, CircleWatch.limit + 1)
+        XCTAssertFalse(outputs[1].contains("times in a row"))
+        XCTAssertTrue(outputs[2].contains("has now failed 3 times in a row"), outputs[2])
+        XCTAssertTrue(outputs[2].contains("one command that loops until it's ready"), outputs[2])
+    }
+
+    /// A file that never changes.
+    private struct SameFile: ToolExecutor {
+        static let name = "read_file"
+        static let spec = ToolSpec(name: name, description: "read", parameters: "{}")
+        func execute(args: JSONString, in context: ToolContext) async -> ToolResult { ToolResult(output: "1 | hello") }
+    }
+
+    func testARunThatOnlyReadsTheSameFileAgainIsToldSoAndThenStopped() async throws {
+        let look = Script.Turn(calls: [ToolCall(id: "r", name: "read_file", arguments: #"{"file_path":"a.txt"}"#)])
+        let result = try await run(Script(Array(repeating: look, count: 100)), iterations: nil, tools: [SameFile()])
+        XCTAssertTrue(result.stalled)
+        let outputs = toolOutputs(result)
+        XCTAssertEqual(outputs.count, CircleWatch.limit + 1)
+        XCTAssertEqual(outputs[1], "1 | hello")
+        XCTAssertTrue(outputs[2].contains("has returned the same result 3 times"), outputs[2])
+    }
+
+    func testACircleLongerThanOneRunIsStillNoticed() async throws {
+        let stuck = Script.Turn(calls: [ToolCall(id: "s", name: "no_such_tool", arguments: "{}")])
+        let first = try await run(Script(Array(repeating: stuck, count: 50)), iterations: 20)
+        XCTAssertTrue(first.hitIterationLimit)
+        XCTAssertFalse(first.stalled)
+        let second = try await run(Script(Array(repeating: stuck, count: 50)), iterations: 20, circles: first.circles)
+        XCTAssertTrue(second.stalled)
+        XCTAssertEqual(toolOutputs(second).count, CircleWatch.limit + 1 - 20)
     }
 
     func testWaitingAndTryingNewThingsAreNotGoingInCircles() {
@@ -110,19 +175,76 @@ final class FollowThroughEngineTests: XCTestCase {
         XCTAssertFalse(watch.isStuck, "the user said something: worth another try")
     }
 
-    /// Stops short now and then over a long run: each one led to more work, so none of them may end it.
-    func testALongRunIsFollowedThroughAsOftenAsItNeeds() async throws {
-        XCTAssertEqual(FollowThrough.allowance(6, step: 99), 6)
-        XCTAssertEqual(FollowThrough.allowance(6, step: 100), 12)
+    private func read(_ file: String) -> ToolCall {
+        ToolCall(id: "r", name: "read_file", arguments: #"{"file_path":"\#(file)"}"#)
+    }
+
+    func testAFailuresTimingsDontMakeItANewOneButItsArgumentsDo() {
+        var watch = CircleWatch()
+        let test = ToolCall(id: "1", name: "run_shell_command", arguments: #"{"command":"make test"}"#)
+        for run in 0...CircleWatch.limit { watch.note(test, output: "failed in \(run).21s", failed: true) }
+        XCTAssertEqual(watch.sameFailureInARow, CircleWatch.limit + 1)
+        XCTAssertTrue(watch.isStuck)
+        watch.startOver()
+        for line in 0...CircleWatch.limit {
+            let edit = ToolCall(id: "2", name: "edit", arguments: #"{"line":\#(line)}"#)
+            watch.note(edit, output: "Error: no match", failed: true)
+        }
+        XCTAssertFalse(watch.isStuck, "another line is another try")
+    }
+
+    func testTheSameLookOverAndOverIsACircleUnlessSomethingElseHappens() {
+        var watch = CircleWatch()
+        for _ in 0..<CircleWatch.limit { watch.note(read("a"), output: "hello", failed: false) }
+        XCTAssertEqual(watch.sameResultTimes, CircleWatch.limit)
+        XCTAssertFalse(watch.isStuck)
+        watch.note(read("a"), output: "hello", failed: false)
+        XCTAssertTrue(watch.isStuck)
+        // The file changed: that is news, and the count starts again.
+        watch.note(read("a"), output: "hello, world", failed: false)
+        XCTAssertFalse(watch.isStuck)
+        XCTAssertEqual(watch.sameResultTimes, 1)
+        for _ in 0..<CircleWatch.limit { watch.note(read("a"), output: "hello, world", failed: false) }
+        XCTAssertTrue(watch.isStuck)
+        watch.startOver()
+        XCTAssertFalse(watch.isStuck)
+        XCTAssertEqual(watch.sameResultTimes, 0)
+
+        // Waiting for a file: the same glob after each sleep.
+        let sleep = ToolCall(id: "s", name: "run_shell_command", arguments: #"{"command":"sleep 60"}"#)
+        let glob = ToolCall(id: "g", name: "glob", arguments: #"{"pattern":"dist/*"}"#)
+        for _ in 0..<200 {
+            watch.note(sleep, output: "(no output)", failed: false)
+            watch.note(glob, output: "No files match.", failed: false)
+            XCTAssertEqual(watch.sameResultTimes, 1)
+        }
+        XCTAssertFalse(watch.isStuck)
+    }
+
+    func testReadingManyFilesOnceMoreIsNotACircle() {
+        var watch = CircleWatch()
+        func readAll() { for file in 0..<35 { watch.note(read("f\(file)"), output: "text \(file)", failed: false) } }
+        readAll()
+        readAll()
+        XCTAssertFalse(watch.isStuck, "35 repeats, but each file only once: what a compaction makes necessary")
+        readAll()
+        XCTAssertFalse(watch.isStuck)
+        readAll()
+        XCTAssertTrue(watch.isStuck, "three times each, with nothing new")
+    }
+
+    /// Stops short now and then over a run: each one led to more work, so none of them may end it.
+    func testARunIsFollowedThroughAsOftenAsItNeeds() async throws {
         var turns: [Script.Turn] = []
         for block in 0..<8 {
-            turns += work(30, from: block * 100)
+            turns += work(3, from: block * 100)
             turns.append(.init(text: "Now let me echo the next batch."))
         }
         turns += work(1, from: 9_000) + [.init(text: "Every batch is done.")]
         let result = try await run(Script(turns), iterations: nil)
         XCTAssertEqual(result.finalText, "Every batch is done.")
-        XCTAssertEqual(followUps(result).count, 8, "more than the six a hundred steps allow")
+        XCTAssertEqual(followUps(result).count, 8, "there is no total: only stops in a row count")
+        XCTAssertNil(result.unfinished)
     }
 
     func testAConversationalPromiseBeforeAnyToolWorkEndsTheRun() async throws {
@@ -142,7 +264,39 @@ final class FollowThroughEngineTests: XCTestCase {
         let script = Script([.init(text: "Let me echo it.", calls: [echo]), .init(text: ""), .init(text: "Echoed.")])
         let result = try await run(script)
         XCTAssertEqual(result.finalText, "Echoed.")
-        XCTAssertEqual(result.messages.filter { $0.imageSource == "empty reply" }.count, 1)
+        XCTAssertEqual(blankNotes(result), 1)
+    }
+
+    func testABlankReplyMidWorkIsAskedAgainWhateverWasSaidEarlier() async throws {
+        // It said something once, then worked in silence: that sentence is no answer.
+        let opening = "Found it \u{2014} the cache key ignores the locale. Fixing that now."
+        var turns: [Script.Turn] = [.init(text: opening, calls: [echo])]
+        turns += work(3)
+        turns += [.init(text: ""), .init(text: "Fixed and checked.")]
+        let result = try await run(Script(turns))
+        XCTAssertEqual(result.finalText, "Fixed and checked.")
+        XCTAssertEqual(blankNotes(result), 1)
+    }
+
+    func testBlankRepliesAreCountedInARowOnly() async throws {
+        var turns: [Script.Turn] = []
+        for step in 0..<3 {
+            turns += work(1, from: step)
+            turns.append(.init(text: ""))
+        }
+        turns.append(.init(text: "Done with all three."))
+        let result = try await run(Script(turns))
+        XCTAssertEqual(result.finalText, "Done with all three.")
+        XCTAssertEqual(blankNotes(result), 3)
+    }
+
+    func testABlankReplyAfterAGoalsVerdictEndsTheRun() async throws {
+        var turns: [Script.Turn] = [.init(text: "All done.\nGOAL_COMPLETE", calls: [echo])]
+        turns += work(1)
+        turns.append(.init(text: ""))
+        let result = try await run(Script(turns))
+        XCTAssertEqual(blankNotes(result), 0, "asking again would put another reply over the verdict")
+        XCTAssertEqual(GoalProtocol.status(of: result.lastReplyText), .complete)
     }
 
     func testAReplyCutOffByTheOutputLimitIsContinued() async throws {
@@ -151,7 +305,90 @@ final class FollowThroughEngineTests: XCTestCase {
         XCTAssertEqual(result.finalText, " 42.")
         XCTAssertEqual(followUps(result).count, 1)
         XCTAssertEqual(result.messages.map(\.role), [.user, .assistant, .user, .assistant])
+        XCTAssertNil(result.unfinished)
     }
+
+    func testALongAnswerIsLetThroughInManyParts() async throws {
+        let parts = (1...FollowThrough.maxCutOffInARow).map { Script.Turn(text: "Part \($0) of the", finish: "length") }
+        let whole = try await run(Script(parts + [.init(text: " whole answer.")]), iterations: nil)
+        XCTAssertEqual(whole.finalText, " whole answer.")
+        XCTAssertEqual(followUps(whole).count, FollowThrough.maxCutOffInARow)
+        XCTAssertNil(whole.unfinished)
+        // One that never ends is let go, and the caller is told how it ended.
+        let endless = try await run(Script(parts + parts), iterations: nil)
+        XCTAssertEqual(followUps(endless).count, FollowThrough.maxCutOffInARow)
+        XCTAssertEqual(endless.unfinished, .cutOff)
+        XCTAssertFalse(endless.hitIterationLimit)
+    }
+
+    func testRepliesCutOffBeforeAWordGetTwoMoreTries() async throws {
+        let cutOff: [Script.Turn] = Array(repeating: .init(text: "", finish: "length"), count: 6)
+        let script = Script(cutOff)
+        let result = try await run(script)
+        XCTAssertEqual(script.requests.count, 1 + FollowThrough.maxInARow)
+        XCTAssertEqual(result.unfinished, .cutOff)
+        // In the middle of the work it is the same, and the model is told about the limit rather than of a blank.
+        let working = try await run(Script(work(1) + cutOff))
+        XCTAssertEqual(blankNotes(working), 0)
+        XCTAssertEqual(working.unfinished, .cutOff)
+    }
+
+    // MARK: A background agent that finishes while the last reply is written
+
+    /// True once.
+    private final class Once: @unchecked Sendable {
+        private let lock = NSLock()
+        private var used = false
+        func first() -> Bool { lock.withLock { () -> Bool in defer { used = true }; return !used } }
+    }
+
+    /// Runs `script` with a background agent whose report comes in just as the model's first reply is complete.
+    private func runWithAReport(_ script: Script, iterations: Int?) async throws
+        -> (result: RunResult, pool: BackgroundAgents, taken: [String]) {
+        let pool = BackgroundAgents()
+        let launched = try pool.launch(description: "audit", work: { (true, "Found 3 flaky tests.") }).get()
+        let finished = await pool.wait(launched.id, timeout: 5)
+        let job = try XCTUnwrap(finished)
+        XCTAssertEqual(pool.takeUnreported().map(\.id), [job.id])
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+        let engine = Engine(client: script, registry: ToolRegistry(tools: [EchoTool()]), systemPrompt: "system",
+                            config: .init(maxIterations: iterations, toolTimeout: 5, model: "m"), workspace: root,
+                            policy: PermissionPolicy(preset: .workspaceWrite, workspaceRoot: root),
+                            permissionGate: { _, _, _ in true }, backgroundAgents: pool)
+        let progress = RunProgress()
+        let once = Once()
+        let result = try await engine.run(messages: [], userText: "go", progress: progress) { event in
+            if case .assistantMessage = event, once.first() { pool.requeue([job]) }
+        }
+        return (result, pool, progress.takenReports.map(\.id))
+    }
+
+    func testAReportThatComesInWithTheLastReplyKeepsTheRunGoing() async throws {
+        let script = Script([.init(text: "The audit is running."), .init(text: "It found 3 flaky tests.")])
+        let (result, pool, taken) = try await runWithAReport(script, iterations: nil)
+        XCTAssertEqual(result.finalText, "It found 3 flaky tests.")
+        XCTAssertEqual(result.messages.map(\.role), [.user, .assistant, .user, .assistant])
+        XCTAssertTrue(script.requests.last?.messages.last?.content?.contains("Found 3 flaky tests.") == true)
+        XCTAssertEqual(taken, ["bg-1"], "noted, so a run that fails gives it back")
+        XCTAssertFalse(pool.hasUnreported)
+    }
+
+    func testAReportNeverStacksOnABlankReply() async throws {
+        let (result, _, _) = try await runWithAReport(Script([.init(text: ""), .init(text: "Noted.")]), iterations: nil)
+        XCTAssertEqual(result.messages.map(\.role), [.user, .assistant])
+        XCTAssertTrue(result.messages[0].content?.contains("Found 3 flaky tests.") == true)
+    }
+
+    func testAReportIsLeftForTheNextRunOnTheLastStep() async throws {
+        let script = Script([.init(text: "The audit is running.")])
+        let (result, pool, taken) = try await runWithAReport(script, iterations: 1)
+        XCTAssertEqual(script.requests.count, 1)
+        XCTAssertEqual(result.finalText, "The audit is running.")
+        XCTAssertEqual(taken, [])
+        XCTAssertTrue(pool.hasUnreported, "taking it would have lost it: no reply was left to read it")
+    }
+
+    // MARK: Cut off, and calls that couldn't be read
 
     func testABlankCutOffTurnIsLeftOutAndTheNoteJoinsTheTrailingUserMessage() async throws {
         let script = Script([.init(text: "", finish: "length"), .init(text: "Short answer.")])

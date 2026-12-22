@@ -338,8 +338,8 @@ public final class SessionVM: Identifiable {
     /// every round and kept until the goal completes; `/goal-resume` restarts from it.
     public var goalCheckpoint: GoalCheckpoint?
     /// After a goal that finished with something to look at: the offer above the composer to take a picture of it
-    /// (see `AppTransport.offerGoalScreenshot`). Gone when the user answers it or the chat starts on something else.
-    /// Not kept across launches.
+    /// (see `AppTransport.offerGoalScreenshot`). Gone when the user answers it or asks the chat for something else; it
+    /// stays while the chat only carries on by itself. Not kept across launches.
     public var screenshotOffer: ScreenshotOffer?
     public struct ScreenshotOffer: Hashable, Sendable {
         public var goal: String
@@ -736,7 +736,8 @@ public final class SessionVM: Identifiable {
         entries[index].kind = .message(body)
     }
 
-    /// The folder a call's relative paths mean.
+    /// The folder a call's relative paths mean, as far as the chat itself knows: its own scratch folder is the
+    /// transport's to say (`AppTransport.workingFolder`).
     private var editBase: String? { cwd ?? workFolder }
 
     /// The model asked for these calls: keep the file tools' arguments until they finish.
@@ -750,14 +751,17 @@ public final class SessionVM: Identifiable {
     }
 
     /// A tool call finished: work out the files it touched, keep them on its card and in `fileEdits`, and return
-    /// them (for the log).
+    /// them (for the log). `base` is the folder the call ran in, so that every path is a full one.
     @discardableResult
-    public func finishFileEdits(toolID: String, name: String, ok: Bool, output: String) -> [FileEdit] {
+    public func finishFileEdits(toolID: String, name: String, ok: Bool, output: String,
+                                base: String? = nil) -> [FileEdit] {
         let call = pendingEditCalls.removeValue(forKey: toolID)
         let changes = pendingFileChanges
         pendingFileChanges = []
-        guard ok, call != nil || !changes.isEmpty else { return [] }
-        let edits = FileEdits.edits(tool: name, arguments: call?.arguments, output: output, changes: changes, base: editBase)
+        // A call that failed did nothing its arguments say, only what it reports itself (a subagent stopped half way).
+        guard !changes.isEmpty || (ok && call != nil) else { return [] }
+        let edits = FileEdits.edits(tool: name, arguments: ok ? call?.arguments : nil, output: output, changes: changes,
+                                    base: base ?? editBase)
         guard !edits.isEmpty, let index = entries.lastIndex(where: { $0.id == toolID }),
               case .tool(var activity) = entries[index].kind else { return edits }
         activity.edits = edits
@@ -765,6 +769,14 @@ public final class SessionVM: Identifiable {
         let at = Date()
         fileEdits.append(contentsOf: edits.map { FileEditRecord(edit: $0, promptID: latestPromptID, at: at) })
         return edits
+    }
+
+    /// Files changed with no tool call of the chat's own to put them on: a background agent's, known once it ended.
+    /// (They aren't on a row of the timeline, so they are gone when it is read back from disk.)
+    public func addFileEdits(_ changes: [FileChange]) {
+        let edits = FileEdits.edits(tool: AgentTool.name, arguments: nil, output: "", changes: changes, base: nil)
+        let at = Date()
+        fileEdits.append(contentsOf: edits.map { FileEditRecord(edit: $0, promptID: latestPromptID, at: at) })
     }
 
     /// Rebuild `fileEdits` (and `latestPromptID`) from the timeline — after it loads from disk. Tool rows stored
@@ -776,7 +788,7 @@ public final class SessionVM: Identifiable {
             switch entry.kind {
             case .message(let body) where body.role == .user && body.steer == nil:
                 prompt = entry.id
-            case .tool(let activity) where activity.isOk == true:
+            case .tool(let activity) where activity.isOk == true || !activity.edits.isEmpty:
                 let edits = activity.edits.isEmpty
                     ? FileEdits.fallback(tool: activity.name, preview: activity.preview, base: editBase)
                     : activity.edits

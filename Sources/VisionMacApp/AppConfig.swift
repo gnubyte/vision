@@ -183,7 +183,7 @@ public final class AppConfig {
     // How far one turn goes.
     /// The most steps (a model call and the tools it asks for) one turn of a chat takes before it pauses for the
     /// user. Nil, the default: no cap — it works until it is done, the user stops it or an error ends it, as a
-    /// `/goal` does. With a cap, a `/goal` or a queue task still carries on past it, in a new round.
+    /// `/goal` does. A `/goal` or a queue task isn't held to it (see `AppTransport.stepCap`).
     public var turnStepCap: Int? { didSet { save(turnStepCap, Keys.turnStepCap) } }
     /// What the cap starts at when it is switched on. (It was the fixed limit until 0.24. Work on the screen takes
     /// two steps an action — act, then look — so a much smaller one pauses a GUI task after a few clicks.)

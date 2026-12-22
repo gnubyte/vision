@@ -153,7 +153,7 @@ struct EnlargedImageSheet: View {
     struct Fit: Equatable {
         var size: CGSize
         /// A picture so tall that fitting it whole would leave a sliver (a full-length page): shown as wide as there
-        /// is room for, and scrolled.
+        /// is room for, and scrolled. A phone's or a tablet's screen is tall too, but is looked at whole.
         var scrolls: Bool
     }
 
@@ -164,7 +164,8 @@ struct EnlargedImageSheet: View {
         let room = CGSize(width: most.width - chrome.width, height: most.height - chrome.height)
         let wide = min(1, room.width / max(1, pixels.width))
         let tall = min(1, room.height / max(1, pixels.height))
-        let scrolls = tall < wide / 2
+        // (The tallest phone screens are about 2.4 times as high as they are wide.)
+        let scrolls = tall < wide / 2 && pixels.height > pixels.width * 2.8
         let scale = scrolls ? wide : min(wide, tall)
         return Fit(size: CGSize(
             width: max(min(usual.width, most.width), (pixels.width * scale + chrome.width).rounded()),

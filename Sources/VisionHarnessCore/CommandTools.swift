@@ -52,7 +52,7 @@ public struct RunShellCommandTool: ToolExecutor {
                 // prompt): calling that a prompt would send the model hunting for one that isn't there.
                 note = "Command timed out after \(timeoutSec)s while still running. If it needs longer, rerun with a larger timeout (up to 600), or start it with process_start and follow it with process_read."
             }
-            return .init(output: "\(note)\n\(Self.terminalText(text))")
+            return .init(output: "\(note)\n\(Self.terminalText(text))", failed: true)
         }
         if result.exitStatus == -1 {
             return .init(output: "Error: could not start the shell.")
@@ -60,7 +60,7 @@ public struct RunShellCommandTool: ToolExecutor {
         if result.exitStatus == 0 {
             return .init(output: text.isEmpty ? "(no output)" : Self.terminalText(text))
         }
-        return .init(output: "Command exited with code \(result.exitStatus).\n\(Self.terminalText(text))")
+        return .init(output: "Command exited with code \(result.exitStatus).\n\(Self.terminalText(text))", failed: true)
     }
 
     /// Fit long output (~16 KB): the start, where a command says what it is doing, and most of all the end,

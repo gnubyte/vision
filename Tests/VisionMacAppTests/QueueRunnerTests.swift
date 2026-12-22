@@ -13,6 +13,8 @@ enum FakeReply: Sendable {
     case slow(TimeInterval, String)
     /// Call one tool (name, JSON arguments).
     case toolCall(String, String)
+    /// Answer with text that ran into the output limit.
+    case cutOff(String)
 }
 
 /// One chat request as the fake server saw it.
@@ -69,6 +71,8 @@ final class FakeModelServer: URLProtocol, @unchecked Sendable {
         switch Self.script(seen, index) {
         case .text(let t):
             respond(200, Self.sse(t))
+        case .cutOff(let t):
+            respond(200, Self.sse(t, finish: "length"))
         case .http(let code, let body):
             respond(code, body, contentType: "application/json")
         case .transport(let code):
@@ -98,10 +102,10 @@ final class FakeModelServer: URLProtocol, @unchecked Sendable {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    static func sse(_ text: String) -> String {
+    static func sse(_ text: String, finish: String = "stop") -> String {
         let delta = try! JSONSerialization.data(withJSONObject: ["choices": [["delta": ["content": text]]]])
         return "data: \(String(decoding: delta, as: UTF8.self))\n\n"
-            + #"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"# + "\n\n"
+            + #"data: {"choices":[{"delta":{},"finish_reason":"\#(finish)"}],"usage":{"prompt_tokens":100,"completion_tokens":20}}"# + "\n\n"
             + "data: [DONE]\n\n"
     }
 

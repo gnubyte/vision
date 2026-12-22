@@ -195,7 +195,21 @@ final class AgentToolTests: XCTestCase {
 }
 
 
-/// The agent tool's argument checks, its depth limit and how it reports a failure.
+/// A tool that says when it has started, then runs until it is stopped.
+struct FleetWaitingTool: ToolExecutor {
+    static let name = "wait"
+    static let spec = ToolSpec(name: "wait", description: "waits", parameters: #"{"type":"object","properties":{}}"#)
+
+    let started = FleetCounter()
+
+    func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
+        started.bump()
+        while !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000) }
+        return ToolResult(output: "stopped")
+    }
+}
+
+/// The agent tool's argument checks, its depth limit, how it reports a failure and what it says it changed.
 final class AgentToolGuardTests: XCTestCase {
     private var root: FleetTestDirectory!
 
@@ -249,6 +263,85 @@ final class AgentToolGuardTests: XCTestCase {
                                          context: context(FlakyClient(failures: Int.max, error: LLMError.http(401, "no key"), turns: [])))
         XCTAssertFalse(failed.ok)
         XCTAssertTrue(failed.report.contains("no key"), failed.report)
+    }
+
+    // MARK: What it changed
+
+    private func writeCall(_ id: String, _ file: String) -> ToolCall {
+        ToolCall(id: id, name: "write_file", arguments: "{\"file_path\":\"\(file)\",\"content\":\"import SwiftUI\"}")
+    }
+
+    private func context(_ client: any LLMClient, tools: [any ToolExecutor]) -> ToolContext {
+        ToolContext(workspace: root.url, policy: PermissionPolicy(preset: .workspaceWrite, workspaceRoot: root.url),
+                    client: client, registry: ToolRegistry(tools: tools), model: "test")
+    }
+
+    private func described(_ files: [FileChange]) -> [String] {
+        files.map { "\($0.url.lastPathComponent) \($0.kind.rawValue)" }
+    }
+
+    func testTheFilesASubagentChangedComeBackWithItsReport() async {
+        let edit = ToolCall(id: "2", name: "edit",
+                            arguments: #"{"file_path":"Habits.swift","old_string":"SwiftUI","new_string":"AppKit"}"#)
+        let shell = ToolCall(id: "3", name: "run_shell_command", arguments: #"{"command":"touch icon.svg && rm old.css"}"#)
+        let client = ScriptedClient(turns: [.init(calls: [writeCall("1", "Habits.swift")]), .init(calls: [edit]),
+                                            .init(calls: [shell]), .init(text: "built it")])
+        // (The shell only answers: which files a command changes is read from its text.)
+        let result = await AgentTool().execute(
+            args: #"{"description":"views","prompt":"write the views"}"#,
+            in: context(client, tools: [WriteFileTool(), EditTool(), FleetStubTool("run_shell_command")]))
+        XCTAssertTrue(result.output.contains("built it"), result.output)
+        XCTAssertEqual(described(result.files), ["Habits.swift created", "icon.svg created", "old.css deleted"],
+                       "each file once, in the order it was first touched")
+        XCTAssertTrue(result.files.allSatisfy { $0.url.path.hasPrefix("/") })
+    }
+
+    func testAFailedSubagentStillSaysWhatItChanged() async {
+        let client = FleetScriptedThenFailsClient(turns: [.init(calls: [writeCall("1", "page.html")])], then: LLMError.http(401, "no key"))
+        let result = await AgentTool().execute(args: #"{"description":"page","prompt":"p"}"#,
+                                               in: context(client, tools: [WriteFileTool()]))
+        XCTAssertTrue(result.output.hasPrefix("Subagent 'page' failed: "), result.output)
+        XCTAssertEqual(described(result.files), ["page.html created"])
+    }
+
+    func testAStoppedSubagentStillSaysWhatItChanged() async throws {
+        let waiting = FleetWaitingTool()
+        let client = ScriptedClient(turns: [.init(calls: [writeCall("1", "page.html")]),
+                                            .init(calls: [ToolCall(id: "2", name: FleetWaitingTool.name, arguments: "{}")])])
+        let ctx = context(client, tools: [WriteFileTool(), waiting])
+        let running = FleetPending {
+            await AgentTool().execute(args: #"{"description":"page","prompt":"p"}"#, in: ctx)
+        }
+        let busy = await fleetEventually { waiting.started.value == 1 }
+        XCTAssertTrue(busy)
+        running.cancel()
+        let result = try await running.value()
+        XCTAssertEqual(result.output, "Error: cancelled by user.")
+        XCTAssertEqual(described(result.files), ["page.html created"])
+    }
+
+    func testACommandChangesTheFilesItsTextNames() {
+        let ctx = context(ScriptedClient(turns: []), tools: [])
+        func changed(_ command: String, tool: String = "run_shell_command", output: String = "(no output)") -> [String] {
+            AgentTool.changes(by: tool, args: JSONString("{\"command\":\"\(command)\"}"), result: ToolResult(output: output), in: ctx)
+                .map { "\(PermissionPolicy.withoutPrivate($0.url.path)) \($0.kind.rawValue)" }
+        }
+        let folder = PermissionPolicy.withoutPrivate(root.url.standardizedFileURL.path)
+        XCTAssertEqual(changed("cd web && echo hi > page.html"), ["\(folder)/web/page.html modified"])
+        XCTAssertEqual(changed("mv /tmp/x/a.png /tmp/x/b.png"), ["/tmp/x/a.png deleted", "/tmp/x/b.png created"])
+        XCTAssertEqual(changed("ls -la"), [])
+        XCTAssertEqual(changed("touch page.html", output: "Error: the command was stopped before it finished."), [])
+        XCTAssertEqual(changed("touch page.html", tool: "process_start"), [])
+    }
+
+    func testChangesToOneFileCountOnce() {
+        func change(_ path: String, _ kind: FileChange.Kind) -> FileChange { FileChange(URL(fileURLWithPath: path), kind) }
+        var changes = MergedFileChanges()
+        changes.add([change("/p/new", .created), change("/p/old", .modified), change("/p/new", .modified)])
+        changes.add([change("/p/scratch", .created), change("/p/back", .deleted), change("/p/old", .deleted)])
+        changes.add([change("/p/scratch", .deleted), change("/p/back", .created)])
+        XCTAssertEqual(changes.all, [change("/p/new", .created), change("/p/old", .deleted), change("/p/scratch", .deleted),
+                                     change("/p/back", .modified)])
     }
 
     func testRegistryOnlyOffersTheAgentToolAtTheTopLevel() {

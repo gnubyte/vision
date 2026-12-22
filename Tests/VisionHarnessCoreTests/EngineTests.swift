@@ -275,6 +275,13 @@ final class EngineTests: XCTestCase {
                                                 arguments: #"{"command":"ls -la"}"#)), "ls -la")
         XCTAssertEqual(Engine.preview(of: .init(id: "3", name: "grep",
                                                 arguments: #"{"pattern":"TODO"}"#)), "TODO")
+        // What it opened, in full: the first characters of two long paths can be the same.
+        let picture = "/Users/me/projects/site/screens/" + String(repeating: "deep/", count: 40) + "home.png"
+        XCTAssertEqual(Engine.preview(of: .init(id: "5", name: "view_image",
+                                                arguments: #"{"question":"Is it blue?","file_path":"\#(picture)"}"#)), picture)
+        let page = "https://example.com/" + String(repeating: "deep/", count: 40) + "?page=2"
+        XCTAssertEqual(Engine.preview(of: .init(id: "6", name: "browser_navigate",
+                                                arguments: #"{"url":"\#(page)"}"#)), page)
         // A plugin tool: fall back to the first string argument.
         XCTAssertEqual(Engine.preview(of: .init(id: "4", name: "custom",
                                                 arguments: #"{"target":"release"}"#)), "release")

@@ -66,9 +66,16 @@ public final class AppTransport {
     static let maxAgentQueuedTasksPerChat = 20
     /// Automatic continuations since the user last sent something, per chat.
     @ObservationIgnored private var autoContinuations: [String: Int] = [:]
-    /// Chats carrying on by themselves right now (after their background agents finished): unattended work.
+    /// Chats carrying on by themselves right now (after their background agents finished): unattended work. The mark
+    /// belongs to the run (`beginRun` sets it, `endRun` takes it away).
     @ObservationIgnored private var autoTurns: Set<String> = []
+    /// How many times in a row a chat with a turn cap carries on by itself after its background agents.
     static let maxAutoContinuations = 3
+    /// Per chat: the token of the last run somebody asked for (see `isLastAskedRun`).
+    @ObservationIgnored private var askedRuns: [String: Int] = [:]
+    /// Chats whose last turn stopped before its work was done and left it to the user how to go on: at the turn cap,
+    /// going in circles, or short of what it said it would do. Until the next run they don't start again by themselves.
+    @ObservationIgnored private var pausedTurns: Set<String> = []
     /// Where the task queue is persisted.
     @ObservationIgnored private let queueFile: URL
     /// The harness's persistent memory — facts that outlive any one chat,
@@ -325,6 +332,12 @@ public final class AppTransport {
         return folder
     }
 
+    /// The folder the chat's agent works in, which relative paths in its calls mean: the project, or the chat's own
+    /// scratch folder.
+    func workingFolder(of vm: SessionVM) -> URL {
+        vm.workspaceURL ?? scratchFolder(for: vm)
+    }
+
     /// The start of a chat's system prompt: with a project, the coding agent's prompt and the project's
     /// instructions; without one, a regular conversation's, with the user's own instruction files (and memory) from
     /// their home folder as before, and no project context.
@@ -445,10 +458,14 @@ public final class AppTransport {
     /// The most steps one run of the engine takes. A chat has no cap unless the user set one: it works until it's
     /// done. A goal has no cap either, but it works in rounds: between two of them its progress is saved (what a
     /// crash or a Stop resumes from) and the goal is put in front of the model again, so a round stays short enough
-    /// for that to happen, and the next one follows by itself.
+    /// for that to happen, and the next one follows by itself. The user's cap doesn't make its rounds shorter: that
+    /// wouldn't end the goal any sooner, only interrupt it more often.
+    /// Taking a picture of a finished goal gets a round's worth of steps too, whatever the cap: a small one could be
+    /// used up starting the app, and there would be no picture.
     func stepCap(for vm: SessionVM) -> Int? {
-        guard vm.goal != nil else { return config.turnStepCap }
-        return min(config.turnStepCap ?? Self.goalRoundSteps, Self.goalRoundSteps)
+        if vm.goal != nil { return Self.goalRoundSteps }
+        if shotRuns[vm.id] != nil { return config.turnStepCap.map { max($0, Self.goalRoundSteps) } }
+        return config.turnStepCap
     }
     static let goalRoundSteps = 100
 
@@ -682,6 +699,8 @@ public final class AppTransport {
         agentQueuedCount[id] = nil
         autoContinuations[id] = nil
         autoTurns.remove(id)
+        askedRuns[id] = nil
+        pausedTurns.remove(id)
         gitSyncDeclined.remove(id)
         retryRoute[id] = nil
         failoverNoticed.remove(id)
@@ -1706,14 +1725,24 @@ public final class AppTransport {
     /// already talking to the model stops, and the run gets a token of its own. Whatever ends a run checks that token
     /// first (`isCurrentRun`), so a run Force Stop let go of — stuck somewhere, finishing much later — can't clear the
     /// state of the run that came after it, or write its results into it. A `turn` is also marked in the chat's file
-    /// until it ends, so a quit or crash in the middle is noticed at the next launch.
+    /// until it ends, so a quit or crash in the middle is noticed at the next launch. An `automatic` one is the chat
+    /// carrying on by itself, which nobody asked for.
     @discardableResult
-    private func beginRun(_ vm: SessionVM, turn: Bool = true) -> Int {
+    private func beginRun(_ vm: SessionVM, turn: Bool = true, automatic: Bool = false) -> Int {
         vm.running = true
         vm.stopping = false
         vm.runGeneration &+= 1
-        // The chat is on to something else: an offer to picture the last goal's result has passed.
-        vm.screenshotOffer = nil
+        pausedTurns.remove(vm.id)
+        if automatic {
+            autoTurns.insert(vm.id)
+        } else {
+            autoTurns.remove(vm.id)
+            // (Not for a chat deleted before its run got going: nothing is kept for one that is gone.)
+            if isLive(vm) { askedRuns[vm.id] = vm.runGeneration }
+            // The chat is on to something else: an offer to picture the last goal's result has passed. (Not when the
+            // chat only carries on by itself: nobody has answered the offer then, and it is there again afterwards.)
+            vm.screenshotOffer = nil
+        }
         dropStaleShotRun(vm)
         cancelNaming(vm.id, onlyIfAsking: true)
         if turn { log.updateMeta(vm.id) { $0.turnStartedAt = .now } }
@@ -1726,6 +1755,12 @@ public final class AppTransport {
         vm.runGeneration == generation
     }
 
+    /// Whether the run that got `generation` is the last one somebody asked for: since then the chat has at most
+    /// carried on by itself.
+    func isLastAskedRun(_ vm: SessionVM, _ generation: Int) -> Bool {
+        askedRuns[vm.id] == generation
+    }
+
     /// The live state every kind of run leaves behind, reset.
     private func endRun(_ vm: SessionVM) {
         vm.running = false
@@ -1735,6 +1770,7 @@ public final class AppTransport {
         vm.retry = nil
         vm.clearReasoning()
         vm.endStreaming()
+        autoTurns.remove(vm.id)
         runTasks[vm.id] = nil
         if log.session(vm.id)?.turnStartedAt != nil { log.updateMeta(vm.id) { $0.turnStartedAt = nil } }
         reconcileKeepAwake()
@@ -2424,6 +2460,8 @@ public final class AppTransport {
         // (Not a row of its own in the prompt ledger: it is part of the turn it was sent into, whose row the turn's
         // outcome lands on. The composer's history keys find it in the chat itself.)
         vm.appendSteer(id: message.id, text: message.text)
+        // The user is here, as when they send a prompt.
+        autoContinuations[sessionID] = 0
         showAttachments(attachments, onMessage: message.id, in: vm)
         keepWaitingSteers(sessionID)
         Task { @MainActor [weak self] in
@@ -2682,6 +2720,13 @@ public final class AppTransport {
             vm.backgroundJobs = BackgroundAgents.trimmedForDisplay(vm.backgroundJobs + [job])
         }
         guard job.status != .running else { return }
+        // What it changed belongs to the chat like the chat's own changes, also when it failed or was stopped.
+        if !job.files.isEmpty {
+            vm.recordFileChanges(job.files)
+            vm.addFileEdits(job.files)
+            if vm.running { phasesFilesChanged(vm, count: vm.changedFiles.count) }
+            onFilesChanged?(job.files)
+        }
         let verb = job.status == .done ? "finished" : job.status.rawValue
         defer {
             // A Stop never wakes the chat back up.
@@ -2694,32 +2739,30 @@ public final class AppTransport {
 
     /// An idle chat whose background agents have all finished picks the work
     /// back up by itself: the main agent gets their reports and carries on.
+    /// Asked when an agent ends, and when a turn does (an agent may have
+    /// finished while the turn wrote its last reply).
     private func continueAfterBackgroundAgents(_ vm: SessionVM) {
         guard !vm.running, runTasks[vm.id] == nil, queueSessions[vm.id] == nil,
               vm.runningBackgroundJobs.isEmpty,
-              let pool = backgroundPools[vm.id], pool.all.contains(where: { $0.status == .done || $0.status == .failed }),
+              // Only when there's something the agent hasn't seen yet.
+              let pool = backgroundPools[vm.id], pool.hasUnreported,
               isServerSwitching?() != true else { return }
-        // Carrying on by itself is unattended work, which an interactive-only plan doesn't allow.
-        if config.interactiveOnlyMain != nil {
+        // With a turn cap, only a few automatic continuations in a row: each is a turn of its own, so without a limit
+        // the chat would go past the cap by itself. Without a cap a chat works until it's done.
+        let usedUp = config.turnStepCap != nil && autoContinuations[vm.id, default: 0] >= Self.maxAutoContinuations
+        // A turn that stopped before its work was done waits for the user, and carrying on by itself is unattended
+        // work, which an interactive-only plan doesn't allow. The reports go with the user's next message.
+        guard !usedUp, !pausedTurns.contains(vm.id), config.interactiveOnlyMain == nil else {
             vm.note("Background agents finished — reply to continue.")
             return
         }
-        // At most a few automatic continuations in a row: a model that keeps
-        // relaunching agents must not loop unattended forever.
-        guard autoContinuations[vm.id, default: 0] < Self.maxAutoContinuations else {
-            vm.note("Background agents finished — reply to continue.")
-            return
-        }
-        // Only when there's something the agent hasn't seen yet.
         let unseen = pool.takeUnreported()
         guard !unseen.isEmpty else { return }
         autoContinuations[vm.id, default: 0] += 1
         let modelText = "(Automatic — not from the user.) Your background agents finished:\n\n"
             + BackgroundAgents.notice(for: unseen) + "\n\nContinue the task with their results."
         runTasks[vm.id] = Task {
-            autoTurns.insert(vm.id)
-            defer { autoTurns.remove(vm.id) }
-            await runTurn(vm, text: "🤖 Background agents finished — continuing", modelText: modelText)
+            await runTurn(vm, text: "🤖 Background agents finished — continuing", modelText: modelText, automatic: true)
         }
     }
 
@@ -3539,11 +3582,25 @@ public final class AppTransport {
         return failures
     }
 
+    /// What stopped a turn before its work was done, for its plan card; nil for one that ended by itself.
+    static func cutShort(_ result: RunResult) -> String? {
+        if result.hitIterationLimit { return "Paused at the turn cap." }
+        if result.stalled { return "Stopped: the same calls kept giving the same result." }
+        guard let gap = result.unfinished else { return nil }
+        switch gap {
+        case .cutOff: return "Stopped short: the reply hit the model's output limit."
+        case .announced, .unreadableToolCall:
+            return "Stopped short: the agent said what it would do next but didn't do it."
+        }
+    }
+
+    /// `automatic`: the chat carries on by itself (see `continueAfterBackgroundAgents`).
     func runTurn(_ vm: SessionVM, text: String, attachments: [MessageAttachment] = [],
-                         goal: String? = nil, modelText: String? = nil, resumingGoal: Bool = false) async {
+                         goal: String? = nil, modelText: String? = nil, resumingGoal: Bool = false,
+                         automatic: Bool = false) async {
         let sessionID = vm.id
         // (A naming request already talking to the model stops: it never runs beside the chat's own turn.)
-        let generation = beginRun(vm)
+        let generation = beginRun(vm, automatic: automatic)
         // What the turn starts from, to tell afterwards whether it changed files or finished its step list.
         let editsBefore = vm.fileEdits.count
         let planDoneBefore = Self.stepListDone(vm.todos)
@@ -3583,6 +3640,9 @@ public final class AppTransport {
                 }
                 vm.acceptsSteering = false
                 settleLeftoverSteering(vm, sendNow: endedByItself)
+                // A background agent that finished while the turn wrote its last reply: nobody else hands its report
+                // over. (Nothing happens when a message just sent has started the next turn.)
+                if endedByItself { continueAfterBackgroundAgents(vm) }
             }
         }
 
@@ -3593,19 +3653,30 @@ public final class AppTransport {
                 if !resumingGoal { returnToBox(goal != nil ? "/goal \(text)" : text, attachments: attachments, in: vm) }
                 throw CancellationError()
             }
-            // Whether the work finished (a goal only when it completed): an auto-merge chat merges it then.
-            var finished = true
+            // What stopped the work before it was done, nil when it finished (a goal only when it completed).
+            let cutShort: String?
             if let goal {
-                finished = try await runGoal(vm, goal: goal, resuming: resumingGoal, generation: generation) == .complete
+                switch try await runGoal(vm, goal: goal, resuming: resumingGoal, generation: generation) {
+                case .complete: cutShort = nil
+                case .blocked(let why): cutShort = "Paused — the agent needs you: \(why)"
+                case .stopped: cutShort = "Stopped before finishing."
+                }
             } else {
                 let result = try await turn(vm, generation: generation, modelText: modelText ?? text, displayText: text,
                                             attachments: attachments, kept: kept)
-                // Cut off by the step limit, or stopped going in circles: mid-work, whatever it said — not finished.
-                finished = !result.hitIterationLimit && !result.stalled
+                cutShort = Self.cutShort(result)
+                // How to go on is the user's to say: background agents finishing don't start the chat again.
+                if cutShort != nil, isLive(vm) { pausedTurns.insert(sessionID) }
             }
             // The engine run ended: validate what happened. Only a turn that
             // got as far as executing validates; a stopped one is closed out.
-            if vm.turnPhase?.phase == .execution {
+            if let cutShort {
+                // Mid-work, whatever it said last: the card says why it ended instead of calling it validated. (A
+                // resumed goal may carry the card of an earlier turn that did finish: that one stays as it is.)
+                if let state = vm.turnPhase, state.phase != .results {
+                    phasesAbandon(vm, reason: cutShort, completed: false)
+                }
+            } else if vm.turnPhase?.phase == .execution {
                 phasesValidate(vm, result: nil)
             } else if let state = vm.turnPhase, state.phase == .planning {
                 // Never got a plan (the model only asked a question): the
@@ -3615,6 +3686,7 @@ public final class AppTransport {
             }
             // Only work that finished merges by itself: a goal the model declared complete, or a turn that passed
             // validation (a resumed goal may carry an earlier turn's phase card, so its verdict is the goal's own).
+            let finished = cutShort == nil
             if finished, goal != nil || vm.turnPhase?.lastValidationFailure == nil { autoMergeAfterTurn(vm) }
             // The chat's name may want to follow what the turn did.
             chatTurnFinished(vm, editsBefore: editsBefore, goal: goal, goalCompleted: goal != nil && finished,
@@ -3748,6 +3820,9 @@ public final class AppTransport {
         var round = state.round
         var kickedOff = false        // the kickoff reached the model's transcript
         var hitLimit = false
+        // What the last round had already repeated when it used up its steps: the next one goes on counting there, so
+        // a circle that runs across rounds is noticed too.
+        var circles: CircleWatch?
         var stalledInARow = 0        // rounds stopped for going in circles
         var lastError: String? = nil
         var errorsInARow = 0
@@ -3788,20 +3863,21 @@ public final class AppTransport {
 
             do {
                 let result = try await turn(vm, generation: generation, modelText: modelText, displayText: displayText,
-                                            attachments: round == 1 ? attachments : [])
+                                            attachments: round == 1 ? attachments : [], circles: circles)
                 report(round, result.usage)
                 if checkpoint != nil { goalCheckpointRound(vm, &checkpoint!, round: round, reply: result.lastReplyText) }
                 kickedOff = true
                 errorsInARow = 0
                 lastError = nil
                 hitLimit = result.hitIterationLimit
+                circles = result.hitIterationLimit ? result.circles : nil
                 // A message the user sent while the round ended outranks its verdict: they asked for more (or for
                 // something else), so the goal goes another round, which reads the message first.
                 let steered = steeringInboxes[vm.id]?.hasWaiting == true
                 // A round that went in circles gets another go at it; several in a row need the user.
                 stalledInARow = result.stalled ? stalledInARow + 1 : 0
                 if stalledInARow >= GoalProtocol.maxStalledRounds, !steered {
-                    let why = "the same calls kept failing the same way for \(stalledInARow) rounds"
+                    let why = "the same calls kept giving the same result for \(stalledInARow) rounds"
                     if !auto {
                         notice("⏸ Goal paused after \(Date().timeIntervalSince(goalStartedAt).formattedDuration) — \(why).\nSay what to try instead, then send `/goal-resume` to pick it back up.")
                     }
@@ -3852,6 +3928,7 @@ public final class AppTransport {
                     kickedOff = true
                 }
                 markerMisplaced = false
+                circles = nil
                 errorsInARow += 1
                 let why = Self.describe(error)
                 if errorsInARow >= GoalProtocol.maxConsecutiveErrors {
@@ -4240,8 +4317,10 @@ public final class AppTransport {
         }
     }
 
+    /// `circles` is what an earlier part of the same work had already repeated (a goal's last round).
     private func turn(_ vm: SessionVM, generation: Int, modelText: String, displayText: String,
-                      attachments: [MessageAttachment], kept: [AttachmentReference]? = nil) async throws -> RunResult {
+                      attachments: [MessageAttachment], kept: [AttachmentReference]? = nil,
+                      circles: CircleWatch? = nil) async throws -> RunResult {
         let sessionID = vm.id
         // `generation` is the token of the run this turn belongs to. Force Stop lets a stuck run go: what the turn
         // brings back after that (its engine, its transcript, its events) is dropped instead of landing in whatever
@@ -4348,7 +4427,7 @@ public final class AppTransport {
         do {
             let nudged = guardianContext(for: vm) + knowledgeContext(for: vm, text: modelText) + modelText + agentNudge(for: vm)
             result = try await engine.run(messages: input, userText: nudged,
-                                          userAttachments: attachments, progress: progress) { event in
+                                          userAttachments: attachments, circles: circles, progress: progress) { event in
                 guard let delay = events.push(event) else { return }
                 Task { @MainActor in
                     if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
@@ -4413,12 +4492,26 @@ public final class AppTransport {
             vm.note("\(result.deniedCount) tool call(s) were denied.")
         }
         if result.hitIterationLimit, vm.goal == nil, let cap = engine.config.maxIterations {
-            vm.note("Paused after \(cap) steps, the turn cap in Settings ▸ General. " + (config.turnStepCap == nil
-                ? "It is off now: say “continue” to carry on until it's done."
-                : "Say “continue” to keep going, or turn the cap off there to let chats run until they're done."))
+            if shotRuns[sessionID] != nil {
+                // (Its limit is its own: see `stepCap`.)
+                vm.note("Paused after \(cap) steps. Say “continue” to keep going.")
+            } else {
+                vm.note("Paused after \(cap) steps, the turn cap in Settings ▸ General. " + (config.turnStepCap == nil
+                    ? "It is off now: say “continue” to carry on until it's done."
+                    : "Say “continue” to keep going, or turn the cap off there to let chats run until they're done."))
+            }
         }
         if result.stalled, vm.goal == nil {
-            vm.note("Stopped: the same calls kept failing the same way, with nothing new in between. Say what to try instead, or “continue” to let it try again.")
+            vm.note("Stopped: the same calls kept giving the same result, with nothing new in between. Say what to try instead, or “continue” to let it try again.")
+        }
+        // Without this the chat would just stop there, looking done. (A goal's next round follows by itself.)
+        if let gap = result.unfinished, vm.goal == nil {
+            switch gap {
+            case .cutOff:
+                vm.note("The reply hit the model's output limit several times in a row. Say “continue” to carry on.")
+            case .announced, .unreadableToolCall:
+                vm.note("The agent said what it would do next but didn't do it. Say “continue” to carry on.")
+            }
         }
         if vm.isAgent, vm.person == nil, config.agentSavesSkills {
             // A long turn is the moment a procedure is worth writing down.
@@ -4569,7 +4662,7 @@ public final class AppTransport {
                 refreshDrafts()
                 vm.note("📝 The agent drafted a skill. It is not active until you approve it — open **Skills** under the composer (or Settings ▸ Skills) to review it.")
             }
-            let edits = vm.finishFileEdits(toolID: id, name: name, ok: ok, output: output)
+            let edits = vm.finishFileEdits(toolID: id, name: name, ok: ok, output: output, base: workingFolder(of: vm).path)
             log.recordItem(sessionID, kind: "tool", text: summary, toolName: name,
                            argSummary: vm.entries.last(where: { $0.id == id })?.tool?.preview,
                            output: output, isError: !ok, edits: edits)
@@ -4925,6 +5018,8 @@ public final class AppTransport {
     /// Throttled to one attempt per workspace per few minutes; skipped when
     /// the setting is off, the chat declined, or the prompt asked to.
     func syncGitIfNeeded(_ vm: SessionVM, prompt: String) async {
+        // Taking a picture of finished work must leave the work as it is: what to do with it is the user's to say.
+        guard shotRuns[vm.id] == nil else { return }
         // A worktree's branch is local until the chat finishes. Syncing would
         // publish it to origin on the first turn.
         guard vm.worktree == nil else { return }
@@ -5440,8 +5535,8 @@ public final class AppTransport {
         // The stuck engine still holds the chat's inbox: the next run gets one of its own, so a message sent into it
         // can't be taken by the old engine (whose events no longer reach the chat) and vanish.
         steeringInboxes[id] = nil
-        // An automatic continuation that got stuck doesn't make the user's next turn count as unattended.
-        autoTurns.remove(id)
+        // Letting a run go is the user's own doing too: nothing it had to offer comes up later.
+        askedRuns[id] = vm.runGeneration
         // A queue task waiting on this run goes back in line now (see `work`).
         runEnds.removeValue(forKey: id)?.finish()
     }

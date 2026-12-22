@@ -430,6 +430,7 @@ final class ProcessHygieneTests: XCTestCase {
         let result = await RunShellCommandTool().execute(
             args: JSONString(#"{"command":"while :; do echo tick; sleep 0.5; done","timeout":5}"#), in: context(owner: nil))
         XCTAssertTrue(result.output.contains("timed out after 5s"), result.output)
+        XCTAssertTrue(result.failed)
         XCTAssertFalse(result.output.contains("interactive input"), result.output)
         XCTAssertTrue(result.output.contains("tick"), result.output)
     }
