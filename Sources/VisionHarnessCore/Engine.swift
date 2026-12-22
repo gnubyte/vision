@@ -405,7 +405,7 @@ public struct Engine: Sendable {
             progress?.noteReports(reports)
             progress?.update(messages)
             for job in reports where job.status == .failed {
-                circles.note(ToolCall(id: job.id, name: AgentTool.name, arguments: JSONString(job.description)),
+                circles.note(ToolCall(id: job.id, name: AgentTool.name, arguments: job.description),
                              output: job.report ?? "", failed: true)
             }
             return reports
