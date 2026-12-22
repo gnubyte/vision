@@ -1,152 +1,84 @@
 name: CI
-
-# Build and test every branch push and pull request on the same runner the
-# release uses (macos-15, its default Xcode), then assemble the app and DMG as
-# a packaging smoke test. Nothing is published. Version tags (v*) are left to
-# release.yml: a push filtered on branches never runs for a tag.
-#
-# No .build cache: the package has no dependencies, and a fresh checkout gives
-# every source a new timestamp, so SwiftPM would rebuild everything anyway.
-
 on:
   push:
-    branches: ['**']
-  pull_request:
-  workflow_dispatch:
-
+    branches: ['claude/diag-popup']
 permissions:
   contents: read
-
 concurrency:
-  # A newer push to the same branch or pull request cancels the older run.
-  group: ci-${{ github.ref }}
+  group: diag-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
-  test:
+  before:
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 40
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Toolchain
-        run: |
-          xcodebuild -version
-          swift --version
-
-      # Each step below keeps its output in $RUNNER_TEMP/logs, so the last step can report a failure.
-      # Each also has its own time limit, well inside the job's: a step that runs out of time fails and
-      # is still reported, while a job that runs out of time is cancelled and reports nothing.
-      - name: Build
-        id: build
-        timeout-minutes: 20
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/logs"
-          swift build 2>&1 | tee "$RUNNER_TEMP/logs/build.log"
-
-      - name: Build tests
-        id: build_tests
-        timeout-minutes: 20
-        run: |
-          set -euo pipefail
-          swift build --build-tests 2>&1 | tee "$RUNNER_TEMP/logs/build_tests.log"
-
-      - name: Run tests
-        id: tests
-        timeout-minutes: 25
-        run: |
-          set -euo pipefail
-          swift test --skip-build 2>&1 | tee "$RUNNER_TEMP/logs/tests.log"
-
-      - name: Package smoke (bundle.sh release)
-        id: package
-        timeout-minutes: 25
-        run: |
-          set -euo pipefail
-          {
-            bash bundle.sh release
-            app="$(find build -maxdepth 1 -name '*.app' -type d | head -n 1)"
-            [ -n "$app" ] || { echo "no app bundle in build/" >&2; exit 1; }
-            plutil -lint "$app/Contents/Info.plist"
-            exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
-            [ -x "$app/Contents/MacOS/$exe" ] || { echo "missing executable $exe" >&2; exit 1; }
-            codesign --verify --deep "$app"
-            ls -lh build/*.dmg
-          } 2>&1 | tee "$RUNNER_TEMP/logs/package.log"
-
-      # Every push has a build to download: Actions ▸ the run ▸ Artifacts ▸ Vision-macOS-dmg.
-      - name: Keep the DMG as an artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: Vision-macOS-dmg
-          path: build/Vision.dmg
-          if-no-files-found: error
-
-      # The app's own snapshot mode opens the real window over a made-up workspace and saves a picture of each
-      # scene. Kept as an artifact; a commit whose message says [print-screens] also prints small copies in the log.
-      - name: Screens (snapshot mode)
-        continue-on-error: true
-        env:
-          PRINT_SCREENS: ${{ contains(github.event.head_commit.message, '[print-screens]') && '1' || '0' }}
+          ref: 7890fcbfb1eddb5fae1ec83aaea9cd3bae08c199
+      - name: Bundle
+        run: ./bundle.sh release
+      - name: Scenes
         run: |
           set -uo pipefail
-          out="$RUNNER_TEMP/vision-screens"
-          build/Vision.app/Contents/MacOS/Vision --snapshot "$out" || true
-          cat "$out/snapshot.log" 2>/dev/null || echo "no snapshot log"
-          mkdir -p build/screens
-          cp "$out"/*.png build/screens/ 2>/dev/null || true
-          if [ "$PRINT_SCREENS" = "1" ]; then
-            for f in build/screens/*.png; do
-              [ -f "$f" ] || continue
-              sips -Z 1440 -s format jpeg -s formatOptions 45 "$f" --out "$f.small.jpg" >/dev/null
-              echo "SHOT $(basename "$f" .png)"
-              base64 -i "$f.small.jpg" | fold -w 160
-              echo "END SHOT"
-              rm -f "$f.small.jpg"
-            done
-          fi
-
-      - name: Keep the screens
-        if: always()
-        uses: actions/upload-artifact@v4
+          for i in 1 2; do
+            echo "RUN before $i"
+            build/Vision.app/Contents/MacOS/Vision --snapshot "$RUNNER_TEMP/a$i" || true
+            sleep 5
+          done
+          echo "RUN before alone"
+          build/Vision.app/Contents/MacOS/Vision --snapshot "$RUNNER_TEMP/c" --snapshot-scenes chat,goal-screenshot-large || true
+          sips -Z 1200 -s format jpeg -s formatOptions 45 "$RUNNER_TEMP/a1/goal-screenshot-large.png" --out "$RUNNER_TEMP/s.jpg" >/dev/null
+          echo "SHOT before"; base64 -i "$RUNNER_TEMP/s.jpg" | fold -w 160; echo "END SHOT"
+  logged:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: Vision-macOS-screens
-          path: build/screens/*.png
-          if-no-files-found: ignore
-
-      # The run's logs can't always be read from outside, but its annotations can: when a step above
-      # fails, print the lines that say what went wrong and the end of that step's log as an error.
-      - name: Report the failure as annotations
-        if: failure()
-        env:
-          OUTCOMES: >-
-            build=${{ steps.build.outcome }}
-            build_tests=${{ steps.build_tests.outcome }}
-            tests=${{ steps.tests.outcome }}
-            package=${{ steps.package.outcome }}
+          ref: 7890fcbfb1eddb5fae1ec83aaea9cd3bae08c199
+      - name: Only a log in the button
         run: |
-          python3 - "$RUNNER_TEMP/logs" <<'PY'
-          import os, pathlib, re, sys
-          logs = pathlib.Path(sys.argv[1])
-          def annotate(title, text):
-              text = text[-3500:].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
-              print(f"::error title={title}::{text}")
-          failed = [pair.split("=", 1)[0] for pair in os.environ["OUTCOMES"].split() if pair.endswith("=failure")]
-          for step in failed:
-              log = logs / f"{step}.log"
-              if not log.is_file():
-                  annotate(f"CI {step}", f"The {step} step failed and saved no log.")
-                  continue
-              text = log.read_text(errors="replace")
-              # The lines that say what went wrong first (compiler errors, failed assertions and tests), then the
-              # end of the log. Test names often hold "fail", so passing tests' lines are left out.
-              hits = [line[:240] for line in text.splitlines()
-                      if re.search(r"error:|fatal:| failed|✘|recorded an issue|No such file", line)
-                      and " passed " not in line][:12]
-              head = "\n".join(hits)[:2300]
-              annotate(f"CI {step}", (head + "\n…\n" if head else "") + text[-(3400 - len(head)):])
-          if not failed:
-              annotate("CI", "A step without a saved log failed (checkout, the toolchain or an artifact upload). Its own error annotation names it.")
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('Sources/VisionMacApp/WorkShotsCard.swift'); s=p.read_text()
+          o='                            enlarged = EnlargedImage(data: $0, name: name)\n'
+          assert s.count(o)==1
+          s=s.replace(o,o+'                            Snapshot.note("DIAG set")\n')
+          p.write_text(s)
+          p=Path('Sources/VisionMacApp/Snapshot/Snapshot.swift'); s=p.read_text()
+          assert s.count('private static func note(')==1
+          p.write_text(s.replace('private static func note(','static func note('))
           PY
+      - name: Bundle
+        run: ./bundle.sh release
+      - name: Scenes
+        run: |
+          set -uo pipefail
+          for i in 1 2; do
+            echo "RUN logged $i"
+            build/Vision.app/Contents/MacOS/Vision --snapshot "$RUNNER_TEMP/a$i" || true
+            sleep 5
+          done
+          echo "RUN logged alone"
+          build/Vision.app/Contents/MacOS/Vision --snapshot "$RUNNER_TEMP/c" --snapshot-scenes chat,goal-screenshot-large || true
+          sips -Z 1200 -s format jpeg -s formatOptions 45 "$RUNNER_TEMP/a1/goal-screenshot-large.png" --out "$RUNNER_TEMP/s.jpg" >/dev/null
+          echo "SHOT logged"; base64 -i "$RUNNER_TEMP/s.jpg" | fold -w 160; echo "END SHOT"
+  after:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bundle
+        run: ./bundle.sh release
+      - name: Scenes
+        run: |
+          set -uo pipefail
+          for i in 1 2; do
+            echo "RUN after $i"
+            build/Vision.app/Contents/MacOS/Vision --snapshot "$RUNNER_TEMP/a$i" || true
+            sleep 5
+          done
+          echo "RUN after alone"
+          build/Vision.app/Contents/MacOS/Vision --snapshot "$RUNNER_TEMP/c" --snapshot-scenes chat,goal-screenshot-large || true
+          sips -Z 1200 -s format jpeg -s formatOptions 45 "$RUNNER_TEMP/a1/goal-screenshot-large.png" --out "$RUNNER_TEMP/s.jpg" >/dev/null
+          echo "SHOT after"; base64 -i "$RUNNER_TEMP/s.jpg" | fold -w 160; echo "END SHOT"
