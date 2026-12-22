@@ -37,6 +37,7 @@ struct ChatView: View {
             ChatComposer(session: session, scroll: scroll)
         }
         .background(Theme.canvas)
+        .enlargesPictures()
         .alert(sparkConfirmTitle, isPresented: sparkConfirmShown) {
             Button("Switch") {
                 if let target = model.spark.confirmTarget {

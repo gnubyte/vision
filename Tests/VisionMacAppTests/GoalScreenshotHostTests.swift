@@ -296,6 +296,7 @@ final class GoalScreenshotHostTests: XCTestCase {
             ScrollView {
                 LazyVStack(alignment: .leading) { WorkShotsCard(shots: shots) }
             }
+            .enlargesPictures()
         }
     }
 

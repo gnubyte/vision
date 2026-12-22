@@ -42,6 +42,32 @@ struct EnlargedImage: Identifiable {
     var name: String = "Image"
 }
 
+/// The picture a chat shows large in a popup. The chat holds it, and presents the popup (`enlargesPictures`), not the
+/// row whose picture was clicked: the transcript makes rows as they come into view and lets them go again, and a row
+/// that is let go takes a popup of its own with it.
+@MainActor @Observable
+final class EnlargedPicture {
+    var item: EnlargedImage?
+}
+
+private struct EnlargesPictures: ViewModifier {
+    @State private var picture = EnlargedPicture()
+
+    func body(content: Content) -> some View {
+        @Bindable var picture = picture
+        content
+            .environment(picture)
+            .sheet(item: $picture.item) { item in
+                EnlargedImageSheet(item: item) { picture.item = nil }
+            }
+    }
+}
+
+extension View {
+    /// Pictures in this view open large in a popup over it: they set the `EnlargedPicture` it puts in the environment.
+    func enlargesPictures() -> some View { modifier(EnlargesPictures()) }
+}
+
 /// Copying a picture to the clipboard and saving it to a file — the right-click menu on every picture in the chat
 /// (a tool's screenshots, the pictures you sent) and the enlarged view's buttons.
 @MainActor
@@ -185,7 +211,7 @@ struct EnlargedImageSheet: View {
 /// A row of screenshot thumbnails on a tool card.
 struct ToolImageStrip: View {
     let images: [Data]
-    @State private var enlarged: EnlargedImage?
+    @Environment(EnlargedPicture.self) private var enlarged: EnlargedPicture?
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -194,18 +220,15 @@ struct ToolImageStrip: View {
                     ToolFrameThumbnail(data: data)
                         .clipShape(RoundedRectangle(cornerRadius: Theme.corner))
                         .overlay(RoundedRectangle(cornerRadius: Theme.corner).strokeBorder(Theme.hairline))
-                        .onTapGesture { enlarged = EnlargedImage(data: data, name: "Frame \(index + 1)") }
+                        .onTapGesture { enlarged?.item = EnlargedImage(data: data, name: "Frame \(index + 1)") }
                         .imageMenu(.data(data), name: "Frame \(index + 1)") {
-                            enlarged = EnlargedImage(data: $0, name: "Frame \(index + 1)")
+                            enlarged?.item = EnlargedImage(data: $0, name: "Frame \(index + 1)")
                         }
                         .help("Frame \(index + 1) of \(images.count) — click to enlarge, right-click to copy or save")
                 }
             }
         }
         .padding(.top, 6)
-        .sheet(item: $enlarged) { item in
-            EnlargedImageSheet(item: item) { enlarged = nil }
-        }
     }
 }
 

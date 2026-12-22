@@ -36,7 +36,7 @@ struct ScreenshotOfferBanner: View {
 /// The pictures of a goal's finished work, in the transcript. A click opens one full size in a popup.
 struct WorkShotsCard: View {
     let shots: WorkShots
-    @State private var enlarged: EnlargedImage?
+    @Environment(EnlargedPicture.self) private var enlarged: EnlargedPicture?
 
     private var one: Bool { shots.pictures.count == 1 }
 
@@ -57,16 +57,13 @@ struct WorkShotsCard: View {
                     ForEach(Array(shots.pictures.enumerated()), id: \.offset) { index, picture in
                         let name = one ? "Finished work" : "Finished work \(index + 1)"
                         WorkShotThumbnail(picture: picture, name: name, height: one ? 300 : 200) {
-                            enlarged = EnlargedImage(data: $0, name: name)
+                            enlarged?.item = EnlargedImage(data: $0, name: name)
                         }
                     }
                 }
             }
         }
         .padding(.leading, Theme.gutter)
-        .sheet(item: $enlarged) { item in
-            EnlargedImageSheet(item: item) { enlarged = nil }
-        }
     }
 }
 
