@@ -24,22 +24,30 @@ struct SeenRequest: Sendable {
     let messages: [[String: String]]
     /// The server the request went to (the fake serves every host), for tests with several servers.
     var host: String = ""
+    /// The model the request asked for, the tools it offered, and its output limit.
+    var model: String = ""
+    var tools: [String] = []
+    var maxTokens: Int?
     var lastUser: String { messages.last(where: { $0["role"] == "user" })?["content"] ?? "" }
     var allUserText: String { messages.filter { $0["role"] == "user" }.compactMap { $0["content"] }.joined(separator: "\n") }
     /// The request is answering a user message (not a tool result).
     var fresh: Bool { messages.last?["role"] == "user" }
 }
 
-/// URLProtocol-backed model server: `/models` answers with one model,
+/// URLProtocol-backed model server: `/models` answers with one model (or what a test put in `models`),
 /// `/chat/completions` asks `script` what to do.
 final class FakeModelServer: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var script: (@Sendable (SeenRequest, Int) -> FakeReply) = { _, _ in .text("GOAL_COMPLETE") }
+    /// What `/models` lists; back to the one model with every `reset`.
+    nonisolated(unsafe) static var models = oneModel
+    private static let oneModel = #"{"data":[{"id":"stub-model","max_model_len":200000}]}"#
     private static let lock = NSLock()
     nonisolated(unsafe) private static var _seen: [SeenRequest] = []
     static var seen: [SeenRequest] { lock.lock(); defer { lock.unlock() }; return _seen }
     static func reset(_ script: @escaping @Sendable (SeenRequest, Int) -> FakeReply) {
         lock.lock(); _seen = []; lock.unlock()
         self.script = script
+        models = oneModel
     }
 
     private var pending: DispatchWorkItem?
@@ -50,7 +58,7 @@ final class FakeModelServer: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let path = request.url?.path ?? ""
         if path.hasSuffix("/models") {
-            respond(200, #"{"data":[{"id":"stub-model","max_model_len":200000}]}"#, contentType: "application/json")
+            respond(200, Self.models, contentType: "application/json")
             return
         }
         guard path.hasSuffix("chat/completions") else {
@@ -65,7 +73,9 @@ final class FakeModelServer: URLProtocol, @unchecked Sendable {
             if let c = m["content"] as? String { out["content"] = c }
             return out
         }
-        let seen = SeenRequest(messages: messages, host: request.url?.host ?? "")
+        let tools = (obj["tools"] as? [[String: Any]] ?? []).compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
+        let seen = SeenRequest(messages: messages, host: request.url?.host ?? "", model: obj["model"] as? String ?? "",
+                               tools: tools, maxTokens: obj["max_tokens"] as? Int)
         Self.lock.lock()
         Self._seen.append(seen)
         let index = Self._seen.count

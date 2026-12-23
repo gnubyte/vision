@@ -152,4 +152,18 @@ final class StreamingHostTests: XCTestCase {
         XCTAssertEqual(try? String(contentsOf: file, encoding: .utf8), "the final thought")
         XCTAssertEqual(transport.savedDraft("chat"), "the final thought")
     }
+
+    func testADraftThatCannotBeWrittenIsNotLost() async throws {
+        let support = dir.appendingPathComponent("support", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: support.appendingPathComponent("drafts"))
+        try Data("in the way".utf8).write(to: support.appendingPathComponent("drafts"))
+        transport.saveDraft("chat", "half a thought")
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline, transport.banner == nil { try? await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertNotNil(transport.banner, "the user is told")
+        XCTAssertEqual(transport.savedDraft("chat"), "half a thought", "and this is the only copy")
+        transport.saveDraft("chat", "")
+        XCTAssertEqual(transport.savedDraft("chat"), "")
+    }
 }

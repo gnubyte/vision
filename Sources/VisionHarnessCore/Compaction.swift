@@ -277,6 +277,10 @@ public enum Compaction {
         let plain = said.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
         return goAheads.contains(plain)
     }
+
+    /// The same for a message's words as the user typed them.
+    public static func isGoAhead(_ text: String) -> Bool { isGoAhead(.user(text)) }
+
     private static let goAheads: Set<String> = [
         "continue", "please continue", "continue please", "go on", "please go on", "keep going", "please keep going",
         "carry on", "please carry on", "resume", "proceed", "please proceed", "go", "go ahead", "please go ahead", "next",

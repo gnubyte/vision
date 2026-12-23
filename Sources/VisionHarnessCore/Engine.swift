@@ -17,6 +17,8 @@ public enum EngineEvent: Sendable {
     /// Images a tool produced (screenshots, frames); the UI shows them on the tool card. At the size they were
     /// captured when the tool kept that (`ToolResult.originals`): the model's copies are smaller.
     case toolImages(id: String, images: [MessageAttachment])
+    /// Clips a tool made for the user to play (`record_video`), kept on disk.
+    case toolClips(id: String, clips: [RecordedClip])
     /// Files a tool created, modified, or deleted — the editor reloads on these.
     case filesChanged([FileChange])
     /// The whole run finished cleanly.
@@ -188,6 +190,9 @@ public struct EngineConfig: Sendable {
     /// The chat that owns the background processes this run starts (handed to the tools as
     /// `ToolContext.processOwner`; a subagent keeps its parent's).
     public var processOwner: String?
+    /// Who this run is to the other agents in the folder (see `WorkspaceClaims`). Set for a subagent's run; nil = the
+    /// chat's own agent.
+    var claimant: Claimant?
     /// How many pictures one request may carry, and how much of the window they may take. Older pictures roll
     /// off (see `ImageRollOff`); a server that names a lower limit corrects this for the rest of the run.
     public var imageBudget: ImageBudget = .standard
@@ -196,6 +201,8 @@ public struct EngineConfig: Sendable {
     public var nativeFileAttachments = false
     /// Where rolled-off pictures are kept so the model can be pointed back at them. Nil: they are only named.
     public var attachmentStore: AttachmentStore?
+    /// Where the clips `record_video` makes are kept (see `WorkFiles`). Nil: with the pictures above.
+    public var clipStore: AttachmentStore?
     /// The server said how many pictures it really takes: the host remembers it for the route.
     public var onImageLimit: (@Sendable (Int) -> Void)?
 
@@ -225,6 +232,9 @@ public struct EngineConfig: Sendable {
 /// extended one, emitting events along the way. The transcript stays with the
 /// caller, which keeps persistence trivial.
 public struct Engine: Sendable {
+    /// Puts a question to the user: which call it is about, its tool, and what it would do.
+    public typealias PermissionGate = @Sendable (_ id: String, _ name: String, _ detail: String) async -> Bool
+
     public let client: any LLMClient
     public let registry: ToolRegistry
     public let systemPrompt: String
@@ -234,7 +244,7 @@ public struct Engine: Sendable {
     public let policy: PermissionPolicy
     /// Ask the user whether a flagged tool call may proceed.
     /// Return `true` to approve, `false` to deny.
-    public let permissionGate: @Sendable (_ id: String, _ name: String, _ detail: String) async -> Bool
+    public let permissionGate: PermissionGate
     /// Where structured todos are pushed for UI rendering.
     public let onTodos: @Sendable ([TodoItem]) -> Void
     /// Optional auto-compaction hook: given the current request size and the
@@ -268,6 +278,8 @@ public struct Engine: Sendable {
     /// Messages the user sends while this engine runs: read before each model call, so the model can change course
     /// mid-run instead of the message waiting for the run to end. Nil: no steering.
     public let steering: SteeringInbox?
+    /// Which files agents are changing right now, shared by every chat of the app. Nil = nobody keeps track.
+    public let claims: WorkspaceClaims?
 
     public init(client: any LLMClient,
                 registry: ToolRegistry,
@@ -287,9 +299,11 @@ public struct Engine: Sendable {
                 roster: AgentRoster? = nil,
                 agentTypes: AgentCatalog? = nil,
                 fileLedger: FileLedger = FileLedger(),
-                steering: SteeringInbox? = nil) {
+                steering: SteeringInbox? = nil,
+                claims: WorkspaceClaims? = nil) {
         self.fileLedger = fileLedger
         self.steering = steering
+        self.claims = claims
         self.client = client
         self.registry = registry
         self.systemPrompt = systemPrompt
@@ -332,13 +346,30 @@ public struct Engine: Sendable {
     /// the transcript as it grows so a caller whose run throws can keep the
     /// work already done (see `RunProgress.salvaged`). `circles` is what an
     /// earlier part of the same work had already repeated (`RunResult.circles`).
+    /// `plan` is the chat's step list as it stands, for `todo_write` to change;
+    /// `carriesOnPlan` says the run goes on with the work it was made for, and
+    /// `mayCarryOnPlan` that it may well do so (the user didn't say).
+    /// `toShow` is asked when the run is about to end: what the user should
+    /// still be shown of it, nil for nothing (see `ClosingAsk`).
     @discardableResult
     public func run(messages input: [LLMMessage],
                     userText: String,
                     userAttachments: [MessageAttachment] = [],
                     circles earlierCircles: CircleWatch? = nil,
+                    plan: [TodoItem] = [],
+                    carriesOnPlan: Bool = false,
+                    mayCarryOnPlan: Bool = false,
                     progress: RunProgress? = nil,
+                    toShow: ShowWork.Check? = nil,
                     sink: @escaping @Sendable (EngineEvent) -> Void) async throws -> RunResult {
+        // The chat's own agent is at work in the folder for as long as it runs. It claims no files. (A subagent is
+        // entered by whoever started it, for its whole task.)
+        // (An id for each run: one that Force Stop let go of may end while the chat's next one is at work.)
+        let claimant = config.claimant ?? Claimant(id: "chat:" + UUID().uuidString, name: "the main agent",
+                                                   chat: config.processOwner, isSubagent: false)
+        if config.claimant == nil { claims?.begin(claimant, in: workspace) }
+        defer { if config.claimant == nil { claims?.end(claimant) } }
+
         var messages = input
         progress?.begin(baseCount: input.count)
         if !userText.isEmpty || !userAttachments.isEmpty {
@@ -354,7 +385,7 @@ public struct Engine: Sendable {
         }
         // Background agents that finished since the last turn report in.
         // (Taken first, then noted: `progress?.noteReports(take…())` would not take them at all without a tracker.)
-        let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents)
+        let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents, workspace: workspace)
         progress?.noteReports(reports)
         progress?.update(messages, progressed: false)
         var usage: LLMUsage? = nil
@@ -381,6 +412,16 @@ public struct Engine: Sendable {
         // no total, which would end a long run over stops that each led to more work.
         var followUpsInARow = 0
         var cutOffsInARow = 0
+        // The step list, and whether the work has got ahead of it (see `PlanKeeper`).
+        var keeper = PlanKeeper(plan: plan, carriedOn: carriesOnPlan, maybeCarriedOn: mayCarryOnPlan)
+        // (A subagent's plan is on no screen, and plan mode ends on its plan.)
+        let keepsPlan = config.depth == 0 && policy.preset != .plan
+        // What the run was asked about when it was about to end, once (see `ClosingAsk`).
+        var closing: ClosingAsk?
+        // Whether the user has turned something down in this run, since they last wrote. Every question goes through
+        // here, also those a tool or a subagent asks.
+        let refusals = Refusals()
+        let askUser = refusals.noting(permissionGate)
         // How far the rough size estimate (characters / 4) is under what the server counts. Code and JSON run
         // nearer three characters a token, and the tool list isn't in the estimate at all: every reply's real
         // prompt size corrects it, so compaction starts before the window is full rather than after.
@@ -400,7 +441,7 @@ public struct Engine: Sendable {
         // Gives the model the reports of the background agents that have finished. One that failed is a failure like any
         // other call's: a model that starts it again each time is going in circles.
         func handOverReports() -> [BackgroundAgents.Job] {
-            let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents)
+            let reports = Self.takeBackgroundResults(&messages, from: backgroundAgents, workspace: workspace)
             guard !reports.isEmpty else { return [] }
             progress?.noteReports(reports)
             progress?.update(messages)
@@ -408,7 +449,77 @@ public struct Engine: Sendable {
                 circles.note(ToolCall(id: job.id, name: AgentTool.name, arguments: job.description),
                              output: job.report ?? "", failed: true)
             }
+            closing?.interrupted(byUser: false)
             return reports
+        }
+        // What a run that is about to end left open and should be asked about. Every reason goes in one message
+        // (`ClosingAsk.message`), and a run is asked once: whatever else is to be asked at the end belongs in here.
+        func closingReasons() async -> [ClosingReason] {
+            guard keepsPlan else { return [] }
+            // Not when somebody else has the next word: the user, or background agents that are still at it.
+            if FollowThrough.handsTurnBack(lastReplyText) { return [] }
+            if case .blocked = GoalProtocol.status(of: lastReplyText) { return [] }
+            if let pool = backgroundAgents, pool.hasUnreported || !pool.running.isEmpty { return [] }
+            var reasons: [ClosingReason] = []
+            if keeper.hasOpenSteps, keeper.hasBegun {
+                if !refusals.any {
+                    reasons.append(.openPlan(keeper.plan, settling: keeper.isAGuess ? .ifItIsForThis : .doTheRest))
+                } else if !keeper.isAGuess {
+                    reasons.append(.openPlan(keeper.plan, settling: .tickOnly))
+                }
+            }
+            // (Last: what is still to be done comes before the picture of it.)
+            if var work = await toShow?.owed() {
+                work.sees = config.visionEnabled
+                reasons.append(.showWork(work))
+            }
+            return reasons
+        }
+        // Whether what the run was asked about has been seen to.
+        func isSettled(_ reason: ClosingReason) -> Bool {
+            switch reason {
+            case .openPlan: !keeper.hasOpenSteps
+            // (It takes tools that are seen, and so ends as `showing` does.)
+            case .showWork: false
+            }
+        }
+        // Whether the user may be asked for what a tool needs. Not about a picture nobody asked for, and not over what a run
+        // left open once they have said no to part of it.
+        func mayAsk(for tool: String) -> Bool {
+            guard let ask = closing else { return true }
+            return !refusals.any && ask.mayAsk(for: tool)
+        }
+        // Where a call's question goes: to the user, or nowhere.
+        func gate(for tool: String) -> PermissionGate {
+            guard mayAsk(for: tool) else { return PermissionPolicy.gate({ _, _, _ in false }, for: policy.preset) }
+            guard let ask = closing, tool == AgentTool.name || tool == DelegateTool.name else { return askUser }
+            // (A subagent asks for its own tools through this one: about looking at the work, nobody is asked there either.)
+            return PermissionPolicy.gate({ id, name, detail in
+                guard ask.mayAsk(for: name) else { return false }
+                return await askUser(id, name, detail)
+            }, for: policy.preset)
+        }
+        // What the run ends with: its latest words, or those from before it was asked to settle something.
+        func lastWords() -> (finalText: String, lastReplyText: String) {
+            let said = (finalText: finalText, lastReplyText: lastReplyText)
+            guard let ask = closing else { return said }
+            return ask.ending(finalText: said.finalText, lastReplyText: said.lastReplyText, stepsOpen: keeper.hasOpenSteps)
+        }
+        // The result of a run that was asked, and only settled things: its closing reply is still its last word.
+        func settledResult(_ ask: ClosingAsk) -> RunResult {
+            messages = ask.settled(messages)
+            progress?.update(messages)
+            sink(.finished(usage: usage))
+            return RunResult(messages: messages, usage: usage, deniedCount: denied,
+                             finalText: ask.finalText, lastPromptTokens: lastPromptTokens,
+                             lastReplyText: ask.lastReplyText, generation: meter.stats())
+        }
+        // Stop. A run that had its closing reply, and was only settling its plan or showing its work since, ends with that
+        // reply and its verdict: it was finished before anyone pressed anything. Otherwise it is cut off as ever.
+        func stopped() throws -> RunResult {
+            guard let ask = closing, !ask.worked else { throw CancellationError() }
+            messages = Self.closingDanglingToolCalls(messages)
+            return settledResult(ask)
         }
         // Whether a compaction made room: the transcript is back under the trigger, or it fits the window and
         // the compaction freed a tenth of it. The second matters on a small window whose system prompt and tool
@@ -421,20 +532,27 @@ public struct Engine: Sendable {
         }
 
         // What a tool may touch while it runs — with the route as it stands now (a retry may have moved it).
-        func makeContext() -> ToolContext {
-            ToolContext(workspace: workspace, policy: policy,
+        func makeContext(for tool: String) -> ToolContext {
+            var context = ToolContext(
+                        workspace: workspace, policy: policy,
                         client: client, registry: registry,
                         depth: config.depth, model: model,
                         contextWindow: config.contextWindow,
                         thinking: config.thinking,
-                        requestPermission: permissionGate,
+                        requestPermission: gate(for: tool),
                         vault: vault, vaultGrants: vaultGrants,
                         backgroundAgents: backgroundAgents,
                         fleet: fleet, roster: roster, agentTypes: agentTypes,
                         retry: config.retry, visionEnabled: config.visionEnabled,
                         temperature: config.temperature, maxOutputTokens: config.maxOutputTokens,
                         unattended: config.unattended, fileLedger: fileLedger,
-                        processOwner: config.processOwner)
+                        processOwner: config.processOwner,
+                        claims: claims, claimant: claimant)
+            context.todos = keeper.plan
+            context.todosAreCurrent = keeper.isOurs
+            context.todosAreAGuess = keeper.isAGuess
+            context.attachments = config.clipStore ?? config.attachmentStore
+            return context
         }
 
         // What the user sent while the run works joins the conversation here, between steps — never between a tool
@@ -446,6 +564,9 @@ public struct Engine: Sendable {
             messages.append(steeringMessage(for: taken))
             // A new instruction is progress: the same call failing before it is not "again" after it.
             circles.startOver()
+            closing?.interrupted(byUser: true)
+            // (What they said no to before may be just what they want now.)
+            refusals.forget()
             progress?.update(messages)
             sink(.steered(taken))
         }
@@ -453,8 +574,14 @@ public struct Engine: Sendable {
         // Without a cap the run ends when the model is done (or is stopped, or fails), however many steps that takes.
         let stepLimit = config.maxIterations ?? Int.max
         for iteration in 0..<stepLimit {
-            if Task.isCancelled { throw CancellationError() }
+            if Task.isCancelled { return try stopped() }
             deliverSteering()
+            // The run is only settling what it left open: nothing of that goes in front of its closing reply.
+            var settling = closing.map { !$0.goesOn } ?? false
+            // It is bringing its work up to show it: that is seen, and its words are once they are known to be more than
+            // the closing reply again.
+            let showing = closing?.showing ?? false
+            func tell(_ event: EngineEvent) { if !settling { sink(event) } }
 
             // -- Model turn (retried while the server is unavailable) --
             var text = ""
@@ -469,7 +596,7 @@ public struct Engine: Sendable {
             // gets its full allowance.
             var limitedFailures = 0
             modelCall: while true {
-                if Task.isCancelled { throw CancellationError() }
+                if Task.isCancelled { return try stopped() }
 
                 // Auto-compaction: keep the request inside the context window.
                 // Re-checked on every attempt — a retry after an outage may
@@ -491,7 +618,7 @@ public struct Engine: Sendable {
                         }
                     }
                 }
-                if Task.isCancelled { throw CancellationError() }
+                if Task.isCancelled { return try stopped() }
 
                 Self.pruneToolImages(&messages, keep: config.maxToolImageMessages)
                 // Keep the request inside the model's picture limit: the newest pictures travel, older ones
@@ -521,12 +648,12 @@ public struct Engine: Sendable {
                     // A server that is out of request slots makes the call wait in the app; the chat hears where it
                     // stands.
                     for try await event in Self.stream(request, on: client, sink: sink) {
-                        if Task.isCancelled { throw CancellationError() }
+                        if Task.isCancelled { return try stopped() }
                         switch event {
                         case .text(let d):
                             text += d
                             meter.streamed(d)
-                            sink(.textDelta(d))
+                            if !showing { tell(.textDelta(d)) }
                         case .reasoning(let r):
                             meter.streamed(r)
                             sink(.reasoningDelta(r))
@@ -539,7 +666,7 @@ public struct Engine: Sendable {
                     }
                     // A stream cancelled by Stop ends quietly rather than
                     // throwing; its partial text must not pass as a reply.
-                    if Task.isCancelled { throw CancellationError() }
+                    if Task.isCancelled { return try stopped() }
                     meter.callFinished(usage: turnUsage,
                                        extraCharacters: calls.reduce(0) { $0 + $1.name.count + $1.arguments.raw.count })
                     // Only a reply that arrived whole counts as recovery — a
@@ -549,7 +676,7 @@ public struct Engine: Sendable {
                     break modelCall
                 } catch {
                     meter.callFailed()
-                    if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                    if error is CancellationError || Task.isCancelled { return try stopped() }
                     // The server said the request overflowed its real window. If we
                     // can still compact, do it and retry this call.
                     if case LLMError.overflow = error,
@@ -582,6 +709,8 @@ public struct Engine: Sendable {
                     // Timeouts, a server that is down/restarting/swapping/busy:
                     // wait and try again until it answers or the user stops.
                     failures += 1
+                    // (Not to settle things or for a picture: the run has its closing reply, and ends with that.)
+                    if settling || showing { break modelCall }
                     if case .limited = RequestRetry.disposition(for: error) { limitedFailures += 1 }
                     // A subagent on a fleet gives up early so its task can move to another server.
                     if let cap = config.retry.maxFailures, failures > cap { throw error }
@@ -589,6 +718,8 @@ public struct Engine: Sendable {
                     // The backoff, or what the server (or another chat on the route) asked for if longer, spread so
                     // chats that failed together don't retry together.
                     let delay = RequestRetry.wait(backoff: config.retry.delay(failures), after: error)
+                    // Longer than this run is to wait on one server: another one may take the task now.
+                    if let longest = config.retry.longestWait, delay > longest { throw error }
                     sink(.retrying(attempt: failures, delay: delay, reason: RequestRetry.reason(for: error)))
                     if let override = RequestRetry.sleepOverride {
                         override(delay)
@@ -602,7 +733,7 @@ public struct Engine: Sendable {
                             left = deadline.timeIntervalSinceNow
                         }
                     }
-                    if Task.isCancelled { throw CancellationError() }
+                    if Task.isCancelled { return try stopped() }
                     if let reroute, let route = await reroute() {
                         client = route.client
                         if !route.model.isEmpty { model = route.model }
@@ -613,9 +744,44 @@ public struct Engine: Sendable {
             usage = LLMUsage.sum(usage, turnUsage)
             if let u = turnUsage { lastPromptTokens = u.promptTokens }
             estimateScale = Self.estimateScale(estimated: estimatedAtCall, counted: turnUsage?.promptTokens, current: estimateScale)
-            finalText = text
             let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if !blank { lastReplyText = text }
+
+            // What the chat is shown of the reply.
+            var words = text
+            if settling || showing, let ask = closing {
+                if failures > 0 { return settledResult(ask) }
+                closing?.called(calls.map(\.name))
+                closing?.replies += 1
+                let repeats = closing?.worked == false && !ask.isNews(text)
+                if calls.isEmpty {
+                    if FollowThrough.gap(in: text, finishReason: finishReason, workedWithTools: true) == nil {
+                        // It had nothing to settle, has shown its work, or says why it can't.
+                        guard !repeats else { return settledResult(ask) }
+                        var answer = LLMMessage.assistant(text)
+                        answer.providerState = providerState
+                        messages.append(answer)
+                        progress?.update(messages)
+                        sink(.textDelta(text))
+                        sink(.assistantMessage(id: "m\(iteration)", text: text, calls: []))
+                        sink(.finished(usage: usage))
+                        let ending = ask.ending(finalText: text, lastReplyText: text, stepsOpen: keeper.hasOpenSteps)
+                        return RunResult(messages: messages, usage: usage, deniedCount: denied,
+                                         finalText: ending.finalText, lastPromptTokens: lastPromptTokens,
+                                         lastReplyText: ending.lastReplyText, generation: meter.stats())
+                    }
+                    // It says it goes on with a step: that is followed through as ever.
+                    closing?.goesOn = true
+                }
+                if closing?.goesOn == true {
+                    settling = false
+                    if repeats { words = "" }
+                    if !words.isEmpty { sink(.textDelta(words)) }
+                }
+            }
+            if !settling {
+                finalText = text
+                if !blank { lastReplyText = text }
+            }
             // A goal's verdict is already in: the blank after it is the end. Asking about it would only put another
             // reply over the verdict and send the goal round again.
             let concluded = blank && calls.isEmpty && GoalProtocol.status(of: lastReplyText) != .working
@@ -648,7 +814,7 @@ public struct Engine: Sendable {
             assistant.providerState = providerState
             messages.append(assistant)
             progress?.update(messages)
-            sink(.assistantMessage(id: assistantID, text: text, calls: calls))
+            tell(.assistantMessage(id: assistantID, text: words, calls: calls))
 
             if calls.isEmpty {
                 // Stopped short of what it said it would do (or cut off, or a call that didn't parse): one more
@@ -685,16 +851,34 @@ public struct Engine: Sendable {
                     if blank, messages.last?.role == .assistant { messages.removeLast() }
                     if !handOverReports().isEmpty { continue }
                 }
-                let unfinished: FollowThrough.Gap? = wentSilent ? .silent : gap
+                var unfinished: FollowThrough.Gap? = wentSilent ? .silent : gap
+                // Something was left open beside a good reply: the run is asked about it once before it ends. (Not on
+                // the last step the budget allows, which would have to answer.)
+                if closing == nil, unfinished == nil, iteration + 1 < stepLimit,
+                   let last = messages.indices.last, messages[last].role == .assistant {
+                    let reasons = await closingReasons()
+                    if !reasons.isEmpty {
+                        if blank { messages[last].content = "(No reply.)" }
+                        closing = ClosingAsk(reasons: reasons, reply: messages[last],
+                                             finalText: finalText, lastReplyText: lastReplyText)
+                        // (Not in `progress`: stopped now, the run ends with its reply and not with a question.)
+                        messages.append(LLMMessage(role: .user, content: ClosingAsk.message(for: reasons),
+                                                   imageSource: ClosingAsk.source))
+                        continue
+                    }
+                }
                 // The chat can go on from here: some servers refuse an empty assistant turn (see above), and some two
                 // user messages in a row, so a turn that says as much stays.
                 if blank, unfinished != nil, let last = messages.indices.last, messages[last].role == .assistant {
                     messages[last].content = "(No reply.)"
                 }
+                // (Asked at its end, it had its closing reply before that.)
+                if closing?.worked == false { unfinished = nil }
+                let ending = lastWords()
                 sink(.finished(usage: usage))
                 return RunResult(messages: messages, usage: usage, deniedCount: denied,
-                                 finalText: finalText, lastPromptTokens: lastPromptTokens,
-                                 lastReplyText: lastReplyText, generation: meter.stats(),
+                                 finalText: ending.finalText, lastPromptTokens: lastPromptTokens,
+                                 lastReplyText: ending.lastReplyText, generation: meter.stats(),
                                  unfinished: unfinished)
             }
 
@@ -710,22 +894,23 @@ public struct Engine: Sendable {
             // Everything that happens once a call has a result: todos, redaction, images, file
             // changes, and the transcript entry.
             func record(_ call: ToolCall, _ result: ToolResult) {
-                if let todos = result.todos {
-                    onTodos(todos)
-                    // Also in the event stream, so a UI that buffers events sees the list in order with the rest.
-                    sink(.todos(todos))
-                }
+                let files = AgentTool.changes(by: call.name, args: call.arguments, result: result, in: makeContext(for: call.name))
+                keeper.note(call.name, todos: result.todos, changedFiles: !files.isEmpty)
                 // No vault value ever reaches the model, the timeline or the logs.
                 let secrets = vault?.valuesForRedaction() ?? []
                 var resultOutput = secrets.isEmpty ? result.output : VaultPlaceholders.redact(result.output, values: secrets)
+                if !result.clips.isEmpty { sink(.toolClips(id: call.id, clips: result.clips)) }
                 if !result.images.isEmpty {
                     // The user sees what was captured even when the model can't.
-                    sink(.toolImages(id: call.id, images: result.originals.isEmpty ? result.images : result.originals))
+                    // (Of a clip the user gets the clip, not the frames the model is given of it.)
+                    if result.clips.isEmpty {
+                        sink(.toolImages(id: call.id, images: result.originals.isEmpty ? result.images : result.originals))
+                    }
                     if config.visionEnabled {
                         toolImages.append((call.name, result.images))
                     } else {
                         // (A subagent's captures reach nobody: only the chat's own are on its cards.)
-                        let whose = config.depth == 0 ? "shown to the user but not to you" : "captured but not shown to you"
+                        let whose = config.depth == 0 && result.clips.isEmpty ? "shown to the user but not to you" : "captured but not shown to you"
                         resultOutput += "\n(\(result.images.count) image(s) \(whose): the selected model can't take images. Use text tools — ui_tree, process_read, logs — to check them yourself.)"
                     }
                 }
@@ -759,10 +944,16 @@ public struct Engine: Sendable {
                 let truncated = OutputBudget.middleOut(resultOutput, head: resultBudget.head, tail: resultBudget.tail)
                 messages.append(.toolResult(id: call.id, name: call.name, output: truncated))
                 progress?.update(messages)
-                sink(.toolFinished(id: call.id, name: call.name,
+                tell(.toolFinished(id: call.id, name: call.name,
                                    ok: !resultOutput.hasPrefix("Error:"),
                                    summary: Self.summary(of: resultOutput),
                                    output: truncated))
+                if let todos = result.todos {
+                    onTodos(todos)
+                    // Also in the event stream, so a UI that buffers events sees the list in order with the rest:
+                    // behind the call that changed it.
+                    sink(.todos(todos))
+                }
             }
 
             // Subagents asked for in one reply run at the same time — that is what lets a fan-out
@@ -771,10 +962,10 @@ public struct Engine: Sendable {
             let sideBySide = calls.count > 1 && calls.allSatisfy(Self.runsSideBySide)
             if sideBySide {
                 for call in calls {
-                    if Task.isCancelled { throw CancellationError() }
+                    if Task.isCancelled { return try stopped() }
                     sink(.toolStarted(id: call.id, name: call.name, preview: Self.preview(of: call)))
                 }
-                let context = makeContext()
+                let context = makeContext(for: AgentTool.name)
                 let results = await withTaskGroup(of: (Int, ToolResult).self) { group -> [ToolResult] in
                     for (index, call) in calls.enumerated() {
                         group.addTask { (index, await self.runTool(call, arguments: call.arguments, context: context)) }
@@ -785,13 +976,13 @@ public struct Engine: Sendable {
                 }
                 // (Also when the user pressed Stop: what the subagents had changed by then stays changed.)
                 for (call, result) in zip(calls, results) { record(call, result) }
-                if Task.isCancelled { throw CancellationError() }
+                if Task.isCancelled { return try stopped() }
             }
 
             for call in calls where !sideBySide {
-                if Task.isCancelled { throw CancellationError() }
+                if Task.isCancelled { return try stopped() }
                 let preview = Self.preview(of: call)
-                sink(.toolStarted(id: call.id, name: call.name, preview: preview))
+                tell(.toolStarted(id: call.id, name: call.name, preview: preview))
 
                 // The reply ran into the output-token limit in the middle of this call: its arguments are half
                 // a JSON object. Running it would fail with "x is required" and the model would send the same
@@ -801,7 +992,7 @@ public struct Engine: Sendable {
                     circles.note(call, output: msg, failed: true)
                     messages.append(.toolResult(id: call.id, name: call.name, output: msg))
                     progress?.update(messages)
-                    sink(.toolFinished(id: call.id, name: call.name, ok: false,
+                    tell(.toolFinished(id: call.id, name: call.name, ok: false,
                                        summary: "Cut off by the output limit", output: msg))
                     continue
                 }
@@ -814,41 +1005,53 @@ public struct Engine: Sendable {
                     continue
                 }
 
-                let (ok, denyReason) = await checkPermission(call: call)
+                let asksUser = mayAsk(for: call.name)
+                let (ok, denyReason) = await checkPermission(call: call, gate: gate(for: call.name))
                 // Stop resolves a pending question as "no": that is not the
                 // user declining, so don't record it as a refusal.
-                if Task.isCancelled { throw CancellationError() }
+                if Task.isCancelled { return try stopped() }
                 if !ok {
-                    denied += 1
-                    let msg = "Permission denied: \(denyReason). Do not retry the same action; tell the user what you wanted to do and why, and stop."
+                    // (What the user wasn't asked doesn't count as something they declined.)
+                    if asksUser { denied += 1 }
+                    let msg = asksUser
+                        ? "Permission denied: \(denyReason). Do not retry the same action; tell the user what you wanted to do and why, and stop."
+                        : closing?.notAsked(saidNo: refusals.any) ?? "Not done: this needs the user's permission."
                     circles.note(call, output: msg, failed: true)
                     messages.append(.toolResult(id: call.id, name: call.name, output: msg))
                     progress?.update(messages)
-                    sink(.toolFinished(id: call.id, name: call.name, ok: false,
-                                       summary: "Denied by user", output: msg))
+                    tell(.toolFinished(id: call.id, name: call.name, ok: false,
+                                       summary: asksUser ? "Denied by user" : "Needs permission", output: msg))
                     continue
                 }
 
                 // Credentials: {{vault:NAME}} becomes the real value only now,
                 // after the permission check saw the placeholder.
                 var arguments = call.arguments
-                switch await resolveVault(for: call) {
+                switch await resolveVault(for: call, gate: gate(for: call.name)) {
                 case .none:
                     break
                 case .substituted(let raw):
                     arguments = JSONString(raw)
                 case .refused(let msg):
-                    if Task.isCancelled { throw CancellationError() }
+                    if Task.isCancelled { return try stopped() }
                     circles.note(call, output: msg, failed: true)
                     messages.append(.toolResult(id: call.id, name: call.name, output: msg))
                     progress?.update(messages)
-                    sink(.toolFinished(id: call.id, name: call.name, ok: false,
+                    tell(.toolFinished(id: call.id, name: call.name, ok: false,
                                        summary: Self.summary(of: msg), output: msg))
                     continue
                 }
-                if Task.isCancelled { throw CancellationError() }
+                if Task.isCancelled { return try stopped() }
 
-                record(call, await runTool(call, arguments: arguments, context: makeContext()))
+                record(call, await runTool(call, arguments: arguments, context: makeContext(for: call.name)))
+            }
+
+            // The work has got ahead of the plan: a line under the last result says so. (It is for the model; the tool's
+            // card has the result as it was.)
+            if let note = keeper.stepEnded(), keepsPlan, let last = messages.indices.last,
+               messages[last].role == .tool {
+                messages[last].content = (messages[last].content ?? "") + "\n\n" + note
+                progress?.update(messages)
             }
 
             // Chat-completion tool messages are text-only, so what the tools
@@ -865,14 +1068,25 @@ public struct Engine: Sendable {
                 progress?.update(messages)
             }
             let reports = handOverReports()
+            // Everything it was asked about is seen to, or it won't be: the run ends with the reply it had. (What the
+            // user wrote in the meantime is the caller's, who sends it as the next turn.)
+            if settling, let ask = closing, !ask.goesOn {
+                let done = ask.reasons.allSatisfy { isSettled($0) }
+                if done || ask.replies >= ClosingAsk.maxReplies || iteration + 1 >= stepLimit { return settledResult(ask) }
+            }
+            // Its work won't come up, or only after more than a picture is worth.
+            if let ask = closing, ask.showing, ask.takesTooLong() || iteration + 1 >= stepLimit || circles.isStuck {
+                return settledResult(ask)
+            }
             // The same results over and over with nothing new in between: with no step cap, this is what ends a run
             // that will never finish. (Not over something the user or a background agent has just said, unless that is
             // only that it failed.)
             if circles.isStuck, reports.allSatisfy({ $0.status == .failed }), steering?.hasWaiting != true {
+                let ending = lastWords()
                 sink(.finished(usage: usage))
                 return RunResult(messages: messages, usage: usage, deniedCount: denied,
-                                 finalText: finalText, lastPromptTokens: lastPromptTokens,
-                                 lastReplyText: lastReplyText, stalled: true, generation: meter.stats())
+                                 finalText: ending.finalText, lastPromptTokens: lastPromptTokens,
+                                 lastReplyText: ending.lastReplyText, stalled: true, generation: meter.stats())
             }
         }
 
@@ -883,10 +1097,11 @@ public struct Engine: Sendable {
             finalText = report
             lastReplyText = report
         }
+        let ending = lastWords()
         sink(.finished(usage: usage))
         return RunResult(messages: messages, usage: usage, deniedCount: denied,
-                         finalText: finalText, lastPromptTokens: lastPromptTokens,
-                         hitIterationLimit: true, lastReplyText: lastReplyText, generation: meter.stats(),
+                         finalText: ending.finalText, lastPromptTokens: lastPromptTokens,
+                         hitIterationLimit: true, lastReplyText: ending.lastReplyText, generation: meter.stats(),
                          circles: circles)
     }
 
@@ -966,7 +1181,7 @@ public struct Engine: Sendable {
     /// Resolve the `{{vault:NAME}}` placeholders in a call: unknown names and
     /// credentials the user withheld refuse the call; "ask first" asks once
     /// per chat; the rest are substituted into the arguments.
-    func resolveVault(for call: ToolCall) async -> VaultResolution {
+    func resolveVault(for call: ToolCall, gate: PermissionGate) async -> VaultResolution {
         guard let vault else { return .none }
         // Only tools that *execute* their arguments get real values. A
         // subagent prompt, a queued task, a skill draft or a todo would carry
@@ -988,7 +1203,7 @@ public struct Engine: Sendable {
                 case .never:
                     return .refused("Error: the user has made the credential \(name) unavailable to the agent. Tell them what you needed it for.")
                 case .ask where !vaultGrants.has(name):
-                    let approved = await permissionGate(call.id, call.name, "Use the credential \(name) from the vault in \(call.name)")
+                    let approved = await gate(call.id, call.name, "Use the credential \(name) from the vault in \(call.name)")
                     guard approved else {
                         return .refused("Permission denied: the user did not allow \(name) to be used. Don't retry with it; say what you needed it for.")
                     }
@@ -1005,52 +1220,55 @@ public struct Engine: Sendable {
 
     // MARK: - Permission
 
-    private func checkPermission(call: ToolCall) async -> (ok: Bool, reason: String) {
+    /// `gate` puts the question to the user when there is one (`mayAsk` in `run`).
+    private func checkPermission(call: ToolCall, gate: PermissionGate) async -> (ok: Bool, reason: String) {
         switch call.name {
         case "write_file", "edit":
             let raw = JSONArgs.string(call.arguments, "file_path") ?? ""
             if case .proceed = policy.checkWrite(path: raw) { return (true, "") }
             if case .deny(let r) = policy.checkWrite(path: raw) { return (false, r) }
             let detail = "Write outside the project: \(policy.expand(raw))"
-            let approved = await permissionGate(call.id, call.name, detail)
+            let approved = await gate(call.id, call.name, detail)
             return (approved, approved ? "" : "user declined")
         case "run_shell_command":
             let cmd = JSONArgs.string(call.arguments, "command") ?? ""
             if case .proceed = policy.checkShell(command: cmd) { return (true, "") }
             if case .deny(let r) = policy.checkShell(command: cmd) { return (false, r) }
             let detail = "Run command: \(cmd)"
-            let approved = await permissionGate(call.id, call.name, detail)
+            let approved = await gate(call.id, call.name, detail)
             return (approved, approved ? "" : "user declined")
         case "process_start":
             // Starting a background process is running a shell command.
             let cmd = JSONArgs.string(call.arguments, "command") ?? ""
-            return await shellGate(call: call, command: cmd, detailPrefix: "Start background process")
+            return await shellGate(call: call, command: cmd, detailPrefix: "Start background process", gate: gate)
         case "process_write":
             // Input to a running process can be a command to its shell.
             let input = JSONArgs.string(call.arguments, "input") ?? ""
-            return await shellGate(call: call, command: input, detailPrefix: "Send to background process")
+            return await shellGate(call: call, command: input, detailPrefix: "Send to background process", gate: gate)
         default:
-            if let access = ComputerAccess.forTool(call.name) {
-                return await computerGate(access, call: call)
+            if let access = ComputerAccess.forCall(call, policy: policy) {
+                return await computerGate(access, call: call, gate: gate)
             }
             return (true, "")
         }
     }
 
-    private func shellGate(call: ToolCall, command: String, detailPrefix: String) async -> (ok: Bool, reason: String) {
+    private func shellGate(call: ToolCall, command: String, detailPrefix: String,
+                           gate: PermissionGate) async -> (ok: Bool, reason: String) {
         if case .proceed = policy.checkShell(command: command) { return (true, "") }
         if case .deny(let r) = policy.checkShell(command: command) { return (false, r) }
-        let approved = await permissionGate(call.id, call.name, "\(detailPrefix): \(command)")
+        let approved = await gate(call.id, call.name, "\(detailPrefix): \(command)")
         return (approved, approved ? "" : "user declined")
     }
 
-    private func computerGate(_ access: ComputerAccess, call: ToolCall) async -> (ok: Bool, reason: String) {
+    private func computerGate(_ access: ComputerAccess, call: ToolCall,
+                              gate: PermissionGate) async -> (ok: Bool, reason: String) {
         switch policy.checkComputer(access) {
         case .proceed: return (true, "")
         case .deny(let r): return (false, r)
         case .ask:
             if computerGrants.has(access) { return (true, "") }
-            let approved = await permissionGate(call.id, call.name, access.prompt)
+            let approved = await gate(call.id, call.name, access.prompt)
             if approved { computerGrants.grant(access) }
             return (approved, approved ? "" : "user declined")
         }
@@ -1088,13 +1306,15 @@ public struct Engine: Sendable {
         !takeBackgroundResults(&messages, from: pool).isEmpty
     }
 
-    /// Like `appendBackgroundResults`, returning the jobs whose reports were taken.
+    /// Like `appendBackgroundResults`, returning the jobs whose reports were taken. The files they changed are named
+    /// relative to `workspace`.
     @discardableResult
-    static func takeBackgroundResults(_ messages: inout [LLMMessage], from pool: BackgroundAgents?) -> [BackgroundAgents.Job] {
+    static func takeBackgroundResults(_ messages: inout [LLMMessage], from pool: BackgroundAgents?,
+                                      workspace: URL? = nil) -> [BackgroundAgents.Job] {
         guard let pool else { return [] }
         let finished = pool.takeUnreported()
         guard !finished.isEmpty else { return [] }
-        let notice = BackgroundAgents.notice(for: finished)
+        let notice = BackgroundAgents.notice(for: finished, workspace: workspace)
         if let last = messages.indices.last, messages[last].role == .user {
             messages[last].content = (messages[last].content ?? "") + "\n\n" + notice
         } else {
@@ -1127,10 +1347,11 @@ public struct Engine: Sendable {
         var timeout = call.name == AgentTool.name || call.name == DelegateTool.name
             ? max(config.toolTimeout, 3_600) : config.toolTimeout
         // A shell command has a timeout of its own, which the model may set as high as 600s: the watchdog waits
-        // a little longer than that, so the command's real output comes back instead of a bare "timed out".
+        // a little longer than that, so the command's real output comes back instead of a bare "timed out". And it may
+        // wait first for a file another agent is changing.
         if call.name == RunShellCommandTool.name {
             let asked = min(600, max(5, JSONArgs.int(arguments, "timeout", default: 120)))
-            timeout = max(timeout, TimeInterval(asked + 15))
+            timeout = max(timeout, TimeInterval(asked + 15) + (claims == nil ? 0 : WorkspaceClaims.longestWait))
         }
         // A Meshy model waits for Meshy as long as the call asked (up to 25 minutes), then downloads it: the watchdog
         // gives it that and room to save the file, so the model the user paid for isn't dropped at the default limit.
@@ -1213,12 +1434,17 @@ public struct Engine: Sendable {
         // together when only the first characters of a long path are kept.
         case "view_image": return JSONArgs.string(call.arguments, "file_path") ?? call.name
         case "web_fetch", BrowserCatalog.navigate: return JSONArgs.string(call.arguments, "url") ?? call.name
+        // Where it leads, when it does: what a later picture is of depends on it.
+        case BrowserCatalog.batch: return BrowserCatalog.opens(call.name, call.arguments) ?? call.name
+        case BrowserCatalog.tabs:
+            return BrowserCatalog.opens(call.name, call.arguments) ?? JSONArgs.string(call.arguments, "action") ?? "list"
         case "list_directory": return JSONArgs.string(call.arguments, "path") ?? call.name
         case "todo_write": return "update task list"
         // What it is a picture of, not what the agent wants to know about it.
         case "screenshot", "screen_watch":
             return ["window", "area"].compactMap { JSONArgs.string(call.arguments, $0) }
                 .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? call.name
+        case RecordVideoTool.name: return RecordVideoTool.target(call.arguments) ?? call.name
         case "use_skill": return JSONArgs.string(call.arguments, "name") ?? call.name
         case "delegate":
             guard let tasks = JSONArgs.dictionary(call.arguments)["tasks"] as? [Any] else { return "parallel tasks" }

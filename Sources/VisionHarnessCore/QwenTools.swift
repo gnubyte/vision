@@ -251,7 +251,10 @@ public struct ReadManyFilesTool: ToolExecutor {
         for raw in paths.split(separator: ",", omittingEmptySubsequences: true)
             .map({ $0.trimmingCharacters(in: .whitespaces) }) where !raw.isEmpty {
             let (url, _) = context.policy.resolve(raw)
+            // (As for read_file: stamped before the read, so a change that lands in between is seen as one.)
+            let stamp = FileLedger.stamp(of: url)
             if let text = try? String(contentsOf: url, encoding: .utf8) {
+                if stamp == FileLedger.stamp(of: url) { context.fileLedger?.note(url) }
                 let all = text.components(separatedBy: "\n")
                 let shown = all.prefix(500).joined(separator: "\n")
                 chunks.append("=== \(url.lastPathComponent) ===\n\(shown)"

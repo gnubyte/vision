@@ -55,6 +55,19 @@ final class PromptRecallTests: XCTestCase {
         XCTAssertEqual(recall.newer(), "newest, edited")
     }
 
+    /// What is saved while an earlier prompt is shown: a prompt sent long ago must not replace the half-typed one.
+    func testWhatWasTypedIsTheDraftUntilAnEarlierPromptIsEdited() {
+        var recall = PromptRecall(items: ["newest", "older"])
+        XCTAssertEqual(recall.typed("half-typed"), "half-typed")
+        _ = recall.older(current: "half-typed")
+        XCTAssertEqual(recall.typed("newest"), "half-typed")
+        _ = recall.older(current: "newest")
+        XCTAssertEqual(recall.typed("older"), "half-typed")
+        XCTAssertEqual(recall.typed("older, edited"), "older, edited")
+        recall.end()
+        XCTAssertEqual(recall.typed("older"), "older")
+    }
+
     func testTheNewestAlreadyInTheBoxIsSkipped() {
         var recall = PromptRecall(items: ["run the tests", "lint"])
         XCTAssertEqual(recall.older(current: "run the tests"), "lint")

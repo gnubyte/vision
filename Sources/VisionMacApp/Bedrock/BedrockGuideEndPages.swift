@@ -32,7 +32,7 @@ struct ConnectPage: View {
         VStack(alignment: .leading, spacing: 8) {
             GuideSubheading("How should Vision use it?")
             GuideChoice(systemImage: "crown", title: "Main model",
-                        detail: "The chat talks to it, and it hands out subagent tasks. Whatever led before keeps helping as a subagent server.",
+                        detail: "The chat talks to it, and it hands out subagent tasks. The current main model stays, and can help with those as a subagent server.",
                         selected: guide.role == .main) { guide.role = .main }
             GuideChoice(systemImage: "gearshape.2", title: "Subagent server",
                         detail: "The main model hands it side tasks that run in parallel. Tasks sent here are billed to your AWS account.",

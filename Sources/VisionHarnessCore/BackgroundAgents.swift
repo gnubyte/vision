@@ -25,12 +25,16 @@ public final class BackgroundAgents: @unchecked Sendable {
         public var report: String?
         /// The files it changed, known once it has ended (also when it failed or was stopped).
         public var files: [FileChange] = []
+        /// The files it could not change because another agent had them.
+        public var refused: [RefusedFile] = []
 
         public var elapsed: TimeInterval { (finishedAt ?? .now).timeIntervalSince(startedAt) }
     }
 
-    /// How many may run at once — a local model server has finite throughput.
-    public let maxConcurrent: Int
+    /// How many may run at once — the model servers have finite throughput. Asked anew for each launch: the servers can
+    /// change while a chat is open.
+    public var maxConcurrent: Int { max(1, limit()) }
+    private let limit: @Sendable () -> Int
     /// How many finished jobs a pool remembers. An orchestrating chat that runs for hours can start hundreds; past
     /// this, the oldest ones the main agent has already been given go (their reports are in its transcript).
     public static let maxFinishedKept = 50
@@ -49,10 +53,14 @@ public final class BackgroundAgents: @unchecked Sendable {
     private final class Handle: @unchecked Sendable {
         var task: Task<Void, Never>?
         var stopRequested = false
-        /// Says which files the job has changed so far.
+        /// Says which files the job has changed so far, and which it was refused.
         let files: (@Sendable () -> [FileChange])?
+        let refused: (@Sendable () -> [RefusedFile])?
 
-        init(files: (@Sendable () -> [FileChange])?) { self.files = files }
+        init(files: (@Sendable () -> [FileChange])?, refused: (@Sendable () -> [RefusedFile])?) {
+            self.files = files
+            self.refused = refused
+        }
     }
 
     private let lock = NSLock()
@@ -62,11 +70,23 @@ public final class BackgroundAgents: @unchecked Sendable {
     private var handles: [String: Handle] = [:]
     /// Finished jobs whose result the main agent hasn't been given yet.
     private var unreported: [String] = []
+    /// Stopped jobs whose work hasn't come to its end yet: until then it may still have files (see `settled`).
+    private var ending: Set<String> = []
     private var counter = 0
 
     public init(maxConcurrent: Int = 4) {
-        self.maxConcurrent = maxConcurrent
+        limit = { maxConcurrent }
     }
+
+    /// A pool whose limit can change while it is in use: `limit` is asked at each launch (on any thread, never with the
+    /// pool's lock held).
+    public init(limit: @escaping @Sendable () -> Int) {
+        self.limit = limit
+    }
+
+    /// How many one chat may have in the background when the model servers take `capacity` subagents at once: that
+    /// many, but at least 4 (more than fit wait for a server) and at most 12.
+    public static func limit(capacity: Int) -> Int { min(max(capacity, 4), 12) }
 
     public var all: [Job] { lock.withLock { order.compactMap { jobs[$0] } } }
     public var running: [Job] { all.filter { $0.status == .running } }
@@ -74,10 +94,13 @@ public final class BackgroundAgents: @unchecked Sendable {
 
     /// Start `work` in the background. Returns the job, or an error message when too many are already
     /// running. `work` may throw: a job that throws is reported as failed with the error's message, and
-    /// one that was stopped as stopped. `files` is asked, as the job ends, which files it changed.
+    /// one that was stopped as stopped. `files` is asked, as the job ends, which files it changed, and `refused` which
+    /// it could not.
     public func launch(description: String, files: (@Sendable () -> [FileChange])? = nil,
+                       refused: (@Sendable () -> [RefusedFile])? = nil,
                        work: @escaping @Sendable () async throws -> (ok: Bool, report: String)) -> Result<Job, BackgroundAgentsError> {
-        let handle = Handle(files: files)
+        let handle = Handle(files: files, refused: refused)
+        let maxConcurrent = self.maxConcurrent
         // The limit is checked and the id taken in one step, so a refused launch doesn't use up an id.
         let registered: Job? = lock.withLock {
             guard jobs.values.count(where: { $0.status == .running }) < maxConcurrent else { return nil }
@@ -99,6 +122,7 @@ public final class BackgroundAgents: @unchecked Sendable {
                 outcome = (false, Task.isCancelled ? "Stopped before it finished." : error.localizedDescription)
             }
             self?.finish(job.id, status: Task.isCancelled ? .stopped : (outcome.ok ? .done : .failed), report: outcome.report)
+            self?.ended(job.id)
         }
         let stopMeanwhile: Bool = lock.withLock {
             handle.task = task
@@ -115,6 +139,7 @@ public final class BackgroundAgents: @unchecked Sendable {
             guard jobs[id]?.status == .running else { return (nil, false) }
             guard let handle = handles[id] else { return (nil, true) }
             handle.stopRequested = true
+            ending.insert(id)
             return (handle.task, true)
         }
         guard found.running else { return false }
@@ -125,6 +150,21 @@ public final class BackgroundAgents: @unchecked Sendable {
 
     public func stopAll() {
         for job in running { stop(job.id) }
+    }
+
+    /// Wait a moment for a stopped job's work to come to its end: only then has it given back the files it had, and
+    /// whoever stopped it is likely to want one. False when it takes longer than that.
+    @discardableResult
+    func settled(_ id: String, within timeout: TimeInterval = 3) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while lock.withLock({ ending.contains(id) }), Date() < deadline, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return lock.withLock { !ending.contains(id) }
+    }
+
+    private func ended(_ id: String) {
+        lock.withLock { _ = ending.remove(id) }
     }
 
     /// Wait until the job finishes or `timeout` passes (cancellable).
@@ -170,14 +210,16 @@ public final class BackgroundAgents: @unchecked Sendable {
 
     private func finish(_ id: String, status: Status, report: String) {
         // Asked without the lock held: whoever answers may have a lock of its own.
-        let ask = lock.withLock { handles[id]?.files }
-        let files = ask?() ?? []
+        let handle = lock.withLock { handles[id] }
+        let files = handle?.files?() ?? []
+        let refused = handle?.refused?() ?? []
         let job: Job? = lock.withLock {
             guard var job = jobs[id], job.status == .running else { return nil }
             job.status = status
             job.finishedAt = .now
             job.report = Self.capped(report)
             job.files = files
+            job.refused = refused
             jobs[id] = job
             handles[id] = nil
             if status != .stopped { unreported.append(id) }
@@ -219,13 +261,16 @@ public final class BackgroundAgents: @unchecked Sendable {
         return jobs.filter { !dropped.contains($0.id) }
     }
 
-    /// The automatic message the main agent gets when jobs finish.
-    public static func notice(for finished: [Job]) -> String {
+    /// The automatic message the main agent gets when jobs finish: each one's report, and which files it changed and
+    /// which it had to leave (named relative to `workspace`).
+    public static func notice(for finished: [Job], workspace: URL? = nil) -> String {
         var lines = ["[Automatic message: \(finished.count == 1 ? "a background agent" : "\(finished.count) background agents") finished. Not from the user.]"]
         for job in finished {
             let report = job.report ?? ""
             let clipped = report.count > 6_000 ? String(report.prefix(6_000)) + "\n[… report truncated]" : report
             lines.append("\n## \(job.id) “\(job.description)” — \(job.status.rawValue) after \(job.elapsed.formattedDuration)\n\(clipped)")
+            let notes = SubagentFiles.notes(changed: job.files, refused: job.refused, workspace: workspace)
+            if !notes.isEmpty { lines.append(notes) }
         }
         return lines.joined(separator: "\n")
     }
@@ -277,7 +322,9 @@ public struct AgentStatusTool: ToolExecutor {
             return ToolResult(output: "\(job.id) “\(job.description)” is still running (\(job.elapsed.formattedDuration)). Carry on with other work, or wait with wait_seconds.")
         case .done, .failed, .stopped:
             pool.markReported(job.id)
-            return ToolResult(output: "\(job.id) “\(job.description)” \(job.status.rawValue) after \(job.elapsed.formattedDuration).\n\n\(job.report ?? "(no report)")",
+            let notes = SubagentFiles.notes(changed: job.files, refused: job.refused, workspace: context.workspace)
+            return ToolResult(output: "\(job.id) “\(job.description)” \(job.status.rawValue) after \(job.elapsed.formattedDuration).\n\n\(job.report ?? "(no report)")"
+                                + (notes.isEmpty ? "" : "\n\n" + notes),
                               failed: job.status == .failed)
         }
     }
@@ -298,7 +345,13 @@ public struct AgentStopTool: ToolExecutor {
             return ToolResult(output: "Error: background agents aren't available here.")
         }
         let id = (Self.string(args, "id") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return ToolResult(output: pool.stop(id) ? "Stopped \(id)." : "Error: \(id) isn't a running background agent.")
+        guard pool.stop(id) else { return ToolResult(output: "Error: \(id) isn't a running background agent.") }
+        // What it had changed by now is there to stay, and its files are free once it is really gone.
+        let gone = await pool.settled(id)
+        let job = pool.job(id)
+        let notes = SubagentFiles.notes(changed: job?.files ?? [], refused: job?.refused ?? [], workspace: context.workspace)
+        return ToolResult(output: "Stopped \(id)." + (gone ? "" : " It is still finishing a step, so files it was changing may stay taken for a moment.")
+                            + (notes.isEmpty ? "" : "\n\n" + notes))
     }
 }
 

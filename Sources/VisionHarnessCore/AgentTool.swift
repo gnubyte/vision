@@ -8,7 +8,8 @@ import Foundation
 // `AgentDefinition`): a read-only explorer, a planner, a reviewer, an implementer, or one the user
 // defined. Where it *runs* depends on the fleet: with several model servers, subagents go to the
 // workers (least loaded first) and fall back to the primary, and a server that fails hands the task to
-// another one.
+// another one. What it may change is kept apart from the other agents' files by `WorkspaceClaims`: `runCore` enters
+// the task there before it does anything and takes it out again however it ends.
 
 public struct AgentTool: ToolExecutor {
     public static let name = "agent"
@@ -18,6 +19,9 @@ public struct AgentTool: ToolExecutor {
     private static let defaultMaxSteps = 30
     /// How many times a task moves to another server after its server fails.
     private static let maxFailovers = 2
+    /// The longest a task that can still move waits for its server: one that asks for more ("try again in an hour",
+    /// a plan's used-up window) is left for another.
+    private static let longestServerWait: TimeInterval = 120
 
     /// The agent types the tool's description offers (nil = the built-in ones). Which types a call may
     /// *use* comes from the context (`ToolContext.agentTypes`), the chat's own definitions.
@@ -33,14 +37,15 @@ public struct AgentTool: ToolExecutor {
     public var spec: ToolSpec { Self.spec(for: catalog ?? .default, servers: servers) }
 
     public static func spec(for catalog: AgentCatalog, servers: [SubagentServers.Entry]? = nil) -> ToolSpec {
-        var description = "Spawn a subagent to work a self-contained task (e.g. 'find every usage of X and report the call sites'). It works autonomously in a bounded loop and returns a final report. Prefer this over doing long exploration yourself when the task is well-scoped. "
-            + "Pick agent_type for a specialist — " + catalog.describe() + ". Omit it for the general worker. "
-            + "Several agent calls in one turn run at the same time. Set run_in_background to true to launch it in the background and keep working: check on it with agent_status (you're also told automatically when one finishes) and stop one with agent_stop. To fan out many independent tasks in one go, use `delegate`."
+        var description = "Give a self-contained task to a subagent, which works on it by itself and returns a final report. Use it for a part of the job that stands on its own: an independent change, a long search through the code (e.g. 'find every usage of X and report the call sites'), a review of what you did. Do small jobs (a question, a quick fix, one file) yourself. "
+        description += "It can't see this conversation or ask you anything, so write a complete prompt: the goal, what you already know, where to look, what to report. Name the files it will change in `files`: nobody else can change them until it finishes. Look at what it changed and run the checks before you build on its report. "
+        description += "Pick agent_type for a specialist — " + catalog.describe() + ". Omit it for the general worker. "
+        description += "Set run_in_background to true to keep working meanwhile: you're told when it finishes, agent_status checks on it and agent_stop stops it. For several tasks at once, use `delegate`."
         if let note = SubagentServers.note(servers ?? []) { description += " " + note }
         return ToolSpec(
             name: name,
             description: description,
-            parameters: #"{"type":"object","properties":{"description":{"type":"string","description":"What to name this subagent"},"prompt":{"type":"string","description":"The complete task for the subagent. It cannot ask you questions and cannot see this conversation — everything it needs goes here."},"agent_type":{"type":"string","description":"The kind of subagent (default: general)"},"run_in_background":{"type":"boolean","description":"Start it in the background and return at once (default false: wait for its report)"},"sensitive":{"type":"boolean","description":""#
+            parameters: #"{"type":"object","properties":{"description":{"type":"string","description":"What to name this subagent"},"prompt":{"type":"string","description":"The complete task: everything it needs to know goes here"},"agent_type":{"type":"string","description":"The kind of subagent (default: general)"},"files":{"type":"array","items":{"type":"string"},"description":"The files, folders or globs it will change (src/api.ts, docs/, src/ui/**)"},"run_in_background":{"type":"boolean","description":"Start it in the background and return at once (default false: wait for its report)"},"sensitive":{"type":"boolean","description":""#
                 + SubagentServers.sensitiveParameter + #""}},"required":["description","prompt"]}"#
         )
     }
@@ -60,6 +65,8 @@ public struct AgentTool: ToolExecutor {
             return ToolResult(output: "Error: unknown agent_type '\(typeName ?? "")'. Available: \(types.describe()).")
         }
         let sensitive = JSONArgs.bool(args, "sensitive", default: false)
+        let files = Self.filesToChange(JSONArgs.dictionary(args)["files"], by: definition, in: context)
+        let claimant = Self.claimant(for: desc, sensitive: sensitive, in: context)
 
         if JSONArgs.bool(args, "run_in_background", default: false) {
             guard let pool = context.backgroundAgents else {
@@ -68,15 +75,19 @@ public struct AgentTool: ToolExecutor {
             // The background run belongs to the pool (stop / agent_stop cancel it), not to this call. Which files it
             // changed is read from its trace, which has the answer when it is stopped half way, too.
             let trace = AttemptTrace()
-            let launched = pool.launch(description: desc, files: { trace.files }, work: {
+            // It has its files from now on, not from when it gets to work: the chat's own agent carries on at once.
+            Self.enter(claimant, prompt: prompt, files: files, background: true, sensitive: sensitive, in: context)
+            let launched = pool.launch(description: desc, files: { trace.files }, refused: { trace.refused }, work: {
                 let outcome = try await Self.runCore(prompt: prompt, description: desc, definition: definition,
-                                                     background: true, sensitive: sensitive, context: context, trace: trace)
+                                                     background: true, sensitive: sensitive, files: files, claimant: claimant,
+                                                     context: context, trace: trace)
                 return (outcome.ok, outcome.report)
             })
             switch launched {
             case .success(let job):
                 return ToolResult(output: "Started background agent \(job.id) “\(desc)”. It works while you continue — you'll be told automatically when it finishes; agent_status {\"id\":\"\(job.id)\",\"wait_seconds\":120} waits for it, agent_stop stops it.")
             case .failure(let error):
+                context.claims?.end(claimant)
                 return ToolResult(output: "Error: " + (error.errorDescription ?? "can't start another background agent."))
             }
         }
@@ -84,9 +95,10 @@ public struct AgentTool: ToolExecutor {
         let trace = AttemptTrace(passingOnTo: context.filesSoFar)
         do {
             let outcome = try await Self.runCore(prompt: prompt, description: desc, definition: definition,
-                                                 background: false, sensitive: sensitive, context: context, trace: trace)
-            return ToolResult(output: Self.present(description: desc, outcome: outcome), files: outcome.files,
-                              failed: !outcome.ok)
+                                                 background: false, sensitive: sensitive, files: files, claimant: claimant,
+                                                 context: context, trace: trace)
+            return ToolResult(output: Self.present(description: desc, outcome: outcome, workspace: context.workspace),
+                              files: outcome.files, failed: !outcome.ok)
         } catch {
             // Stopped, but what it had changed by then stays changed.
             return ToolResult(output: "Error: cancelled by user.", files: trace.files)
@@ -94,12 +106,14 @@ public struct AgentTool: ToolExecutor {
     }
 
     /// The report as the parent sees it. The first line keeps a fixed shape; a specialist type or a named
-    /// server is added on a line of its own.
-    static func present(description: String, outcome: SubagentOutcome) -> String {
+    /// server is added on a line of its own, and at the end which files it changed and which it could not.
+    static func present(description: String, outcome: SubagentOutcome, workspace: URL? = nil) -> String {
         var text = outcome.ok ? "Subagent '\(description)' finished." : "Subagent '\(description)' failed: \(outcome.report)"
         let details = outcome.details()
         if !details.isEmpty { text += "\n" + details }
         if outcome.ok { text += "\n\n" + outcome.report }
+        let notes = SubagentFiles.notes(changed: outcome.files, refused: outcome.refused, workspace: workspace)
+        if !notes.isEmpty { text += "\n\n" + notes }
         return text
     }
 
@@ -112,14 +126,118 @@ public struct AgentTool: ToolExecutor {
         return (outcome.ok, outcome.report)
     }
 
+    // MARK: Among the other agents
+
+    /// One task as the claims know it: one for the task, whatever server it moves to.
+    static func claimant(for description: String, sensitive: Bool, in context: ToolContext) -> Claimant {
+        // (Other agents get to read the name, also on a server that isn't private.)
+        Claimant(id: UUID().uuidString, name: sensitive ? "a sensitive task" : clipped(description, 80),
+                 chat: context.processOwner)
+    }
+
+    /// The files a task says it will change, from the tool's argument. None for an agent that can only read: what it
+    /// names, it wants to look at.
+    static func filesToChange(_ value: Any?, by definition: AgentDefinition, in context: ToolContext) -> [ClaimPath] {
+        guard !definition.isReadOnly else { return [] }
+        var files: [ClaimPath] = []
+        for name in ClaimPath.names(from: value) {
+            guard let file = ClaimPath.reserving(name, policy: context.policy), !files.contains(file) else { continue }
+            files.append(file)
+        }
+        return files
+    }
+
+    /// What of the files a task named is set aside for it. "Everything" is not: that would lock everybody else out of
+    /// the project for as long as the task runs, the other chats too. Such a task has what it begins to change, like
+    /// one that named nothing. (A fan-out still runs it apart from the others, see `DelegatePlan`.)
+    static func kept(_ files: [ClaimPath], in context: ToolContext) -> [ClaimPath] {
+        files.filter { !$0.coversAll(of: context.workspace) }
+    }
+
+    /// Enter a task among the agents at work, and set the files it named aside for it when nobody has any of them
+    /// (`runCore` waits for those). Whoever calls this sees to it that `runCore` runs, or calls `end`.
+    static func enter(_ claimant: Claimant, prompt: String, files: [ClaimPath], background: Bool, sensitive: Bool,
+                      in context: ToolContext) {
+        guard let claims = context.claims else { return }
+        claims.begin(claimant, in: context.workspace, background: background, task: sensitive ? "" : clipped(prompt, 160))
+        claims.takeNow(kept(files, in: context), for: claimant)
+    }
+
+    /// Wait a while for the files a task named that another agent has; what it still doesn't get.
+    private static func reserve(_ files: [ClaimPath], for claimant: Claimant, runID: String?,
+                                in context: ToolContext) async throws -> [ClaimConflict] {
+        guard let claims = context.claims, !claims.takeNow(files, for: claimant).isEmpty else { return [] }
+        if let runID { context.roster?.note(runID, "waiting for files another agent is changing") }
+        let held = await claims.take(files, for: claimant, waiting: .always)
+        try Task.checkCancellation()
+        claims.takeNow(files.filter { file in !held.contains { $0.asked == file } }, for: claimant)
+        return held
+    }
+
+    /// What of `held` another agent still has, now that the task is about to start; it has the rest from here on.
+    private static func stillHeld(_ held: [ClaimConflict], for claimant: Claimant, in context: ToolContext) -> [ClaimConflict] {
+        guard let claims = context.claims else { return [] }
+        return held.flatMap { claims.takeNow([$0.asked], for: claimant) }
+    }
+
+    /// What a task that has no server yet is waiting for.
+    private static func waitingNote(_ fleet: AgentFleet) -> String {
+        // Each one that takes subagents asked to be left alone for a while: say until when, or it looks stuck.
+        let willing = fleet.snapshot().filter(\.takesSubagents)
+        let rests = willing.compactMap(\.restingUntil)
+        guard rests.count == willing.count, let until = rests.min() else { return "waiting for a free server" }
+        return "waiting until \(until.formatted(date: .omitted, time: .shortened)): the provider asked to slow down"
+    }
+
+    /// What a subagent is told about the other agents of the chat at work right now, and about the files kept for it.
+    /// Nil when there is nothing to tell.
+    static func company(of claimant: Claimant, files: [ClaimPath], held: [ClaimConflict], in context: ToolContext) -> String? {
+        guard let claims = context.claims else { return nil }
+        var parts: [String] = []
+        let others = claims.others(besides: claimant)
+        if !others.isEmpty {
+            var lines = others.prefix(12).map { other -> String in
+                var line = "- “\(other.claimant.name)”"
+                if !other.task.isEmpty { line += ": " + other.task }
+                if !other.files.isEmpty { line += " (files: \(SubagentFiles.listed(other.files, limit: 8)))" }
+                return line
+            }
+            if others.count > 12 { lines.append("- and \(others.count - 12) more") }
+            parts.append("Other agents are at work in this workspace right now:\n" + lines.joined(separator: "\n")
+                + "\nStay out of their way: leave their files alone, and leave git commands that change the whole folder (switching branches, stash, reset, commit -a, add -A) to the main agent. If a file you need is taken, do the rest of your task first and try again; if it is still taken, say in your report what should change there.")
+        }
+        let kept = files.filter { file in !held.contains { $0.asked == file } }
+        if !kept.isEmpty {
+            parts.append("Kept for you until you finish: \(SubagentFiles.listed(kept.map(\.shown), limit: 20)). Nobody else can change these meanwhile.")
+        }
+        if !held.isEmpty {
+            let names = held.map { "\($0.file.shown) (“\($0.holder.name)” has it)" }
+            parts.append("Another agent is still changing files you were meant to change: \(SubagentFiles.listed(names, limit: 20)). Do the rest first, then try them again.")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+    }
+
+    /// `text` on one line, at most `limit` characters.
+    static func clipped(_ text: String, _ limit: Int) -> String {
+        let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return line.count > limit ? String(line.prefix(limit)) + "…" : line
+    }
+
     // MARK: Running
 
     /// The whole life of one subagent: wait for a server, run, fail over if the server dies, and keep the
     /// roster current. Throws only `CancellationError` (the run was stopped); every other way it can end is
     /// an outcome. A caller that needs to know what a stopped run changed hands in the `trace`.
+    ///
+    /// `files` are kept for it while it runs. A caller that has entered the task among the agents at work already
+    /// (`enter`) hands in its `claimant`; it is taken out again here, with everything it had.
     static func runCore(prompt firstPrompt: String, description: String, definition: AgentDefinition,
-                        background: Bool, sensitive: Bool = false, context: ToolContext,
-                        trace: AttemptTrace = AttemptTrace()) async throws -> SubagentOutcome {
+                        background: Bool, sensitive: Bool = false, files: [ClaimPath] = [], claimant entered: Claimant? = nil,
+                        context: ToolContext, trace: AttemptTrace = AttemptTrace()) async throws -> SubagentOutcome {
+        let claimant = entered ?? Self.claimant(for: description, sensitive: sensitive, in: context)
+        let files = Self.kept(files, in: context)
+        Self.enter(claimant, prompt: firstPrompt, files: files, background: background, sensitive: sensitive, in: context)
+        defer { context.claims?.end(claimant) }
         let roster = context.roster
         let runID = roster?.begin(description: description, agentType: definition.name, background: background)
         let clock = ContinuousClock()
@@ -133,52 +251,67 @@ public struct AgentTool: ToolExecutor {
         // The report names the server only when there was a choice of servers; a lone one is just "the model".
         let choice = (context.fleet?.servers.count ?? 0) > 1
         func named(_ label: String?) -> String? { choice ? label : nil }
+        // Whether there is another server for this task to move to: not every one may take it.
+        let spare = (context.fleet?.choices(sensitive: sensitive, unattended: context.unattended) ?? 0) > 1
         var prompt = firstPrompt
         do {
+            // Before it takes a server's slot, which it would only hold up.
+            var held = try await Self.reserve(files, for: claimant, runID: runID, in: context)
             while true {
                 var lease: FleetLease?
                 let target: FleetTarget
                 if let fleet = context.fleet {
-                    if let runID { roster?.note(runID, "waiting for a free server") }
+                    if let runID { roster?.note(runID, Self.waitingNote(fleet)) }
+                    // (The one with the slot it waits for may want a file kept for it: no use waiting for each other.)
+                    context.claims?.waitsForServer(claimant, true)
                     do {
                         // A task that needs sensitive data runs only on a private server.
+                        // The slots are shared between the chats, so it says whose it is.
                         lease = try await fleet.acquire(preferred: definition.server, sensitive: sensitive,
-                                                        unattended: context.unattended)
+                                                        unattended: context.unattended, owner: context.processOwner)
                     } catch let unavailable as FleetUnavailableError {
                         if let runID { roster?.finish(runID, status: .failed, report: unavailable.message) }
                         return SubagentOutcome(ok: false, report: unavailable.message, agentType: definition.name,
                                                server: named(firstServer), elapsed: elapsed(), failovers: failovers,
-                                               files: trace.files)
+                                               files: trace.files, refused: trace.refused)
                     }
+                    context.claims?.waitsForServer(claimant, false)
                     let leased = lease!
                     target = leased.target
                     if firstServer == nil { firstServer = leased.label }
                     if let runID, choice { roster?.setServer(runID, leased.label) }
+                    // It has its place: until its first tool call that is all there is to say of it.
+                    if let runID { roster?.note(runID, "thinking") }
                 } else {
                     // No fleet: it would run on the chat's own model — for a sensitive task, only if that is private.
                     if sensitive, (context.client as? any ProviderClient)?.profile.isPrivateRoute != true {
                         if let runID { roster?.finish(runID, status: .failed, report: AgentFleet.noPrivateServer) }
                         return SubagentOutcome(ok: false, report: AgentFleet.noPrivateServer, agentType: definition.name,
                                                server: nil, elapsed: elapsed(), failovers: failovers,
-                                               files: trace.files)
+                                               files: trace.files, refused: trace.refused)
                     }
                     target = FleetTarget(client: context.client, model: context.model, contextWindow: context.contextWindow)
                 }
 
                 do {
                     // With one server there is nowhere to fail over to: wait it out as long as the main agent would.
+                    held = Self.stillHeld(held, for: claimant, in: context)
+                    let company = Self.company(of: claimant, files: files, held: held, in: context)
                     let (ok, report) = try await runEngine(prompt: prompt, definition: definition, target: target, context: context,
-                                                           runID: runID, boundedRetries: choice, trace: trace)
+                                                           claimant: claimant, company: company,
+                                                           runID: runID, boundedRetries: spare,
+                                                           longestWait: spare && failovers < Self.maxFailovers ? Self.longestServerWait : nil,
+                                                           trace: trace)
                     lease?.release()
                     if let runID { roster?.finish(runID, status: ok ? .done : .failed, report: report) }
                     return SubagentOutcome(ok: ok, report: report, agentType: definition.name,
                                            server: named(lease?.label ?? firstServer), elapsed: elapsed(),
-                                           failovers: failovers, files: trace.files)
+                                           failovers: failovers, files: trace.files, refused: trace.refused)
                 } catch where error is CancellationError || Task.isCancelled {
                     lease?.abandon()
                     lease?.release()
                     throw CancellationError()
-                } catch where choice && lease != nil && AgentFleet.isServerFault(error) && failovers < Self.maxFailovers {
+                } catch where spare && lease != nil && AgentFleet.isServerFault(error) && failovers < Self.maxFailovers {
                     // The server, not the task, was the problem: another one may not have it.
                     let failed = lease!
                     failed.fail(error)
@@ -195,7 +328,7 @@ public struct AgentTool: ToolExecutor {
                     if let runID { roster?.finish(runID, status: .failed, report: message) }
                     return SubagentOutcome(ok: false, report: message, agentType: definition.name,
                                            server: named(lease?.label ?? firstServer), elapsed: elapsed(),
-                                           failovers: failovers, files: trace.files)
+                                           failovers: failovers, files: trace.files, refused: trace.refused)
                 }
             }
         } catch is CancellationError {
@@ -217,11 +350,13 @@ public struct AgentTool: ToolExecutor {
     ]
 
     /// What a subagent did, over every attempt at its task: whether anything was changed (which a retry must know
-    /// about), and which files (which its caller is told, so that they show in the chat like the chat's own).
+    /// about), and which files (which its caller is told, so that they show in the chat like the chat's own); and
+    /// which it was refused because another agent had them.
     final class AttemptTrace: @unchecked Sendable {
         private let lock = NSLock()
         private var changed = false
         private var changes = MergedFileChanges()
+        private var refusals: [RefusedFile] = []
         /// Told of every change as it is made: the caller may stop waiting before there is an outcome. Not for a
         /// subagent in the background, which outlives the call that started it.
         private let caller: FilesSoFar?
@@ -235,18 +370,42 @@ public struct AgentTool: ToolExecutor {
             lock.withLock { changes.add(files) }
             caller?.note(files)
         }
+        /// The files it was refused and didn't get to change later either, each once, with who had it last.
+        var refused: [RefusedFile] {
+            let (refusals, files) = lock.withLock { (self.refusals, changes.all) }
+            guard !refusals.isEmpty else { return [] }
+            let changed = Set(files.map { ClaimPath.key($0.url.path) })
+            return refusals.filter { !changed.contains($0.key) }
+        }
+        func note(refused files: [RefusedFile]) {
+            guard !files.isEmpty else { return }
+            lock.withLock {
+                for file in files {
+                    if let known = refusals.firstIndex(where: { $0.key == file.key }) { refusals[known] = file } else { refusals.append(file) }
+                }
+            }
+        }
     }
 
-    /// The files a finished call changed: the ones the tool reported, and for a shell command the ones its text
-    /// evidently changes (`FileEdits.shellEdits`), as for the chat's own commands.
+    /// The files a finished call changed: the ones the tool reported, and for a shell command or a patch the ones its
+    /// text evidently changes (see `FileEdits`), as for the chat's own calls.
     static func changes(by tool: String, args: JSONString, result: ToolResult, in context: ToolContext) -> [FileChange] {
-        guard tool == RunShellCommandTool.name, !result.output.hasPrefix("Error:"),
-              let command = JSONArgs.string(args, "command") else { return result.files }
-        // The command ran with the real values of the credentials it named: a path with one in it is not passed on.
-        let secrets = context.vault?.valuesForRedaction() ?? []
+        var edits: [FileEdit] = []
+        if !result.output.hasPrefix("Error:") {
+            switch tool {
+            case RunShellCommandTool.name:
+                edits = FileEdits.shellEdits(JSONArgs.string(args, "command") ?? "", base: context.workspace.path)
+            case ProcessStartTool.name:
+                edits = FileEdits.shellEdits(JSONArgs.string(args, "command") ?? "",
+                                             base: context.policy.resolve(JSONArgs.string(args, "cwd") ?? ".").url.path)
+            case "apply_patch":
+                edits = FileEdits.edits(tool: tool, arguments: args, output: result.output, changes: [], base: context.workspace.path)
+            default:
+                break
+            }
+        }
         var changes = result.files
-        for edit in FileEdits.shellEdits(command, base: context.workspace.path) where edit.path.hasPrefix("/") {
-            guard !secrets.contains(where: { edit.path.contains($0.value) }) else { continue }
+        for edit in edits where edit.path.hasPrefix("/") {
             let kind: FileChange.Kind
             switch edit.operation {
             case .created: kind = .created
@@ -255,7 +414,10 @@ public struct AgentTool: ToolExecutor {
             }
             changes.append(FileChange(URL(fileURLWithPath: edit.path), kind))
         }
-        return changes
+        // The call ran with the real values of the credentials it named: a path with one in it is not passed on (the
+        // agent that started this one gets to read the list).
+        let secrets = context.vault?.valuesForRedaction() ?? []
+        return changes.filter { change in !secrets.contains { change.url.path.contains($0.value) } }
     }
 
     /// A tool as the subagent's registry holds it: it notes when a call really starts running, and what it changed.
@@ -276,12 +438,15 @@ public struct AgentTool: ToolExecutor {
             if !AgentTool.nonMutatingTools.contains(inner.name) { trace.noteMutation() }
             let result = await inner.execute(args: args, in: context)
             trace.note(AgentTool.changes(by: inner.name, args: args, result: result, in: context))
+            trace.note(refused: result.refused)
             return result
         }
     }
 
     private static func runEngine(prompt: String, definition: AgentDefinition, target: FleetTarget, context: ToolContext,
-                                  runID: String?, boundedRetries: Bool, trace: AttemptTrace) async throws -> (ok: Bool, report: String) {
+                                  claimant: Claimant, company: String?,
+                                  runID: String?, boundedRetries: Bool, longestWait: TimeInterval?,
+                                  trace: AttemptTrace) async throws -> (ok: Bool, report: String) {
         // Same capabilities as the parent, minus the agent tools themselves: start from the parent's registry
         // and drop them. That way a process the parent launched is readable here, and a "debug this game
         // window" task can screenshot and drive without the parent relaying every observation.
@@ -300,6 +465,7 @@ public struct AgentTool: ToolExecutor {
         if boundedRetries {
             var bounded = context.retry ?? RetryPolicy(delay: { TimeInterval(min($0, 2)) })
             bounded.maxFailures = 2
+            bounded.longestWait = longestWait
             retry = bounded
         } else {
             retry = context.retry ?? .standard
@@ -321,6 +487,7 @@ public struct AgentTool: ToolExecutor {
         config.depth = context.depth + 1
         // What it starts belongs to the parent's chat, which can read and stop it, and which stops it on deletion.
         config.processOwner = context.processOwner
+        config.claimant = claimant
 
         let client = target.client
         let model = target.model
@@ -329,7 +496,8 @@ public struct AgentTool: ToolExecutor {
             registry: registry,
             systemPrompt: Self.subagentPrompt(workspace: context.workspace,
                                               permissionPreset: context.policy.preset,
-                                              definition: definition, screenTools: screenTools),
+                                              definition: definition, screenTools: screenTools,
+                                              planTool: registry.names.contains(TodoWriteTool.name), company: company),
             config: config,
             workspace: context.workspace,
             policy: context.policy,
@@ -352,11 +520,12 @@ public struct AgentTool: ToolExecutor {
                 return [LLMMessage(role: .system, content: Compaction.summaryHeader + summary)] + plan.toKeep
             },
             vault: context.vault,
-            vaultGrants: context.vaultGrants
+            vaultGrants: context.vaultGrants,
+            claims: context.claims
         )
 
         let roster = context.roster
-        let result = try await engine.run(messages: [], userText: prompt, sink: { event in
+        let tell: @Sendable (EngineEvent) -> Void = { event in
             guard let runID, let roster else { return }
             switch event {
             case .toolStarted(_, let name, let preview):
@@ -368,7 +537,11 @@ public struct AgentTool: ToolExecutor {
             default:
                 break
             }
-        })
+        }
+        // On a server with few request slots, the chat the user is talking to goes before its subagents.
+        let result = try await ModelRequestGate.$isSubagent.withValue(true) {
+            try await engine.run(messages: [], userText: prompt, sink: tell)
+        }
         if result.stalled { return (false, result.lastReplyText) }
         let reported = !result.finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let text = reported ? result.finalText : result.lastReplyText
@@ -392,7 +565,8 @@ public struct AgentTool: ToolExecutor {
     }
 
     static func subagentPrompt(workspace: URL, permissionPreset: PermissionPreset,
-                               definition: AgentDefinition? = nil, screenTools: Bool = false) -> String {
+                               definition: AgentDefinition? = nil, screenTools: Bool = false,
+                               planTool: Bool = false, company: String? = nil) -> String {
         var text = """
         You are a focused subagent. Work autonomously: read and run tools as needed to answer \
         the task in the user message. Do not ask questions — make reasonable assumptions and \
@@ -404,7 +578,10 @@ public struct AgentTool: ToolExecutor {
         """
         // The same rules as the chat's: keep at it until it is done, and (with the screen tools) how to look.
         text += "\n\n" + WorkingRules.persistence
+        if planTool { text += "\n\n" + WorkingRules.subagentPlan }
         if screenTools { text += "\n\n" + WorkingRules.screen }
+        // Who else is at work, and which files are whose.
+        if let company, !company.isEmpty { text += "\n\n" + company }
         if let prompt = definition?.prompt, !prompt.isEmpty { text += "\n\n" + prompt }
         return text
     }
@@ -446,6 +623,39 @@ final class FilesSoFar: @unchecked Sendable {
     func note(_ files: [FileChange]) { lock.withLock { changes.add(files) } }
 }
 
+/// How the main agent is told which files its subagents changed, and which they had to leave.
+enum SubagentFiles {
+    /// "a, b, c and 4 more"
+    static func listed(_ names: [String], limit: Int) -> String {
+        names.prefix(limit).joined(separator: ", ") + (names.count > limit ? " and \(names.count - limit) more" : "")
+    }
+
+    /// "Files changed: a.ts, b.ts (new), c.ts (deleted)"; nil when there are none.
+    static func changed(_ files: [FileChange], workspace: URL?) -> String? {
+        guard !files.isEmpty else { return nil }
+        let names = files.map { file -> String in
+            let path = ClaimPath.shown(file.url.path, workspace: workspace)
+            switch file.kind {
+            case .created: return path + " (new)"
+            case .modified: return path
+            case .deleted: return path + " (deleted)"
+            }
+        }
+        return "Files changed: " + listed(names, limit: 40)
+    }
+
+    /// Both lines, as far as there is something to say.
+    static func notes(changed files: [FileChange], refused: [RefusedFile], workspace: URL?) -> String {
+        var lines: [String] = []
+        if let line = Self.changed(files, workspace: workspace) { lines.append(line) }
+        if !refused.isEmpty {
+            let names = refused.map { "\($0.path) (“\($0.holder)” had it)" }
+            lines.append("Not changed, because another agent had them at the time: \(listed(names, limit: 40)). See to those yourself.")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 /// How a subagent's run ended.
 public struct SubagentOutcome: Sendable {
     public var ok: Bool
@@ -458,9 +668,11 @@ public struct SubagentOutcome: Sendable {
     public var failovers: Int
     /// The files it changed, each once, in the order it first touched them — also when it failed half way.
     public var files: [FileChange]
+    /// The files it was refused because another agent had them, and didn't get to change later.
+    public var refused: [RefusedFile]
 
     public init(ok: Bool, report: String, agentType: String, server: String? = nil,
-                elapsed: TimeInterval = 0, failovers: Int = 0, files: [FileChange] = []) {
+                elapsed: TimeInterval = 0, failovers: Int = 0, files: [FileChange] = [], refused: [RefusedFile] = []) {
         self.ok = ok
         self.report = report
         self.agentType = agentType
@@ -468,6 +680,7 @@ public struct SubagentOutcome: Sendable {
         self.elapsed = elapsed
         self.failovers = failovers
         self.files = files
+        self.refused = refused
     }
 
     /// "(explore agent · on spark-2 · 34s)" — empty for a plain general agent on the only server.

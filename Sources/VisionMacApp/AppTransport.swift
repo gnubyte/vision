@@ -14,12 +14,23 @@ public final class AppTransport {
 
     public private(set) var sessions: [SessionVM] = []
     public var selectedID: String? {
-        // Moving to another chat writes what the one left behind still had waiting.
+        // Moving to another chat writes what the one left behind still had waiting, or lets it go when it was a new
+        // chat nobody used. Every way of leaving a chat comes through here.
         didSet {
-            if let oldValue, oldValue != selectedID { log.flush(oldValue) }
-            if oldValue != selectedID, selectedID != nil { onSelectionChanged?() }
+            guard oldValue != selectedID else { return }
+            if let oldValue, !letGoIfUnused(oldValue) { log.flush(oldValue) }
+            if selectedID != nil {
+                nothingOpenOnPurpose = false
+                onSelectionChanged?()
+            }
         }
     }
+    /// Nothing is selected because the user went from a new chat to a screen without one (see `leaveNothingOpen`), and
+    /// not because no chat was ever opened: the queue doesn't put its next task's chat there.
+    @ObservationIgnored var nothingOpenOnPurpose = false
+    /// A new chat nobody used goes when the user leaves it, and at the next launch (see AppTransport+NewChats). The app
+    /// turns this on; without it a chat stays until it is archived or deleted.
+    @ObservationIgnored var letsUnusedChatsGo = false
     /// Told when another chat is selected, however it was (the app moves to the mode whose screen draws it).
     @ObservationIgnored public var onSelectionChanged: (() -> Void)?
     public var banner: String? {
@@ -48,9 +59,12 @@ public final class AppTransport {
     @ObservationIgnored private var vaultGrants: [String: VaultGrants] = [:]
     /// Per chat: background subagents it launched.
     @ObservationIgnored private var backgroundPools: [String: BackgroundAgents] = [:]
-    /// The model servers subagents run on: the main route is the primary, the routes flagged "Use for
-    /// subagents" are workers. One per app, shared by every chat, so two chats can't both fill the same Spark.
+    /// The model servers subagents run on: the main route is the primary, the other routes that allow subagents
+    /// are workers. One per app, shared by every chat, so two chats can't both fill the same Spark.
     @ObservationIgnored let fleet = AgentFleet()
+    /// Which files agents are changing right now, and whose they are. One per app, like the fleet: two chats may
+    /// work in the same folder.
+    @ObservationIgnored let claims = WorkspaceClaims()
     /// Per chat: every subagent it started — waiting for a server, working, finished.
     @ObservationIgnored var rosters: [String: AgentRoster] = [:]
     /// Worker route → what the server said it serves, and when (a Spark may have swapped models since).
@@ -94,13 +108,15 @@ public final class AppTransport {
     @ObservationIgnored public let promptHistory: PromptHistoryStore
     /// Every file and picture a prompt carried, and every picture rolled off a request, kept by content.
     @ObservationIgnored public let attachments: AttachmentStore
+    /// The pictures and clips on the chats' own cards, and the clips recorded on the way there, by chat.
+    @ObservationIgnored let workFiles: WorkFiles
     /// The git-keep-in-sync layer for open projects (fakeable in tests).
     @ObservationIgnored var gitSync: GitSync?
     /// Workspace path → when its branch was last auto-synced (throttles the
     /// fetch to one per few minutes of work, not one per message).
     @ObservationIgnored private var lastGitSyncAt: [String: Date] = [:]
     /// Chats where the user (or a prompt) declined the automatic git sync.
-    @ObservationIgnored private var gitSyncDeclined: Set<String> = []
+    @ObservationIgnored var gitSyncDeclined: Set<String> = []
     /// Each chat's unfinished `/goal` progress on disk (see `GoalCheckpoint`).
     @ObservationIgnored let goalCheckpoints: GoalCheckpointStore
     /// The auto-merge running now: merges go one at a time, since worktree chats share their main checkout.
@@ -168,7 +184,12 @@ public final class AppTransport {
     @ObservationIgnored private var mobileProjectCache: [String: (at: Date, projects: [MobileProject])] = [:]
     @ObservationIgnored private var fileLedgers: [String: FileLedger] = [:]
     /// Messages sent into a running turn, per chat (see `steer`).
-    @ObservationIgnored private var steeringInboxes: [String: SteeringInbox] = [:]
+    @ObservationIgnored var steeringInboxes: [String: SteeringInbox] = [:]
+    /// Chats whose message is on its way back to the box, while the pictures it carried are being kept
+    /// (see `returnToBox`).
+    @ObservationIgnored var returningToBox: Set<String> = []
+    /// How many answers are on their way to a chat that aren't runs of its own (see `awaitAnswer`).
+    @ObservationIgnored var awaitedAnswers: [String: Int] = [:]
     /// Per chat, bumped each time the copy on disk of what waits in its turn is asked to change (see `keepWaitingSteers`).
     @ObservationIgnored private var steerSaves: [String: Int] = [:]
     /// When each kind of save failure was last put in the banner (see `reportSaveFailure`).
@@ -180,10 +201,18 @@ public final class AppTransport {
     @ObservationIgnored private var awakeActivity: NSObjectProtocol?
     @ObservationIgnored private var watchingAwake = false
     @ObservationIgnored private var keepAwakeCheck: Task<Void, Never>?
-    /// The runs taking a picture of a finished goal, by chat (see AppTransport+GoalScreenshot).
+    /// The runs taking a picture the user asked for, by chat (see AppTransport+GoalScreenshot).
     @ObservationIgnored var shotRuns: [String: ShotRun] = [:]
-    /// Finished goals with nothing to look at so far, by chat (see `reconsiderGoalScreenshot`).
+    /// Finished goals and turns with nothing to look at so far, by chat (see `reconsiderGoalScreenshot`).
     @ObservationIgnored var plainGoals: [String: FinishedGoal] = [:]
+    /// The turn or round going on in each chat that shows its work by itself (see AppTransport+WorkPictures).
+    @ObservationIgnored var watches: [String: WorkWatch] = [:]
+    /// How often in a row a chat's agent was asked to show its work and didn't, and what it could have used.
+    @ObservationIgnored var missedPictures: [String: (means: GoalScreenshot.Means, times: Int)] = [:]
+    /// Whether macOS lets Vision see the screen, without asking the user for it. (Tests say so themselves.)
+    @ObservationIgnored var mayRecordScreen: @MainActor () -> Bool = { CGPreflightScreenCaptureAccess() }
+    /// The same for pressing keys and clicking.
+    @ObservationIgnored var mayPressKeys: @MainActor () -> Bool = { CGPreflightPostEventAccess() }
     @ObservationIgnored var runTasks: [String: Task<Void, Never>] = [:] {
         // Every run ends by clearing its entry: whatever was waiting for that chat to be idle looks again.
         didSet { if !idleWaiters.isEmpty { wakeIdleWaiters() } }
@@ -224,7 +253,7 @@ public final class AppTransport {
         didSet { MachineGlowController.shared.setActive(machineInUse) }
     }
     /// Tools that touch the machine; a running one of these lights the glow.
-    private static let machineTools = ["screenshot", "list_windows", "screen_watch", "ui_tree",
+    private static let machineTools = ["screenshot", "list_windows", "screen_watch", "record_video", "ui_tree",
                                        "inspect_process", "view_image", "mouse", "keyboard", "focus_app"]
 
     // MARK: - Task queue
@@ -255,7 +284,7 @@ public final class AppTransport {
     /// Stop can never clobber the state of the run that replaced it.
     @ObservationIgnored private var queueGeneration = 0
     /// Sessions working a queue task right now; values are the task id.
-    @ObservationIgnored private var queueSessions: [String: String] = [:]
+    @ObservationIgnored var queueSessions: [String: String] = [:]
     /// After this many tasks in a row fail on errors (not on the model's own
     /// verdict), the queue pauses instead of burning through the rest.
     static let queueMaxErroredTasks = 3
@@ -286,6 +315,9 @@ public final class AppTransport {
         var backups: [ProviderProfile]
         /// The subagent servers and their privacy are in the prompt and the agent tools' descriptions.
         var servers: [SubagentServers.Entry]
+        /// How many subagents can be at work at once, as far as the prompt and the tools tell it apart: 0 (their tools
+        /// and what the prompt says of them are gone), 1 (one after the other) or 2 (more).
+        var subagentPlaces = 2
         /// Unattended work (a queue task, `/goal`): no backups or subagent servers that are interactive-only.
         var unattended: Bool
         /// Folders added to this chat are in the prompt and the permission boundary.
@@ -305,6 +337,10 @@ public final class AppTransport {
         var knowledge: [String] = []
         /// The most steps one run takes (nil: no cap), see `stepCap(for:)`.
         var stepCap: Int? = nil
+        /// What the prompt tells the agent to show its work with (nil: nothing), see `showingMeans(for:)`.
+        var shows: GoalScreenshot.Means? = nil
+        /// And whether it may play what it records, see `mayAct(_:)`.
+        var acts = false
     }
 
     /// Everything about skills one turn needs: what exists, what's on, and the prompt text.
@@ -322,8 +358,8 @@ public final class AppTransport {
     @ObservationIgnored public var onFilesChanged: (([FileChange]) -> Void)?
     /// True while the model server is switching models (Spark swapper).
     @ObservationIgnored var isServerSwitching: (() -> Bool)?
-    /// Handles `/swap [model]`.
-    @ObservationIgnored var onSwapCommand: ((String?, SessionVM) -> Void)?
+    /// Handles `/swap [model]`; the chat has its answer when this returns.
+    @ObservationIgnored var onSwapCommand: (@MainActor (String?, SessionVM) async -> Void)?
     /// The agent's `model_server` tool: whether any Spark Swapper box is connected, what a request would do (for
     /// the permission prompt), and carrying one out.
     @ObservationIgnored var modelServerConfigured: (() -> Bool)?
@@ -395,7 +431,10 @@ public final class AppTransport {
         self.log = log
         self.basePrompt = systemPrompt ?? Self.defaultSystemPrompt
         self.skillLocations = skillLocations
-        self.archive = ChatArchive(directory: skillLocations.appSupport.appendingPathComponent("archive", isDirectory: true))
+        let attachmentsFolder = skillLocations.appSupport.appendingPathComponent("attachments", isDirectory: true)
+        self.workFiles = WorkFiles(attachments: attachmentsFolder)
+        self.archive = ChatArchive(directory: skillLocations.appSupport.appendingPathComponent("archive", isDirectory: true),
+                                   workFiles: WorkFiles(attachments: attachmentsFolder))
         self.vault = vault ?? CredentialVault(directory: skillLocations.appSupport)
         self.queueFile = queueFile ?? Self.defaultQueueFile
         self.memory = memory ?? HarnessMemory(appSupport: skillLocations.appSupport)
@@ -403,8 +442,7 @@ public final class AppTransport {
         if LudworksBrowser.installedApp != nil { ludworksBrowser = LudworksBrowser() } else { ludworksBrowser = nil }
         self.promptHistory = PromptHistoryStore(
             fileURL: skillLocations.appSupport.appendingPathComponent("prompt-history.json"))
-        self.attachments = AttachmentStore(
-            root: skillLocations.appSupport.appendingPathComponent("attachments", isDirectory: true))
+        self.attachments = AttachmentStore(root: attachmentsFolder)
         self.draftsDirectory = skillLocations.appSupport.appendingPathComponent("drafts", isDirectory: true)
         self.goalCheckpoints = GoalCheckpointStore(
             directory: skillLocations.appSupport.appendingPathComponent("goals", isDirectory: true))
@@ -489,20 +527,15 @@ public final class AppTransport {
     tools, and reply in plain prose. Don't open with a plan, a step list or headings, and don't call \
     `todo_write` for them. Use `todo_write` only when the user asks for a plan, or the work is a long job of \
     many distinct steps that will take a while (a feature across many files, a migration, a long \
-    investigation), and then keep it short.
+    investigation). Then keep it short, and keep it up to date as you work: a plan that stands still tells \
+    the user nothing.
 
     Keep the user posted between tool calls with a short line of plain text now and then ("Found it — the \
     cache key ignores the locale. Fixing that now."), not a report. Batch the calls you can: read the files \
     you need together instead of one at a time. Keep the final reply short: what changed, what you checked, \
     what's left.
 
-    Parallel and background work: for a well-scoped side task, launch a subagent with `agent` — pick an \
-    `agent_type` (explore: read-only research; plan; review; worker: makes changes). To fan several \
-    independent tasks out at once use `delegate`; with several model servers configured they run on \
-    different machines. With run_in_background: true a subagent works while you continue (several can run \
-    at once); you're told when each finishes, and agent_status / agent_stop manage them. Long-running \
-    programs go in `process_start`. Follow-up work that can happen later, unattended, goes on the task \
-    queue with `queue_task`.
+    \(AppTransport.parallelWork)
 
     Rules that matter:
     - Never claim a command succeeded unless you ran it and saw the output.
@@ -642,6 +675,9 @@ public final class AppTransport {
                 try? FileManager.default.removeItem(at: own)
             }
         }
+        // What was typed in it goes with it. (A new chat's waits for the next one: that isn't kept with the chat.)
+        if boxesInUse[id] != nil { saveBox(for: id) }
+        dropBox(id)
         resolveAllGates(for: id, with: false)
         runTasks[id]?.cancel()
         runTasks[id] = nil
@@ -665,6 +701,8 @@ public final class AppTransport {
         sessions.removeAll { $0.id == id }
         // Its unfinished goal goes with it (a goal stopped by the cancel above sees the chat gone and doesn't re-save).
         goalCheckpoints.remove(id)
+        // So do the pictures and clips of its work.
+        Task.detached(priority: .utility) { [workFiles] in workFiles.remove(id) }
         // Tasks that used this chat start a fresh one next time.
         queue.detachSession(id)
         if selectedID == id {
@@ -676,6 +714,11 @@ public final class AppTransport {
                 noteOpened(next)
             }
         }
+    }
+
+    /// Take chats out of the list. (Whoever calls this has let go of what they held.)
+    func removeFromList(_ ids: Set<String>) {
+        sessions.removeAll { ids.contains($0.id) }
     }
 
     /// Let go of everything this class holds for a chat that has left the sidebar (deleted or archived): first stop
@@ -704,6 +747,8 @@ public final class AppTransport {
         steeringInboxes[id] = nil
         shotRuns[id] = nil
         plainGoals[id] = nil
+        watches[id] = nil
+        missedPictures[id] = nil
         steerSaves[id] = nil
         rosters[id] = nil
         agentQueuedCount[id] = nil
@@ -720,6 +765,9 @@ public final class AppTransport {
         agentSkillNudge.remove(id)
         guardianChatRoute[id] = nil
         heldMasks[id] = nil
+        returningToBox.remove(id)
+        awaitedAnswers[id] = nil
+        forgetBox(id)
         recentlyOpened.removeAll { $0 == id }
     }
 
@@ -942,7 +990,12 @@ public final class AppTransport {
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.flushQueue(wait: true) }
+            MainActor.assumeIsolated {
+                self?.flushQueue(wait: true)
+                // What was typed in the last moment, before its autosave.
+                self?.saveBoxes()
+                AppTransport.waitForDraftWrites()
+            }
         }
     }
 
@@ -1228,7 +1281,7 @@ public final class AppTransport {
     }
 
     /// The chat is still in the sidebar (not deleted or archived while something of it was finishing).
-    private func isLive(_ vm: SessionVM) -> Bool {
+    func isLive(_ vm: SessionVM) -> Bool {
         sessions.contains { $0 === vm }
     }
 
@@ -1278,7 +1331,8 @@ public final class AppTransport {
             follow = !(selected?.running ?? false) || selectedID == sessionID
         } else {
             follow = selectedID == nil
-                || (selectedID == queueFollowedSession && !(selected?.running ?? false))
+                ? !nothingOpenOnPurpose
+                : selectedID == queueFollowedSession && !(selected?.running ?? false)
         }
 
         queue.start(taskID, sessionID: sessionID)
@@ -1754,8 +1808,8 @@ public final class AppTransport {
         if turn, !automatic {
             // (Not for a chat deleted before its run got going: nothing is kept for one that is gone.)
             if isLive(vm) { askedRuns[vm.id] = vm.runGeneration }
-            // The chat is on to something else: an offer to picture the last goal's result has passed. (Not when the
-            // chat only carries on by itself: nobody has answered the offer then, and it is there again afterwards.)
+            // The chat is on to something else: an offer to picture the last result has passed. (Not when the chat only
+            // carries on by itself: nobody has answered the offer then, and it is there again afterwards.)
             vm.screenshotOffer = nil
         }
         dropStaleShotRun(vm)
@@ -2111,6 +2165,13 @@ public final class AppTransport {
             // (Opening a chat is not activity: it keeps its date, and its place in the list.)
             vm.rebuildFileEdits()
             showKeptAttachments(in: vm)
+            // The to-do list as it was left. It is still the latest turn's when nothing was asked after it.
+            if let place = replayed.lastIndex(where: { $0.todos != nil }), let items = replayed[place].todos {
+                let asked = replayed[place...].first { $0.message.map(Self.asksSomethingNew) ?? false }?.at
+                var worked = false
+                if let asked, let edit = vm.fileEdits.last { worked = edit.at >= asked }
+                vm.restorePlan(items, askedSince: asked != nil, workedSince: worked)
+            }
             if !added.isEmpty { vm.entries.append(contentsOf: added) }
         }
         // The shield's chips, kept aside when the timeline was let go.
@@ -2120,6 +2181,16 @@ public final class AppTransport {
         vm.loaded = true
     }
 
+    /// Whether a message starts new work: the user wrote it as a prompt of its own, and it doesn't only say to go on.
+    /// (A goal's rounds and what the chat sends itself after its background agents go on with what was asked before, and a
+    /// picture of the work changes nothing about it.)
+    nonisolated static func asksSomethingNew(_ body: MessageBody) -> Bool {
+        guard body.role == .user, body.steer == nil, !Compaction.isGoAhead(body.text),
+              !GoalScreenshot.isPrompt(body.text) else { return false }
+        let goesOn = ["↻ round ", "🤖 Background agents finished", "🎯 /goal (resuming)", "🚀 queue (resuming)"]
+        return !goesOn.contains { body.text.hasPrefix($0) }
+    }
+
     /// A stored timeline's rows as transcript entries.
     nonisolated static func replayEntries(_ rows: [LogItemRow]) -> [ChatEntry] {
         var entries: [ChatEntry] = []
@@ -2127,7 +2198,9 @@ public final class AppTransport {
         func message(_ role: MessageBody.Role, _ text: String, _ at: Date) {
             entries.append(ChatEntry(at: at, kind: .message(.init(role: role, text: text))))
         }
-        for row in rows {
+        // Every change to the to-do list is a row of its own; the card is the last one's.
+        let plan = rows.lastIndex { $0.kind == "todos" }
+        for (index, row) in rows.enumerated() {
             switch row.kind {
             // A message sent into a running turn is the user's own words, never the wrapper the model read it in.
             case "user":
@@ -2142,15 +2215,23 @@ public final class AppTransport {
             case "error": message(.error, row.text ?? "", row.at)
             case "tool":
                 entries.append(ChatEntry(id: "log-\(row.seq)", at: row.at, kind: .tool(
-                    .init(name: row.toolName ?? "tool", preview: row.argSummary ?? "", summary: row.text,
-                          output: row.output, isOk: !row.isError, edits: row.edits ?? []))))
+                    .logged(name: row.toolName, preview: row.argSummary, summary: row.text, output: row.output,
+                            isOk: !row.isError, edits: row.edits ?? []))))
             case "compaction":
                 let removed = Int(row.argSummary ?? "") ?? 0
                 entries.append(ChatEntry(at: row.at, kind: .compaction(
                     .init(removed: removed, summary: row.text ?? "", at: row.at))))
             case "shots":
-                if let shots = WorkShots(goal: row.text, stored: row.output) {
+                if let shots = WorkShots(goal: row.text, subject: row.argSummary, stored: row.output) {
                     entries.append(ChatEntry(at: row.at, kind: .shots(shots)))
+                }
+            case "todos":
+                if index == plan, let items = WorkPlan.read(row.output), !items.isEmpty {
+                    entries.append(ChatEntry(at: row.at, kind: .todos(items)))
+                }
+            case "ticks":
+                if let ticks = PlanTicks(stored: row.output) {
+                    entries.append(ChatEntry(at: row.at, kind: .ticks(ticks)))
                 }
             default: break
             }
@@ -2194,7 +2275,10 @@ public final class AppTransport {
             case .tool(let activity):
                 let head = "\(activity.name)(\(activity.preview))"
                 pendingTools.append("- \(head) → \(activity.summary ?? (activity.isOk == false ? "failed" : "ok"))")
-            case .todos, .shots:
+            case .todos(let items):
+                // The plan is ticked by its numbers, so a model that goes on with it needs to see them.
+                if !WorkPlan.isDone(items) { pendingTools.append("- the plan as it stands:\n" + WorkPlan.shown(items)) }
+            case .ticks, .shots:
                 continue
             case .compaction(let note):
                 // A compacted transcript starts from its summary: everything
@@ -2228,7 +2312,12 @@ public final class AppTransport {
         let policy = PermissionPolicy(preset: vm.preset, workspaceRoot: workspace, additionalRoots: extras)
         let model = (client as? any ProviderClient)?.profile.model ?? "model"
 
-        var prompt = Self.basePrompt(for: vm, workspace: workspace, coding: basePrompt, model: model,
+        // Nobody allows subagents, or only plans for interactive use do and this is unattended work: the chat isn't
+        // offered their tools and isn't told about them.
+        let subagentPlaces = fleet.places(unattended: unattended)
+        let takesSubagents = subagentPlaces > 0
+        let coding = takesSubagents ? basePrompt : Self.withoutSubagents(basePrompt)
+        var prompt = Self.basePrompt(for: vm, workspace: workspace, coding: coding, model: model,
                                      projectContext: extras == additionalRoots ? projectContext : nil,
                                      home: skillLocations.home, additionalRoots: extras)
         // The harness's own memory: durable facts about the user and their
@@ -2242,7 +2331,8 @@ public final class AppTransport {
         prompt += "\n\n" + Self.vaultPrompt(vault.all)
         // Which subagent servers may see sensitive data.
         let servers = subagentServerEntries
-        if let note = SubagentServers.note(servers) { prompt += "\n\n--- Subagent servers ---\n" + note }
+        if takesSubagents, let note = SubagentServers.note(servers) { prompt += "\n\n--- Subagent servers ---\n" + note }
+        if subagentPlaces == 1 { prompt += "\n\n" + Self.oneSubagentAtATime }
         if vm.preset == .plan {
             prompt += """
 
@@ -2255,7 +2345,12 @@ public final class AppTransport {
         // Keeping at a task until it is done, and how to use the screen: rules a frontier model follows anyway,
         // spelled out for smaller ones (see `WorkingRules`).
         prompt += "\n\n" + WorkingRules.persistence
+        if vm.preset != .plan { prompt += "\n\n" + WorkingRules.plan }
         if config.computerToolsEnabled { prompt += "\n\n" + WorkingRules.screen }
+        if let means = showingMeans(for: vm) {
+            let sees = visionOn(for: (client as? any ProviderClient)?.profile)
+            prompt += "\n\n" + WorkingRules.showing(means, acts: mayActUnasked(vm), sees: sees)
+        }
         // The user's own browser: how to drive it (see `BrowserRules`).
         if let browser = browserBlock() { prompt += "\n\n" + browser }
         // A phone app's project, or the Device pane open: the device tools, and how to test on a device.
@@ -2319,7 +2414,7 @@ public final class AppTransport {
         chatBoxes[sessionID] = chatBox
         extra.append(ListChatsTool(directory: { [chatBox] in chatBox.get() }))
         extra.append(ReadChatTool(directory: { [chatBox] in chatBox.get() }))
-        extra.append(contentsOf: ToolRegistry.backgroundAgentTools())
+        if takesSubagents { extra.append(contentsOf: ToolRegistry.backgroundAgentTools()) }
         if vm.preset != .plan {
             extra.append(QueueAddTool(add: { [weak self] title, details, front, start in
                 await self?.agentQueueTask(title: title, details: details, front: front, start: start,
@@ -2362,12 +2457,18 @@ public final class AppTransport {
         if devices != nil {
             extra.append(contentsOf: ToolRegistry.deviceTools(hub: deviceHub, grants: deviceGrants(for: sessionID)))
         }
+        // Clips, of whichever of the two this chat has.
+        if config.computerToolsEnabled || devices != nil {
+            extra.append(RecordVideoTool(screen: config.computerToolsEnabled, hub: devices == nil ? nil : deviceHub,
+                                         grants: devices == nil ? nil : deviceGrants(for: sessionID)))
+        }
         // The user's own ElevenLabs and Meshy accounts: a tool each while its key is saved. The key is read from the
         // Keychain when a call runs and never enters the prompt.
         extra.append(contentsOf: ToolRegistry.integrationTools(keys: config.integrationKeys,
                                                                speechDefaults: { ReadAloudSettings.speechDefaults },
                                                                only: integrations))
-        let registry = builtins.adding(extra)
+        let everything = builtins.adding(extra)
+        let registry = takesSubagents ? everything : everything.removing(Self.subagentTools)
 
         var engineConfig = EngineConfig(maxIterations: stepCap(for: vm),
                                         model: model,
@@ -2386,6 +2487,7 @@ public final class AppTransport {
         let routeProfile = (client as? any ProviderClient)?.profile
         engineConfig.imageBudget = ImageBudget.forRoute(maxImages: imageLimit(for: routeProfile), contextWindow: window)
         engineConfig.attachmentStore = attachments
+        engineConfig.clipStore = workFiles.takes(of: sessionID)
         engineConfig.nativeFileAttachments = routeProfile.map { $0.kind == .openAI || $0.kind == .bedrock } ?? false
         if let routeID = routeProfile?.routeID {
             engineConfig.onImageLimit = { [weak self] limit in
@@ -2421,7 +2523,8 @@ public final class AppTransport {
             roster: roster(for: sessionID),
             agentTypes: agentCatalog(for: vm),
             fileLedger: fileLedger(for: sessionID),
-            steering: steeringInbox(for: sessionID)
+            steering: steeringInbox(for: sessionID),
+            claims: claims
         )
         engines[sessionID] = engine
         return engine
@@ -2585,7 +2688,7 @@ public final class AppTransport {
         let running = TranscriptLayout.runningToolEntry(in: entries).flatMap { entry in
             entry.tool.map { (line: "\(Theme.toolLabel($0.name)) \($0.preview)", seconds: Int(Date().timeIntervalSince(entry.at))) }
         }
-        let todos = vm.todos.map { item -> String in
+        let todos = currentPlan(vm).map { item -> String in
             let mark = switch item.status {
             case .completed: "[done]"
             case .inProgress: "[doing]"
@@ -2607,6 +2710,7 @@ public final class AppTransport {
         vm.endStreaming()
         // Read, so in the timeline on disk below: the copy kept for a quit keeps only what is still waiting.
         keepWaitingSteers(sessionID)
+        goalCheckpointGoesOn(vm)
         guard let text = vm.markSteersRead(ids: messages.map(\.id)) else { return }
         log.recordItem(sessionID, kind: "user", text: text, toolName: nil, argSummary: nil, output: nil, isError: false,
                        steered: true)
@@ -2722,7 +2826,8 @@ public final class AppTransport {
 
     private func backgroundPool(for sessionID: String) -> BackgroundAgents {
         if let existing = backgroundPools[sessionID] { return existing }
-        let pool = BackgroundAgents()
+        // As many at once as the providers that take subagents can work on (within reason), as they are set at the time.
+        let pool = BackgroundAgents(limit: { [fleet] in BackgroundAgents.limit(capacity: fleet.capacity) })
         pool.onChange = { [weak self] job in
             Task { @MainActor [weak self] in self?.backgroundJobChanged(job, sessionID: sessionID) }
         }
@@ -3065,9 +3170,9 @@ public final class AppTransport {
             vm.note("Your first message is still waiting above the box: send it in your checkout, try the worktree again, or edit it.")
             return false
         }
-        // The screenshot's own prompt sent again (Try Again after an error, or recalled): take it, rather than send
-        // the bare words.
-        if text == GoalScreenshot.prompt, attachments.isEmpty, folders.isEmpty, vm.screenshotOffer != nil {
+        // The picture's own prompt sent again (Try Again after an error, or recalled): take it, rather than send the
+        // bare words.
+        if GoalScreenshot.isPrompt(text), attachments.isEmpty, folders.isEmpty, vm.screenshotOffer != nil {
             return takeGoalScreenshot(vm)
         }
         autoContinuations[sessionID] = 0
@@ -3153,7 +3258,12 @@ public final class AppTransport {
 
         case .swap(let arg):
             if let onSwapCommand {
-                onSwapCommand(arg, vm)
+                // It asks the servers before it answers, and one that is off takes seconds.
+                awaitAnswer(in: vm)
+                Task {
+                    await onSwapCommand(arg, vm)
+                    answerCame(in: vm)
+                }
             } else {
                 vm.note("Model switching isn't available.", role: .error)
             }
@@ -3412,6 +3522,9 @@ public final class AppTransport {
         return await Task.detached(priority: .userInitiated) { items.map { store.reference($0) } }.value
     }
 
+    /// The to-do list, when it is this turn's and not one left over from an earlier request.
+    private func currentPlan(_ vm: SessionVM) -> [TodoItem] { vm.planIsCurrent ? vm.todos : [] }
+
     /// The plan settled: first todo list of the turn, or the first paragraph
     /// when the answer has none. Estimates from scope-so-far + history, moves
     /// to execution with the green working badge.
@@ -3419,9 +3532,10 @@ public final class AppTransport {
         guard var state = vm.turnPhase, state.phase == .planning else { return }
         // What settles a plan, in order of preference: the todo list the
         // model wrote, its proposed plan, or the first paragraph it streamed.
+        let steps = currentPlan(vm)
         let plan: String?
-        if !vm.todos.isEmpty {
-            plan = vm.todos.map { "• \($0.content)" }.joined(separator: "\n")
+        if !steps.isEmpty {
+            plan = steps.map { "• \($0.content)" }.joined(separator: "\n")
         } else if let proposed = vm.proposedPlan {
             plan = proposed
         } else {
@@ -3435,7 +3549,7 @@ public final class AppTransport {
             let first = vm.entries.reversed().compactMap { $0.message }.first { $0.role == .assistant }
             draftText = first.map { String($0.text.split(separator: "\n", omittingEmptySubsequences: true).first ?? "") } ?? ""
         }
-        phaseRunner.planSettled(&state, plan: draftText, stepsPlanned: max(vm.todos.count, 1))
+        phaseRunner.planSettled(&state, plan: draftText, stepsPlanned: max(steps.count, 1))
         vm.turnPhase = state
         if vm.turnPlanned, let eta = state.etaSeconds {
             vm.activity = "Planning done — estimated \(TurnPhaseState.phrase(eta)). Executing…"
@@ -3444,7 +3558,7 @@ public final class AppTransport {
 
     /// The answer's first paragraph settled the plan (no todo list this turn).
     private func phasesPlanFromProse(_ vm: SessionVM) {
-        guard vm.turnPhase?.phase == .planning, vm.todos.isEmpty else { return }
+        guard vm.turnPhase?.phase == .planning, currentPlan(vm).isEmpty else { return }
         phasesPlanSettled(vm)
     }
 
@@ -3500,12 +3614,32 @@ public final class AppTransport {
         }
         // Passed: evidence from the turn's own work.
         gatherEvidence(vm, into: &state, reply: reply)
-        let stepSummary = vm.todos.isEmpty
-            ? "Validated: the reply matches what was asked."
-            : "Validated against the plan: \(vm.todos.filter { $0.status == .completed }.count) of \(vm.todos.count) steps done."
-        state.beginResults(summary: stepSummary)
+        let steps = currentPlan(vm)
+        let outcome = notePlan(steps, of: vm, in: &state)
+        if steps.isEmpty {
+            state.beginResults(summary: "Validated: the reply matches what was asked.")
+        } else if WorkPlan.isDone(steps) {
+            state.beginResults(summary: "Validated against the plan: \(outcome).")
+        } else {
+            state.beginResults(summary: outcome + ".")
+        }
         vm.turnPhase = state
         phasesFinish(vm, completed: true)
+    }
+
+    /// How the turn leaves its plan, in a few words. When it ended with steps open, the results say how many, and which.
+    /// (Not while its background agents work: the steps are in their hands, and the plan goes on.)
+    private func notePlan(_ steps: [TodoItem], of vm: SessionVM, in state: inout TurnPhaseState) -> String {
+        let left = WorkPlan.open(steps)
+        let agentsWork = !vm.runningBackgroundJobs.isEmpty
+        state.stepsOpen = left.isEmpty || agentsWork ? nil : left.count
+        guard !left.isEmpty else { return WorkPlan.headline(steps, live: false) }
+        if agentsWork {
+            return WorkPlan.headline(steps, live: true) + " when the turn ended, with background agents still working"
+        }
+        state.addEvidence(.init(kind: .note, title: "Open in the plan",
+                                detail: left.map { "\($0.number). \($0.step.content)" }.joined(separator: "\n")))
+        return WorkPlan.headline(steps, live: false)
     }
 
     /// What the turn's own timeline can already prove, so validation has
@@ -3515,6 +3649,11 @@ public final class AppTransport {
         // Screenshots the turn took are the best evidence there is.
         for entry in vm.entries.reversed().prefix(80) {
             guard let tool = entry.tool, tool.isFinished, tool.isOk == true else { continue }
+            if !tool.clips.isEmpty {
+                state.addEvidence(.init(kind: .screenshot, title: "Video of the result",
+                                        detail: "recorded in this turn — see the video card above"))
+                break
+            }
             if tool.name == "screenshot", !tool.images.isEmpty {
                 state.addEvidence(.init(kind: .screenshot, title: "Screenshot of the result",
                                         detail: "captured during validation — see the screenshot card above"))
@@ -3543,7 +3682,9 @@ public final class AppTransport {
         }
         if completed {
             gatherEvidence(vm, into: &state, reply: "")
-            state.beginResults(summary: reason)
+            let steps = currentPlan(vm)
+            let outcome = notePlan(steps, of: vm, in: &state)
+            state.beginResults(summary: steps.isEmpty || WorkPlan.isDone(steps) ? reason : "\(reason) \(outcome).")
         } else {
             state.addStep(reason)
         }
@@ -3649,6 +3790,12 @@ public final class AppTransport {
         let began = Date()
         let editsBefore = vm.fileEdits.count
         let planDoneBefore = Self.stepListDone(vm.todos)
+        // What it has to do with the plan the last turn worked on. Anything else the user asks is new work, and a list left
+        // over from before is none of its business (unless the agent takes it up again).
+        let takesPicture = shotRuns[sessionID] != nil
+        let planWasCurrent = vm.planIsCurrent
+        let plan = planPart(vm, text: text, isGoal: goal != nil, resumingGoal: resumingGoal, automatic: automatic)
+        vm.beginPlan(plan)
         // While it runs, what the user sends goes into this turn (see `steer`).
         vm.acceptsSteering = true
         // How the turn ended, for what was sent into it and never read: a turn that ended by itself sends it next.
@@ -3676,6 +3823,8 @@ public final class AppTransport {
         defer {
             // Force Stop already let this run go and reset the chat, which may be working on something new by now.
             if isCurrentRun(vm, generation) {
+                settlePlan(vm, since: began, finished: endedByItself && !pausedTurns.contains(sessionID),
+                           tookPicture: takesPicture, wasCurrent: planWasCurrent)
                 endRun(vm)
                 log.touch(sessionID)
                 vm.updatedAt = .now
@@ -3710,11 +3859,18 @@ public final class AppTransport {
                 }
             } else {
                 let result = try await turn(vm, generation: generation, modelText: modelText ?? text, displayText: text,
-                                            attachments: attachments, kept: kept)
+                                            attachments: attachments, kept: kept, plan: plan)
                 cutShort = Self.cutShort(result)
+                // (A goal does this where it finishes, and the run that takes the picture has its own end.)
+                if cutShort == nil, !automatic, !takesPicture {
+                    offerGoalScreenshot(vm, goal: text, since: vm.workBegan ?? began, generation: generation, isGoal: false)
+                }
             }
+            // Stopped after its closing reply, while it only settled its plan or took a picture: the turn is as finished as
+            // it was, but Stop still means that nothing more happens by itself.
+            if Task.isCancelled { endedByItself = false }
             // How to go on is the user's to say: background agents finishing don't start the chat again.
-            if cutShort != nil, isLive(vm) { pausedTurns.insert(sessionID) }
+            if cutShort != nil || Task.isCancelled, isLive(vm) { pausedTurns.insert(sessionID) }
             // The engine run ended: validate what happened. Only a turn that
             // got as far as executing validates; a stopped one is closed out.
             if let cutShort {
@@ -3733,8 +3889,12 @@ public final class AppTransport {
             }
             // Only work that finished merges by itself: a goal the model declared complete, or a turn that passed
             // validation (a resumed goal may carry an earlier turn's phase card, so its verdict is the goal's own).
+            // (And not after a Stop, also when only the picture was missing. Taking that picture later doesn't make up for the
+            // Stop, nor for a check that failed.)
             let finished = cutShort == nil
-            if finished, goal != nil || vm.turnPhase?.lastValidationFailure == nil { autoMergeAfterTurn(vm) }
+            if finished, !takesPicture, !Task.isCancelled, goal != nil || vm.turnPhase?.lastValidationFailure == nil {
+                autoMergeAfterTurn(vm)
+            }
             // The chat's name may want to follow what the turn did.
             chatTurnFinished(vm, editsBefore: editsBefore, goal: goal, goalCompleted: goal != nil && finished,
                              planCompleted: !planDoneBefore && Self.stepListDone(vm.todos))
@@ -3767,6 +3927,28 @@ public final class AppTransport {
             noteUnseenError(vm)
             banner = message
             awsSignInProfile = Self.expiredAWSProfile(for: error, route: config.activeProvider)
+        }
+    }
+
+    /// What a turn with `text` has to do with the chat's plan.
+    private func planPart(_ vm: SessionVM, text: String, isGoal: Bool, resumingGoal: Bool,
+                          automatic: Bool) -> SessionVM.PlanPart {
+        if automatic {
+            // (Its background agents finished. They may have been the user's side question: a plan nobody has said yes to
+            // yet isn't begun because of them.)
+            return vm.planMayBeMeant ? .carriesOn : .takesUp
+        }
+        if resumingGoal { return .carriesOn }
+        return !isGoal && Compaction.isGoAhead(text) ? .takesUp : .setsAside
+    }
+
+    /// The turn is over: what it leaves of a plan it wasn't about. A picture changes nothing about it, and neither does a
+    /// question in between; other work does.
+    private func settlePlan(_ vm: SessionVM, since began: Date, finished: Bool, tookPicture: Bool, wasCurrent: Bool) {
+        if tookPicture {
+            if wasCurrent { vm.beginPlan(.takesUp) }
+        } else if let edit = vm.fileEdits.last, edit.at >= began {
+            vm.workedBesidePlan(finished: finished)
         }
     }
 
@@ -3912,7 +4094,8 @@ public final class AppTransport {
 
             do {
                 let result = try await turn(vm, generation: generation, modelText: modelText, displayText: displayText,
-                                            attachments: round == 1 ? attachments : [], circles: circles)
+                                            attachments: round == 1 ? attachments : [], circles: circles,
+                                            plan: kickedOff || resuming ? .carriesOn : .setsAside)
                 report(round, result.usage)
                 if checkpoint != nil { goalCheckpointRound(vm, &checkpoint!, round: round, reply: result.lastReplyText) }
                 kickedOff = true
@@ -4233,6 +4416,9 @@ public final class AppTransport {
         Self.draftIO.async { try? FileManager.default.removeItem(at: url) }
     }
 
+    /// What a chat says whose first message never went out.
+    static let waitingSendNotice = "Not sent: the app quit while the worktree for your message was being made. It is back in the box."
+
     /// At launch: first messages that were still waiting on their worktree when the app quit go back into their chats'
     /// boxes, ahead of anything the draft held.
     private func restoreWaitingSends() {
@@ -4240,10 +4426,13 @@ public final class AppTransport {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: draftsDirectory.path) else { return }
         for name in names where name.hasSuffix(suffix) {
             let id = String(name.dropLast(suffix.count))
-            if sessions.contains(where: { $0.id == id }),
+            if let vm = sessions.first(where: { $0.id == id }),
                let text = try? String(contentsOf: waitingSendURL(id), encoding: .utf8), !text.isEmpty {
                 let draft = savedDraft(id)
                 saveDraft(id, draft.isEmpty ? text : text + "\n\n" + draft)
+                // Said in the chat, which is then a used one: it stays, with its message, rather than going as an
+                // empty chat does.
+                recordNote(Self.waitingSendNotice, in: vm)
             }
             forgetWaitingSend(id)
         }
@@ -4296,7 +4485,10 @@ public final class AppTransport {
         // ahead of the move (`ConversationLog.releaseForArchive`).
         guard let vm = sessions.first(where: { $0.id == id }), !vm.running else { return }
         let wasAgent = vm.isAgent
-        // (Its pinned skills stay with its id: a chat brought back from the archive has them again.)
+        // (What was typed in it and its pinned skills stay with its id: a chat brought back from the archive has them
+        // again.)
+        boxReturned(vm)
+        if boxesInUse[id] != nil { saveBox(for: id) } else { writeBox(id) }
         forgetSessionState(id)
         queue.detachSession(id)
         archive.archive(id, from: log, reason: reason)
@@ -4366,10 +4558,11 @@ public final class AppTransport {
         }
     }
 
-    /// `circles` is what an earlier part of the same work had already repeated (a goal's last round).
+    /// `circles` is what an earlier part of the same work had already repeated (a goal's last round). `plan`: what the turn
+    /// has to do with the chat's to-do list.
     private func turn(_ vm: SessionVM, generation: Int, modelText: String, displayText: String,
                       attachments: [MessageAttachment], kept: [AttachmentReference]? = nil,
-                      circles: CircleWatch? = nil) async throws -> RunResult {
+                      circles: CircleWatch? = nil, plan: SessionVM.PlanPart) async throws -> RunResult {
         let sessionID = vm.id
         // `generation` is the token of the run this turn belongs to. Force Stop lets a stuck run go: what the turn
         // brings back after that (its engine, its transcript, its events) is dropped instead of landing in whatever
@@ -4380,6 +4573,7 @@ public final class AppTransport {
         // later log resync can't overwrite what's on disk. (A long one is read
         // off the main thread: the other chats keep streaming meanwhile.)
         await hydrateAwaited(vm)
+        vm.beginPlan(plan)   // (again: a timeline just read brought the plan back with it)
         // While the run goes, the log gathers this chat's changes for longer when its file is big; its end writes them.
         log.beginTurn(sessionID)
         defer { log.endTurn(sessionID) }
@@ -4440,14 +4634,15 @@ public final class AppTransport {
                             skills: skillState.signature, computerTools: config.computerToolsEnabled,
                             browser: config.browserToolsEnabled && ludworksBrowser != nil,
                             vision: visionOn(for: profile), vault: vault.revision, agents: prepared.agentsStamp,
-                            backups: backups, servers: subagentServerEntries, unattended: unattended,
+                            backups: backups, servers: subagentServerEntries,
+                            subagentPlaces: min(2, fleet.places(unattended: unattended)), unattended: unattended,
                             folders: vm.additionalFolders, agentMode: vm.isAgent,
                             agentSkills: config.agentSavesSkills, imageLimit: imageLimit(for: profile),
                             devices: deviceBlock(for: vm), integrations: config.configuredIntegrations,
                             waitsOutUsageLimits: config.waitOutUsageLimits,
                             periscope: PeriscopeEngine.discover() != nil,
                             knowledge: config.knowledgeRoots.map(\.path) + [config.knowledgeDefaultPack],
-                            stepCap: stepCap(for: vm))
+                            stepCap: stepCap(for: vm), shows: showingMeans(for: vm), acts: mayActUnasked(vm))
         if let previous = engineKeys[sessionID], previous.profile.model != profile.model {
             vm.note("The server is now serving `\(profile.model)` (was `\(previous.profile.model)`) — switched to it, \(window.formatted())-token window.")
         }
@@ -4472,11 +4667,28 @@ public final class AppTransport {
         let sink = self
         let events = EventCoalescer<EngineEvent>()
         let progress = RunProgress()
+        // How the work looks when this is done (see AppTransport+WorkPictures). From here on, so that what the sync above
+        // brought in isn't taken for the agent's. (A chat that carries on by itself has what came before to show as well: its
+        // background agents did their work then, and nobody has seen it. Not when the user has said Not Now to that.)
+        let unseen = autoTurns.contains(sessionID) ? vm.screenshotOffer?.goal ?? plainGoals[sessionID]?.goal : nil
+        let before = unseen == nil ? nil : vm.workBegan
+        vm.workBegan = before ?? Date()
+        let watch = watchWork(vm, generation: generation, request: vm.goal?.text ?? unseen ?? displayText, since: before)
+        defer { stopWatching(vm, watch) }
+        var toShow: ShowWork.Check?
+        if let watch {
+            toShow = ShowWork.Check {
+                await sink.workOwed(watch, events: events, sessionID: sessionID, generation: generation)
+            }
+        }
         let result: RunResult
         do {
             let nudged = guardianContext(for: vm) + knowledgeContext(for: vm, text: modelText) + modelText + agentNudge(for: vm)
             result = try await engine.run(messages: input, userText: nudged,
-                                          userAttachments: attachments, circles: circles, progress: progress) { event in
+                                          userAttachments: attachments, circles: circles,
+                                          plan: vm.todos, carriesOnPlan: vm.planIsCurrent,
+                                          mayCarryOnPlan: vm.planMayBeMeant && shotRuns[sessionID] == nil,
+                                          progress: progress, toShow: toShow) { event in
                 guard let delay = events.push(event) else { return }
                 Task { @MainActor in
                     if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
@@ -4570,7 +4782,21 @@ public final class AppTransport {
                 .filter { $0.tool != nil }.count
             if toolsThisTurn >= 6 { agentSkillNudge.insert(sessionID) }
         }
+        if let watch {
+            await showWork(vm, watch)
+            guard isCurrentRun(vm, generation) else { throw CancellationError() }
+        }
         return result
+    }
+
+    /// A run is about to end: what it is still to show of its work, by all it has done up to its closing reply.
+    private func workOwed(_ watch: WorkWatch, events: EventCoalescer<EngineEvent>, sessionID: String,
+                          generation: Int) async -> ShowWork? {
+        deliver(events, sessionID: sessionID, generation: generation)
+        guard let vm = sessions.first(where: { $0.id == sessionID }), isCurrentRun(vm, generation) else { return nil }
+        guard let work = await workToShow(vm, watch) else { return nil }
+        if isCurrentRun(vm, generation) { goalCheckpointVerdict(vm) }
+        return work
     }
 
     /// What a turn reads from disk before it starts, read together on a background thread: every skill file the
@@ -4719,16 +4945,21 @@ public final class AppTransport {
                            output: output, isError: !ok, edits: edits)
 
         case .toolImages(let id, let images):
-            // A picture of a finished goal is kept as it was captured, not as the small copy the tool card shows.
+            // A picture of the work is made from what was captured, not from the small copy the tool card shows.
             collectShots(vm, toolID: id, images: images)
             // The small copies are made off the main thread: decoding and re-encoding a Retina screenshot takes tens
             // of milliseconds, which every chat on screen would feel each time a background agent took one.
             Task { [weak vm] in
                 let small = await Task.detached(priority: .utility) {
-                    images.compactMap { ImageThumbnails.make(from: $0.data) ?? $0.data }
+                    images.compactMap { ImageThumbnails.card(from: $0.data) }
                 }.value
                 vm?.attachImages(id: id, small)
             }
+
+        case .toolClips(let id, let clips):
+            collectClips(vm, toolID: id, clips: clips)
+            vm.attachClips(id: id, clips.map(\.file))
+            Task.detached(priority: .utility) { [workFiles] in workFiles.trimTakes() }
 
         case .filesChanged(let changes):
             vm.recordFileChanges(changes)
@@ -4748,7 +4979,13 @@ public final class AppTransport {
             }
 
         case .todos(let todos):
-            vm.setTodos(todos)
+            // Kept as it is now, for when the chat is opened again; the steps it ticks off have a line of their own.
+            if let ticks = vm.setTodos(todos) {
+                log.recordItem(sessionID, kind: "ticks", text: "✓ \(ticks.line)", toolName: nil, argSummary: nil,
+                               output: ticks.stored, isError: false)
+            }
+            log.recordItem(sessionID, kind: "todos", text: nil, toolName: nil, argSummary: nil,
+                           output: WorkPlan.stored(todos), isError: false)
             // One item is a note, not a plan.
             if todos.count > 1 { markPlanned(vm) }
             if !todos.isEmpty { planAppeared(in: vm) }
@@ -5105,7 +5342,8 @@ public final class AppTransport {
     // MARK: - Drafts
 
     /// Persist an unsent prompt so a restart (or an accidental window close)
-    /// never loses typing. Called debounced from the composer.
+    /// never loses typing. `sessionID` is a chat's id, or the key new chats share (see PromptBox.swift, which the
+    /// composer goes through).
     ///
     /// The file is written on a queue of its own (in order), not on the main thread: sending a message clears the
     /// draft, and that write was part of the send. Until a write lands, `savedDraft` answers from memory.
@@ -5132,8 +5370,12 @@ public final class AppTransport {
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.draftsInFlight[sessionID]?.generation == generation { self.draftsInFlight[sessionID] = nil }
-                if let failure { self.reportSaveFailure("your unsent draft", failure) }
+                // (What couldn't be written stays here: it is the only copy.)
+                if let failure {
+                    self.reportSaveFailure("your unsent draft", failure)
+                } else if self.draftsInFlight[sessionID]?.generation == generation {
+                    self.draftsInFlight[sessionID] = nil
+                }
             }
         }
     }
@@ -5143,6 +5385,22 @@ public final class AppTransport {
         let url = draftsDirectory.appendingPathComponent("\(sessionID).txt")
         return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
     }
+
+    /// When what is kept under `key` was last changed (long ago when nothing is).
+    func unsentDate(_ key: String) -> Date {
+        if heldBoxes[key]?.unsaved == true || draftsInFlight[key] != nil { return .now }
+        let file = draftsDirectory.appendingPathComponent("\(key).txt").path
+        return (try? FileManager.default.attributesOfItem(atPath: file))?[.modificationDate] as? Date ?? .distantPast
+    }
+
+    /// The prompt boxes in memory, by where they are kept: a chat's id, or the key the new chats of one mode and
+    /// project share (see PromptBox.swift).
+    @ObservationIgnored var heldBoxes: [String: HeldBox] = [:]
+    /// Which of them each chat uses, from when its composer first opened.
+    @ObservationIgnored var boxesInUse: [String: String] = [:]
+    /// How many composers show each chat: one for the selected chat, for a moment still the one before it, and for a
+    /// moment two for the same chat (code mode changing its layout).
+    @ObservationIgnored var composers: [String: Int] = [:]
 
     /// Drafts handed to the writer and not yet on disk, by chat.
     @ObservationIgnored private var draftsInFlight: [String: (text: String, generation: UInt64)] = [:]
@@ -5760,6 +6018,12 @@ public final class AppTransport {
         return p
     }
 
+    /// The models a route's server listed when it was last asked (empty: not asked, or it didn't say).
+    func servedModels(of route: ProviderProfile) -> [String] {
+        _ = routeRevision
+        return routeInfo[route.routeID]?.servedModels ?? []
+    }
+
     /// Ask the server what it serves and how big its window is, then return the
     /// profile to use. Cached for a few seconds so `/goal` rounds don't re-ask;
     /// a failed probe keeps whatever we knew.
@@ -6075,14 +6339,16 @@ public final class AppTransport {
             }
         case .tool(let a):
             return ("tool", a.summary, a.name, a.preview, a.output, a.isOk == false)
-        case .todos:
-            return ("todos", nil, nil, nil, nil, false)
+        case .todos(let items):
+            return ("todos", nil, nil, nil, WorkPlan.stored(items), false)
+        case .ticks(let ticks):
+            return ("ticks", "✓ \(ticks.line)", nil, nil, ticks.stored, false)
         case .compaction(let note):
             // The removed count rides in argSummary so a reloaded divider still
             // says how much was folded away.
             return ("compaction", note.summary, "compaction", String(note.removed), nil, false)
         case .shots(let shots):
-            return ("shots", shots.goal, nil, nil, shots.stored, false)
+            return ("shots", shots.goal, nil, shots.subject, shots.stored, false)
         }
     }
 

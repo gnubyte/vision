@@ -3,8 +3,9 @@ import VisionHarnessCore
 
 /// Settings › AI Models: the roster. Every route — your own boxes, subscription plans, Amazon Bedrock, any
 /// OpenAI-compatible server — with a switch to turn it on or off, its role (the *primary* you talk to, which hands
-/// out side tasks; *subagent* servers that take them in parallel; *backups* that take over when the primary stops
-/// answering) and whether it is *private* (may see sensitive data) or gets sensitive details masked.
+/// out side tasks; the models that allow *subagents*, which take them in parallel, the primary's own provider among
+/// them; *backups* that take over when the primary stops answering) and whether it is *private* (may see sensitive
+/// data) or gets sensitive details masked.
 struct ProviderSettings: View {
     @Environment(AppModel.self) private var model
     @State private var editing: ProviderProfile?
@@ -221,7 +222,7 @@ struct ProviderRoutesList: View {
                     }
                 }
             }
-            Text("Primary answers you. Subagents take side tasks in parallel. Backups take over if the primary stops answering. Private models may see sensitive data; the others get it masked.")
+            Text("Primary answers you. Subagents take side tasks in parallel, on every model you tick, the primary too. Backups take over if the primary stops answering. Private models may see sensitive data; the others get it masked.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             // The masking settings, folded away under the roster until wanted.
@@ -258,48 +259,46 @@ struct ProviderRoutesList: View {
 
 // MARK: - The fleet at a glance
 
-/// Who leads and who helps, drawn as a line of chips, with the one switch that applies to the whole
-/// fleet. Hidden with a single route (there is nothing to arrange).
+/// Where subagents run and how many at once, with a single model too: next to the chat on the primary's provider,
+/// on other models (drawn as a line of chips), or nowhere, with a button to allow them. Below it the one choice that
+/// applies to them all, and who takes over when the primary stops answering.
 struct FleetCard: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         let config = model.config
-        if let main = config.mainRoute, config.providers.count > 1 {
-            let workers = model.transport.workerRoutes
+        if let main = config.mainRoute, let summary = config.subagentSummary {
+            let workers = config.workerRoutes
             let backups = config.backupRoutes
             VStack(alignment: .leading, spacing: 10) {
-                if workers.isEmpty {
-                    Label("Several models? Put them all to work", systemImage: "point.3.connected.trianglepath.dotted")
-                        .font(.callout.weight(.semibold))
-                    Text("\(AppTransport.routeLabel(main)) is the primary. Tick “Subagent” for another model — a second DGX Spark, or Amazon Bedrock — and the primary hands side tasks to it, so they run in parallel instead of queueing.")
+                Label(summary.headline, systemImage: "point.3.connected.trianglepath.dotted")
+                    .font(.callout.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                if let detail = summary.detail {
+                    Text(detail)
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Label("\(AppTransport.routeLabel(main)) leads · subagents run on \(workers.count == 1 ? "1 other model" : "\(workers.count) other models")",
-                          systemImage: "point.3.connected.trianglepath.dotted")
-                        .font(.callout.weight(.semibold))
-                    // Scrolls sideways rather than squeezing the chips when there are many workers.
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(alignment: .center, spacing: 8) {
-                            chip(AppTransport.routeLabel(main), systemImage: "crown.fill", filled: true)
-                            Image(systemName: "arrow.right").foregroundStyle(.secondary)
-                            ForEach(workers, id: \.routeID) { worker in
-                                chip("\(AppTransport.routeLabel(worker)) ×\(worker.subagentParallel ?? 2)",
-                                     systemImage: "gearshape.2", filled: false)
-                                    .help("\(AppTransport.routeLabel(worker)): \(worker.subagentParallel ?? 2) subagents at a time")
-                            }
-                        }
+                }
+                if let offer = summary.offer {
+                    Button("Allow on \(AppTransport.routeLabel(offer))") { config.setSubagentWorker(offer.routeID, true) }
+                        .controlSize(.small)
+                        .help("Let subagents run on the primary's own provider, next to the chat")
+                }
+                if !workers.isEmpty {
+                    chips(main: main, workers: workers)
+                    // Only a choice when the primary allows subagents too.
+                    if config.allowsSubagents(main) {
+                        Toggle("When those are all busy, let subagents use the primary too",
+                               isOn: Binding(get: { config.subagentsUsePrimary },
+                                             set: { config.subagentsUsePrimary = $0 }))
+                            .toggleStyle(.checkbox)
+                            .font(.caption)
                     }
-                    Toggle("When those are all busy, let subagents use the primary too",
-                           isOn: Binding(get: { config.subagentsUsePrimary },
-                                         set: { config.subagentsUsePrimary = $0 }))
-                        .toggleStyle(.checkbox)
-                        .font(.caption)
-                    if workers.contains(where: { $0.kind == .bedrock }) {
-                        Label("Subagent tasks sent to Amazon Bedrock are billed to your AWS account.", systemImage: "creditcard")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                }
+                if let cost = summary.cost {
+                    Label(cost, systemImage: "creditcard")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if !backups.isEmpty {
                     Label("If \(AppTransport.routeLabel(main)) stops answering: " + backups.map(AppTransport.routeLabel).joined(separator: ", then "),
@@ -311,6 +310,21 @@ struct FleetCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.corner))
             .overlay(RoundedRectangle(cornerRadius: Theme.corner).strokeBorder(Theme.hairline))
+        }
+    }
+
+    /// Who leads and who helps. Scrolls sideways rather than squeezing the chips when there are many workers.
+    private func chips(main: ProviderProfile, workers: [ProviderProfile]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(alignment: .center, spacing: 8) {
+                chip(AppTransport.routeLabel(main), systemImage: "crown.fill", filled: true)
+                Image(systemName: "arrow.right").foregroundStyle(.secondary)
+                ForEach(workers, id: \.routeID) { worker in
+                    let limit = model.config.subagentLimit(worker)
+                    chip("\(AppTransport.routeLabel(worker)) ×\(limit)", systemImage: "gearshape.2", filled: false)
+                        .help("\(AppTransport.routeLabel(worker)): \(limit) \(limit == 1 ? "subagent" : "subagents") at a time")
+                }
+            }
         }
     }
 
@@ -338,8 +352,6 @@ struct RouteRow: View {
 
     private var config: AppConfig { model.config }
     private var isMain: Bool { config.activeRoute == provider.routeID }
-    /// Effective worker: flagged, not the main model, and not the same machine as one already counted.
-    private var isEffectiveWorker: Bool { model.transport.workerRoutes.contains { $0.routeID == provider.routeID } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -373,14 +385,14 @@ struct RouteRow: View {
                 }
                 .buttonStyle(.plain)
                 .frame(width: RosterColumn.role)
-                .help(isMain ? "The primary: it answers you" : "Make this the primary. The current one keeps helping as a subagent when a fleet is running.")
+                .help(isMain ? "The primary: it answers you" : "Make this the primary. The current one stays, and can keep helping as a subagent.")
 
-                Toggle("Subagent", isOn: Binding(get: { provider.isSubagentWorker },
+                Toggle("Subagent", isOn: Binding(get: { config.allowsSubagents(provider) },
                                                  set: { config.setSubagentWorker(provider.routeID, $0) }))
                     .toggleStyle(.checkbox).labelsHidden()
-                    .disabled(isMain)
+                    .disabled(provider.isGuardianChatOnly)
                     .frame(width: RosterColumn.role)
-                    .help(isMain ? "Takes effect when another model is the primary." : "Take side tasks from the primary, in parallel.")
+                    .help(subagentHelp)
 
                 Toggle("Backup", isOn: Binding(get: { provider.isBackup },
                                                set: { config.setBackup(provider.routeID, $0); model.transport.resetRouteCache() }))
@@ -454,6 +466,12 @@ struct RouteRow: View {
         }
     }
 
+    private var subagentHelp: String {
+        if provider.isGuardianChatOnly { return "Chat only: it can't run the tools a subagent needs." }
+        return isMain ? "Allow subagents on the primary's own provider too: they work next to the chat."
+            : "Allow subagents here: this model takes side tasks from the primary, in parallel."
+    }
+
     /// What the route points at, one fact per line so a long model id never hides the rest.
     private var detailLines: [String] {
         if provider.kind == .bedrock {
@@ -465,39 +483,24 @@ struct RouteRow: View {
         return [provider.model, address]
     }
 
-    /// Per-route settings below the row: how many subagents at once (and why a flagged route may not count), and
-    /// Bedrock's model and sign-in.
+    /// Per-route settings below the row: how many subagents at once and with which model, and Bedrock's own model
+    /// and sign-in.
     @ViewBuilder
     private var extras: some View {
-        let showsWorker = provider.isSubagentWorker && !isMain && provider.isEnabled
-        if showsWorker || provider.kind == .bedrock {
-            HStack(spacing: 8) {
-                if showsWorker {
-                    Text("Subagents at a time:").font(.caption).foregroundStyle(.secondary)
-                    Picker("", selection: Binding(
-                        get: { min(max(provider.subagentParallel ?? 2, 1), 8) },
-                        set: { config.setSubagentParallel(provider.routeID, $0) })) {
-                        ForEach(1...8, id: \.self) { Text("\($0)").tag($0) }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(width: 56)
-                    .controlSize(.small)
-                    .help("How many subagents may work on this server at the same time")
-                    if !isEffectiveWorker {
-                        Text("· the same server as another subagent route, so not used")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .help("A self-hosted server runs one model at a time (a Spark swaps them); a second route on it would only queue behind the first.")
-                    }
-                }
+        let takesSubagents = provider.isEnabled && config.allowsSubagents(provider)
+        if takesSubagents || provider.kind == .bedrock {
+            // Two lines: beside the subagents' model, "Change…" would read as changing that one.
+            VStack(alignment: .leading, spacing: 6) {
                 if provider.kind == .bedrock {
-                    Button("Change…") { model.showBedrockGuide(page: .model, route: provider) }
-                        .controlSize(.small)
-                        .help("Pick another Amazon Bedrock model or Region, or sign in with another AWS account.")
-                    Button("Sign in") { model.showBedrockGuide(page: .signIn, route: provider) }
-                        .controlSize(.small)
-                        .help("Sign in to AWS again — for when the sign-in has run out.")
+                    HStack(spacing: 8) {
+                        Button("Change…") { model.showBedrockGuide(page: .model, route: provider) }
+                            .help("Pick another Amazon Bedrock model or Region, or sign in with another AWS account.")
+                        Button("Sign in") { model.showBedrockGuide(page: .signIn, route: provider) }
+                            .help("Sign in to AWS again — for when the sign-in has run out.")
+                    }
+                    .controlSize(.small)
                 }
+                if takesSubagents { SubagentControls(provider: provider, edit: edit) }
             }
         }
     }

@@ -216,11 +216,17 @@ struct SendToGuardianSheet: View {
         sending = true
         failure = nil
         let text = directive.trimmingCharacters(in: .whitespacesAndNewlines)
+        // It goes on when this sheet is closed, and the chat has nothing to show for it until it is through.
+        let transport = model.transport
+        transport.awaitAnswer(in: session)
         Task {
-            defer { sending = false }
+            defer {
+                sending = false
+                transport.answerCame(in: session)
+            }
             do {
                 let summary = try await deliver(client: client, directive: text)
-                model.transport.recordNote(summary, in: session)
+                transport.recordNote(summary, in: session)
                 dismiss()
             } catch {
                 failure = (error as? GuardianError)?.errorDescription ?? error.localizedDescription

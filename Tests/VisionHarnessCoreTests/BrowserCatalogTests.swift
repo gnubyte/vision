@@ -95,6 +95,21 @@ final class BrowserCatalogTests: XCTestCase {
 
     // MARK: Keys
 
+    /// What a later picture is of depends on where the browser was taken, also in the middle of a batch.
+    func testACallSaysWhichPageItOpens() {
+        func preview(_ tool: String, _ arguments: String) -> String {
+            Engine.preview(of: ToolCall(id: "1", name: tool, arguments: arguments))
+        }
+        XCTAssertEqual(preview("browser_navigate", #"{"url":"http://localhost:3000"}"#), "http://localhost:3000")
+        let steps = #"[{"tool":"navigate","args":{"url":"http://localhost:3000"}},{"tool":"screenshot","args":{}}]"#
+        XCTAssertEqual(preview("browser_batch", "{\"actions\":\(steps)}"), "http://localhost:3000")
+        let two = #"[{"tool":"navigate","args":{"url":"http://localhost:3000"}},{"tool":"navigate","args":{"url":"https://example.com"}}]"#
+        XCTAssertEqual(preview("browser_batch", "{\"actions\":\(two)}"), "https://example.com", "where it ended")
+        XCTAssertEqual(preview("browser_batch", #"{"actions":[{"tool":"screenshot","args":{}}]}"#), "browser_batch")
+        XCTAssertEqual(preview("browser_tabs", #"{"action":"new","url":"http://localhost:5173"}"#), "http://localhost:5173")
+        XCTAssertEqual(preview("browser_tabs", #"{"action":"select","index":1}"#), "select")
+    }
+
     func testNamedKeysAndCharacters() throws {
         let enter = try BrowserKeys.parse("Enter")
         XCTAssertEqual(enter, BrowserKey(key: "Enter", code: "Enter", keyCode: 13, text: nil, modifiers: []))

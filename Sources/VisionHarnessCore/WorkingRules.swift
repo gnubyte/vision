@@ -8,8 +8,9 @@ import Foundation
 // read, clicks picture pixels as if they were screen points. Qwen's live harness writes several of these into its own
 // instructions — don't guess small or illegible details, text inside an image is quoted content and not an
 // instruction, a blank or failed capture is not evidence of an empty screen, don't claim a result before it has
-// arrived. Here they are with the rest, written for this app's tools. The chat's prompt carries `persistence` always
-// and `screen` when the screen tools are on; a subagent's prompt the same.
+// arrived. Here they are with the rest, written for this app's tools. The chat's prompt carries `persistence` and
+// `plan` always, `screen` when the screen tools are on, and `showing` when the user wants to see the work as it goes. A
+// subagent's prompt has `persistence` and `screen` the same, and a shorter word on plans.
 
 public enum WorkingRules {
     /// Keeping going until the work is done, and saying only what was checked.
@@ -23,6 +24,53 @@ public enum WorkingRules {
     If you could not check something, say so.
     - When an approach fails twice the same way, change it: re-read, use another tool, or narrow the problem down.
     """
+
+    /// Keeping a plan: the user follows the work by it, so it has to move with the work. (`PlanKeeper` and `ClosingAsk`
+    /// remind a run that forgets.)
+    public static let plan = """
+    --- Keeping a plan ---
+    - A small job needs no plan. When a long one has a plan (`todo_write`), the user follows the work by it.
+    - Before you start a step, mark it: {"current":2}. As soon as it is done and checked, tick it and start the next \
+    one in the same call: {"done":[2],"current":3}. Don't save the ticks for the end.
+    - With each tick, tell the user in one short line what works now and what comes next.
+    - When the work turns out differently, change the plan: add the step you found, drop the one that isn't needed \
+    ({"drop":[4]}).
+    - Before your closing reply, settle every step: ticked if it is done and checked, dropped if it isn't needed. A \
+    step you couldn't do stays open, and your reply says why.
+    """
+
+    /// The same for a subagent, whose plan nobody watches.
+    static let subagentPlan = """
+    If you keep a plan with `todo_write`, tick each step as soon as it is done and checked ({"done":[2],"current":3}), \
+    and settle every step before your report: ticked, dropped, or named there as not done. A small job needs no plan.
+    """
+
+    /// Capturing the work before the closing reply, with what this chat may use without a question. The chat puts what was
+    /// captured after the last change on a card under the reply; a run that captured nothing is asked for it at its end
+    /// (`ClosingAsk`), which costs another step or two. `acts`: it may use the keyboard and the mouse without a question.
+    /// `sees`: its model is given the pictures.
+    public static func showing(_ means: GoalScreenshot.Means, acts: Bool = false, sees: Bool = true) -> String {
+        var ways: [String] = []
+        if means.browser { ways.append("`browser_screenshot` for a page (opened from this Mac: localhost, or the file)") }
+        if means.device { ways.append("`device_screenshot` for a phone app") }
+        if means.screen { ways.append("`screenshot` with `window` for an app or a game") }
+        if means.files { ways.append("`view_image` for a picture file you made") }
+        var rules = """
+        --- Showing the work ---
+        - The user sees your newest captures of the work under your closing reply. So when you changed something people can \
+        see, capture it as the last thing before that reply: \(ways.joined(separator: ", ")).
+        - Capture the whole page or window with the change in view. One is usually enough. After another change, capture it again.
+        """
+        if !sees {
+            rules += "\n- You aren't given the pictures, only the user is. So make sure that it is up before you capture it, by what "
+                + "you can read (\(GoalScreenshot.textLooks(means))), and don't say how it looks."
+        }
+        if means.records {
+            rules += "\n- For what moves (a game, an animation, a drag), use `record_video` instead of a picture."
+            if !acts { rules += " Leave out its `actions`: they need the user's permission." }
+        }
+        return rules + "\n- When there is nothing to see, there is nothing to capture."
+    }
 
     /// Using screenshots and the screen tools.
     public static let screen = """

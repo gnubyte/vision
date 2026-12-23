@@ -19,9 +19,11 @@ ScreenCaptureKit and never touches your settings, chats or Keychain:
 ```
 
 `chat`, `code`, `code-agent` (code mode with no file open), `prompt-history`, `setup` and `settings-models`
-— and `code-focus` (code mode as it opens: the conversation alone), `code-vscode` (the VS Code layout),
-`chat-steering` (messages sent while the agent works, one read and one waiting) and `composer-history`
-(⌃↑ walking earlier prompts) — come out as 2x PNGs, over a made-up workspace
+— and `settings-models-subagents` (subagents on the primary's own provider), `settings-models-single` (one model
+in the list), `code-focus` (code mode as it opens: the conversation alone), `code-vscode` (the VS Code layout),
+`chat-steering` (messages sent while the agent works, one read and one waiting), `composer-history`
+(⌃↑ walking earlier prompts), `goal-clip` (a finished goal's video in the chat), `plan-line` (a long job at work, with the step it is on above the composer) and
+`plan-done` (the same job finished) — come out as 2x PNGs, over a made-up workspace
 (the seeded "ledger" project). `cp /tmp/vision-shots/code.png assets/screenshot.png` and copy the
 others into `assets/screenshots/`. `--snapshot-live <aws-profile>` first runs a real agent turn and
 seeds the chat from what happened (see `assets/screenshots/seed-from-live-run.py`).

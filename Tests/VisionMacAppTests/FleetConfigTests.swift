@@ -136,7 +136,9 @@ final class FleetConfigTests: XCTestCase {
         XCTAssertEqual(c.workerRoutes.first?.subagentParallel, 4)
         c.setSubagentWorker(two, false)
         XCTAssertTrue(c.workerRoutes.isEmpty)
-        XCTAssertNil(c.providers[1].subagentWorker, "off is stored as absent, so old files stay identical")
+        // (Off used to be stored as absent. Absent now means "never chosen", which allows subagents while the route
+        // leads, so the user's no has to be written down.)
+        XCTAssertEqual(c.providers[1].subagentWorker, false, "off is a choice, and is stored as one")
     }
 
     func testStoringARouteNeverChangesTheMainModel() {

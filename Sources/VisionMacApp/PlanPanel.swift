@@ -62,10 +62,10 @@ struct PlanPanel: View {
                 .help("Hide the plan (⇧⌘P)")
             }
             if let todos = session?.todos, !todos.isEmpty {
-                let done = todos.filter { $0.status == .completed }.count
+                let done = todos.count - WorkPlan.open(todos).count
                 ProgressView(value: Double(done), total: Double(todos.count))
                     .progressViewStyle(.linear)
-                Text("\(done) of \(todos.count) done")
+                Text(WorkPlan.headline(todos, live: session?.planIsLive ?? false))
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
         }
@@ -113,21 +113,23 @@ struct PlanPanel: View {
         }
 
         if !session.todos.isEmpty {
+            // A step only turns while somebody works on it: an ended run leaves it as it was.
+            let live = session.planIsLive
             section("Steps") {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(session.todos) { item in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            if item.status == .inProgress && session.running {
+                            if item.status == .inProgress && live {
                                 ProgressView().controlSize(.mini)
                                     .frame(width: 14)
                             } else {
                                 Image(systemName: item.status.icon)
                                     .font(.system(size: 11))
-                                    .foregroundStyle(item.status.tint)
+                                    .foregroundStyle(item.status == .inProgress ? .secondary : item.status.tint)
                                     .frame(width: 14)
                             }
                             Text(item.content)
-                                .font(.callout.weight(item.status == .inProgress ? .semibold : .regular))
+                                .font(.callout.weight(item.status == .inProgress && live ? .semibold : .regular))
                                 .strikethrough(item.status == .completed, color: .secondary)
                                 .foregroundStyle(item.status == .completed ? .secondary : .primary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -168,7 +170,8 @@ struct PlanPanel: View {
                                         .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                                 }
                             }
-                            Text([run.server ?? (model.transport.fleet.servers.count > 1 ? "waiting for a server" : nil), run.activity]
+                            // (What it does says so when it still waits for a server; a lone server isn't named.)
+                            Text([run.server, run.activity]
                                 .compactMap { $0 }.joined(separator: " · "))
                                 .font(.caption).foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.tail)

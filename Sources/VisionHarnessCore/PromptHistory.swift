@@ -176,6 +176,12 @@ public struct PromptRecall: Equatable, Sendable {
     /// The text the walk has in the box now (nil while not walking).
     public var shown: String? { position.map { items[$0] } }
 
+    /// What the user has typed, when the box says `box`: the draft waiting under an earlier prompt while one is shown
+    /// as it was, else the box itself (an earlier prompt that was edited is theirs again).
+    public func typed(_ box: String) -> String {
+        shown == box ? draft : box
+    }
+
     /// One step older (up). Returns the text to put in the box, or nil when there is nothing older (the box stays).
     public mutating func older(current: String) -> String? {
         guard !items.isEmpty else { return nil }

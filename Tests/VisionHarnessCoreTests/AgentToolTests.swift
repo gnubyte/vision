@@ -351,7 +351,10 @@ final class AgentToolGuardTests: XCTestCase {
         XCTAssertEqual(changed("mv /tmp/x/a.png /tmp/x/b.png"), ["/tmp/x/a.png deleted", "/tmp/x/b.png created"])
         XCTAssertEqual(changed("ls -la"), [])
         XCTAssertEqual(changed("touch page.html", output: "Error: the command was stopped before it finished."), [])
-        XCTAssertEqual(changed("touch page.html", tool: "process_start"), [])
+        // (A started program used to be left out. It keeps files from the other agents now as a command does, so what
+        // it changes is reported as well.)
+        XCTAssertEqual(changed("touch page.html", tool: "process_start"), ["\(folder)/page.html created"])
+        XCTAssertEqual(changed("touch page.html", tool: "process_list"), [])
     }
 
     func testAFileNamedWithACredentialIsNotPassedOn() throws {

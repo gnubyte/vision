@@ -99,6 +99,8 @@ public struct ElevenLabsSpeechTool: ToolExecutor {
                 return ToolResult(output: "Error: the user declined. Don't try again — ask what they would like instead.")
             }
         }
+        // Asked before anything is spent: another agent may be changing this file right now.
+        if let refusal = await context.refusal(changing: [url], undone: "Nothing was made.") { return refusal }
         do {
             let audio = try await client.speech(text: text, voiceID: voice.id, model: model)
             try Task.checkCancellation()
@@ -203,6 +205,8 @@ public struct MeshyGenerate3DTool: ToolExecutor {
         if let denied = await gate(job: job, imageNote: imageNote, destination: url, context: context) {
             return ToolResult(output: denied)
         }
+        // Asked before anything is spent: another agent may be changing this file right now.
+        if let refusal = await context.refusal(changing: [url], undone: "Nothing was made.") { return refusal }
 
         var lines: [String] = []
         let taskID: String

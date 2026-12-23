@@ -149,6 +149,39 @@ final class VisionBudgetTests: XCTestCase {
         XCTAssertTrue(reference.isImage)
     }
 
+    /// A video is copied or moved as a file, and named by its content like a picture.
+    func testAFileIsKeptWithoutReadingItIntoMemory() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("vision-attach-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AttachmentStore(root: root.appendingPathComponent("kept"))
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let bytes = Data(repeating: 7, count: 3_000_000)
+        let file = root.appendingPathComponent("clip.mp4")
+        try bytes.write(to: file)
+
+        let kept = try XCTUnwrap(store.keep(fileAt: file, name: "My game.mp4"))
+        XCTAssertEqual(kept.name, "My game.mp4")
+        XCTAssertEqual(kept.bytes, bytes.count)
+        XCTAssertTrue(kept.isClip)
+        XCTAssertFalse(kept.isImage)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(kept.url)), bytes)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), "copied")
+        // The same name as when its bytes are handed over: one copy, whichever way it came.
+        XCTAssertEqual(kept.url, store.save(MessageAttachment(kind: .file, name: "My game.mp4", data: bytes)))
+
+        XCTAssertEqual(store.keep(fileAt: file, name: "My game.mp4", moving: true), kept)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "moved")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("kept").path).count, 1)
+        XCTAssertNil(store.keep(fileAt: file, name: "gone.mp4"))
+    }
+
+    /// A video the user attaches, or one that was kept, is never sent as if it were a picture.
+    func testAClipIsNoPicture() {
+        XCTAssertTrue(AttachmentReference(name: "a.MOV", kind: .file, bytes: 1, path: nil).isClip)
+        XCTAssertFalse(AttachmentReference(name: "a.gif", kind: .image, bytes: 1, path: nil).isClip)
+        XCTAssertFalse(AttachmentReference(name: "a.txt", kind: .file, bytes: 1, path: nil).isClip)
+    }
+
     func testRouteBudgetTakesAShareOfTheWindow() {
         XCTAssertEqual(ImageBudget.forRoute(maxImages: nil, contextWindow: nil), ImageBudget(maxImages: 8))
         XCTAssertEqual(ImageBudget.forRoute(maxImages: 3, contextWindow: 100_000),

@@ -45,7 +45,11 @@ extension AppTransport {
         checkpoint.reason = nil
         checkpoint.updatedAt = .now
         // The plan panel shows where it was, until the agent writes its plan again.
-        if let previous, vm.todos.isEmpty, !previous.steps.isEmpty { vm.todos = previous.todos }
+        if let previous, !previous.steps.isEmpty {
+            if vm.todos.isEmpty { vm.todos = previous.todos }
+            // (Whatever the user asked in between, this goes on with the goal's own plan.)
+            if vm.todos.map(\.content) == previous.steps.map(\.content) { vm.planIsCurrent = true }
+        }
         vm.goalCheckpoint = checkpoint
         goalCheckpoints.save(checkpoint)
         return checkpoint
@@ -54,11 +58,29 @@ extension AppTransport {
     /// A round finished: save how far the goal has got.
     func goalCheckpointRound(_ vm: SessionVM, _ checkpoint: inout GoalCheckpoint, round: Int, reply: String) {
         checkpoint.roundsDone = round
-        if !vm.todos.isEmpty { checkpoint.steps = GoalCheckpoint.steps(from: vm.todos) }
+        if vm.planIsCurrent, !vm.todos.isEmpty { checkpoint.steps = GoalCheckpoint.steps(from: vm.todos) }
         if let summary = GoalCheckpoint.summary(of: reply) { checkpoint.lastSummary = summary }
         checkpoint.updatedAt = .now
         vm.goalCheckpoint = checkpoint
         goalCheckpoints.save(checkpoint)
+    }
+
+    /// The goal's verdict is in and its run only shows the work now, which can take minutes: a quit or a crash meanwhile
+    /// leaves nothing unfinished to come back to.
+    func goalCheckpointVerdict(_ vm: SessionVM) {
+        guard vm.goalCheckpoint?.status == .running,
+              let said = vm.entries.last(where: { $0.message?.role == .assistant })?.message?.text,
+              GoalProtocol.status(of: said) == .complete else { return }
+        goalCheckpoints.remove(vm.id)
+        log.updateMeta(vm.id) { $0.turnStartedAt = nil }
+    }
+
+    /// The user wrote to a goal that only showed its work any more: it goes on, and is saved again.
+    func goalCheckpointGoesOn(_ vm: SessionVM) {
+        guard let checkpoint = vm.goalCheckpoint, checkpoint.status == .running,
+              log.session(vm.id)?.turnStartedAt == nil else { return }
+        goalCheckpoints.save(checkpoint)
+        log.updateMeta(vm.id) { $0.turnStartedAt = .now }
     }
 
     /// The goal loop ended. `end` nil means it completed: the checkpoint goes.

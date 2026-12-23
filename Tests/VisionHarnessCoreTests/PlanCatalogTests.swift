@@ -326,6 +326,18 @@ final class PlanCatalogTests: XCTestCase {
         XCTAssertTrue(both.moves.isEmpty)
     }
 
+    func testTheModelSubagentsUseMovesOffARetiredOneToo() {
+        // It is stored apart from the route's own: left behind, every subagent request would fail.
+        let base = "https://api.kimi.ai/coding/v1"
+        let helper = ProviderProfile(kind: .openAICompat, name: "Kimi Code", baseURL: base, model: "k3.1-pro", subagentModel: "k3")
+        let both = ProviderProfile(kind: .openAICompat, name: "Kimi 2", baseURL: base, model: "k3-256k", subagentModel: "k3")
+        let own = ProviderProfile(kind: .openAICompat, name: "Box", baseURL: "http://10.0.0.5:8000/v1", model: "big", subagentModel: "k3")
+        let result = PlanCatalog.movingOffRetiredModels([helper, both, own])
+        XCTAssertEqual(result.routes.map(\.subagentModel), ["k3.1-pro", "k3.1-pro", "k3"])
+        XCTAssertEqual(result.routes.map(\.model), ["k3.1-pro", "k3.1-pro", "big"])
+        XCTAssertEqual(result.moves.map(\.from.name), ["Kimi 2"], "only a route's own model is part of its identity")
+    }
+
     func testEveryReplacementIsAModelItsPlanServes() {
         for (planID, moves) in PlanCatalog.retiredModels {
             let plan = PlanCatalog.plan(planID)

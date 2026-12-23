@@ -123,10 +123,22 @@ public struct GitWorktrees: Sendable {
         return clean.isEmpty ? "chat" : clean
     }
 
+    private static let containerSuffix = "-worktrees"
+
     /// Worktrees of `/code/app` live together in `/code/app-worktrees/`.
     public static func container(forRepo repo: URL) -> URL {
         repo.deletingLastPathComponent()
-            .appendingPathComponent(repo.lastPathComponent + "-worktrees", isDirectory: true)
+            .appendingPathComponent(repo.lastPathComponent + containerSuffix, isDirectory: true)
+    }
+
+    /// The other way round, from the path alone (the worktree may be gone): `/code/app` for
+    /// `/code/app-worktrees/fix-login`, nil for a folder that isn't in such a container.
+    public static func repository(ofWorktree folder: URL) -> URL? {
+        let container = folder.deletingLastPathComponent()
+        let name = container.lastPathComponent
+        guard name.hasSuffix(containerSuffix), name.count > containerSuffix.count else { return nil }
+        let repo = String(name.dropLast(containerSuffix.count))
+        return container.deletingLastPathComponent().appendingPathComponent(repo, isDirectory: true)
     }
 
     // MARK: Create

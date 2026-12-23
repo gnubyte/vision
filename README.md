@@ -117,6 +117,7 @@ The **model menu** under the composer shows the model in use and its window, and
   only box); `/swap evo flash` names the box by the start of its name.
 - **Primary · Subagents · Backups · Other models**: every route that's switched on in **Settings ▸ AI
   Models**, each marked private (a lock) or masked (a shield). Picking one makes it the primary.
+  **Subagents** at the bottom says where they run and has a checkbox per model, the primary included.
 
 ### Thinking
 
@@ -244,7 +245,7 @@ very small models will flail.
 |---|---|
 | **On** | Vision may use it. Switched off, it stays in the list but is never used. |
 | **Primary** | Answers you — the conductor. Exactly one. |
-| **Subagent** | Takes side tasks from the primary, in parallel: the `agent`, `delegate` and background agents. |
+| **Subagent** | Allows subagents here: this model takes side tasks from the primary, in parallel (the `agent`, `delegate` and background agents). Tick it for the primary too, and they run on its own provider next to the chat. Under a ticked row: how many at a time, and which model they use. |
 | **Backup** | Takes over a turn when the primary doesn't answer. |
 | **Private** | May see sensitive data; the others get it masked (next section). |
 
@@ -257,13 +258,38 @@ away. The copy is switched on with no role; the original keeps its key, its role
 has its own Keychain item, so removing one never takes the other's key. The model menu in the toolbar and under the composer groups them the same way and makes any of them
 the primary in one click.
 
-- **Subagents** run on the subagent servers, least busy first and several at a time (the count is set per
-  server), while the primary carries on. When every subagent server is busy, subagents may use the
-  primary too (a checkbox turns that off). A server that stops answering is skipped for a minute and its
-  task moves to another one (told, if the task had already changed things, to look before repeating a
-  step). With a single server, a subagent waits out an outage as long as the main agent does.
+- **Subagents** run on every model you allow them on. The primary counts: until you choose, it allows them
+  and the others don't, so a single model can already work on several parts of a job at once, next to the
+  chat. With other models ticked, side tasks go there first, least busy first, while the primary carries on;
+  when those are all busy, subagents may use the primary too (a checkbox in the card at the top turns that
+  off). A server that stops answering is skipped for a minute and its task moves to another one (told, if the
+  task had already changed things, to look before repeating a step). With a single server, a subagent waits
+  out an outage as long as the main agent does.
+- **How many at a time** is set per model: 4 on the primary and 2 on the others unless you say otherwise, up
+  to 16. Choose 1 for a server that works on one request at a time (Ollama or llama.cpp with a single slot):
+  more would only wait in line there. When only one can work at a time in all, the chat is told that handing out
+  several is no faster, so it keeps them for a long search or a review. On a plan or a service that bills by
+  use, more at once uses it up faster; the card says so.
+- **Another model for subagents**, under the same address and key: a cheaper or faster one of a hosted
+  service, or a second one your own server serves. Its context window and output limit are what the server
+  says of it, not what you set for the route. A server of yours that serves a single model keeps using that
+  one.
+- **Off.** Untick it for every model and the chat does everything itself: it isn't offered the subagent tools
+  or told about them. The card at the top, the model menu and `/agents` say so, with how to turn them on. The
+  same goes for unattended work (the queue, `/goal`) when the only models that allow them are for interactive
+  use only.
+- **They stay out of each other's way.** An agent says which files it will change, and a file one agent is
+  changing is refused to the others until it is done, in every chat working in that folder. While others are at
+  work there, a subagent can't run git commands that move the whole folder (switching branches, `git stash`,
+  `git reset`), and the chat's own agent can't run the ones that throw work away. `delegate` runs tasks that
+  name the same file, or that wait for another's result, one after the other. The report lists what each one
+  changed, and what it was refused.
+- **They keep to what the provider takes.** When a service says to slow down, it gets no new subagent until it
+  has rested, then half as many as before and one more for each that finishes or minute that passes quietly. The
+  chat's own requests go before its subagents', and a free place goes to the chat that has the fewest at work.
 - **A new primary** keeps the previous one working as a subagent server when a fleet is running, so two
-  Sparks and Bedrock are still three servers afterwards, in different roles.
+  Sparks and Bedrock are still three servers afterwards, in different roles. One you turned subagents off for
+  stays off them, whoever leads.
 - **Backups.** If the primary fails before it has said anything — unreachable, timed out, key refused,
   model gone, rate-limited, a server error — the same request goes to each backup in order, and the chat
   says so: "Spark didn't answer (the server refused the connection), so this turn ran on Kimi Code." For
@@ -278,8 +304,10 @@ the primary in one click.
   still used correctly. A hosted service such as Bedrock serves every model at once, so a cheaper Bedrock
   model can take the side tasks while a stronger one leads.
 - The bar above the composer shows where the running subagents are ("Spark 2 ×2 · Amazon Bedrock").
+  (With a single server, which isn't named, it says how many are at work and how many still wait.)
   A count is printed only when two or more subagents share a server, so a lone Bedrock agent is just
-  "Amazon Bedrock". Expanded, the bar shows what each is doing; `/agents` lists the servers with how busy each is.
+  "Amazon Bedrock". Expanded, the bar shows what each is doing; `/agents` lists the servers with how busy each is,
+  whether it takes subagents, and until when it rests after being asked to slow down.
 
 ### Private models and the sensitive-data shield
 
@@ -308,7 +336,7 @@ Vault are always masked. **Try it** shows exactly what a
 model that isn't private would receive. Pictures and files that aren't plain text (a PDF, say) can't be
 checked; the chat says so the first time it sends one to a model that isn't private.
 
-When there are subagent servers, the primary is told which are private and to describe tasks for the
+When other models take subagents, the primary is told which places are private and to describe tasks for the
 others in general terms. A task marked `sensitive` runs only on a private server; if none can take it, the
 model is told to do it itself.
 
@@ -369,10 +397,10 @@ name for name, so prompts, skills, and habits from that ecosystem carry over:
 | `grep` | search file contents |
 | `run_shell_command` | run a command in the project folder |
 | `web_fetch` | fetch a URL as text |
-| `todo_write` | publish a task list the UI renders |
+| `todo_write` | write the plan of a long job, then tick, start or drop its steps by number (`{"done":[2],"current":3}`); the chat shows each tick |
 | `exit_plan_mode` | hand back a plan instead of doing the work |
-| `agent` | a subagent for a scoped task; `agent_type` picks the kind (`general`, `explore`, `plan`, `review`, `worker`, or your own agent file), `run_in_background` keeps it working while you carry on, `sensitive` keeps it on a private server |
-| `delegate` | hand out a list of independent tasks and get every report back together; with several model servers they run on different machines |
+| `agent` | a subagent for a scoped task, offered while some model allows subagents; `files` names what it will change, so no other agent touches it meanwhile; `agent_type` picks the kind (`general`, `explore`, `plan`, `review`, `worker`, or your own agent file), `run_in_background` keeps it working while you carry on, `sensitive` keeps it on a private server |
+| `delegate` | hand out a list of tasks and get every report back together, side by side as far as they go: tasks that name the same `files`, or come `after` another, wait their turn; with several model servers they run on different machines |
 | `save_memory` / `read_memory` | the harness's own persistent memory (about the user, people, projects) — stored with the app, never in the code folder |
 | `list_chats` / `read_chat` | peer into the other conversations: what they discussed, decisions, paths |
 | `use_skill` | load one of your skills when the task matches it |
@@ -483,7 +511,8 @@ see on the screen. The separate look at a picture and several of the rules below
 ### Sturdier app
 
 - **Nothing typed is lost.** A prompt the app couldn't take stays in the box; drafts are saved when you switch
-  chats; attachments stay with their chat. A failed turn has **Try Again** and **Edit and Resend** under it.
+  chats (see [New chats and unsent text](#new-chats-and-unsent-text)); attachments wait with them. A failed turn
+  has **Try Again** and **Edit and Resend** under it.
 - **Unsaved editor changes ask first** — when another project opens, the project closes, or the app quits
   (Save All / Discard / Cancel) — and survive a rename.
 - **Save failures are said out loud**: a chat, the task queue, a draft or the automations that couldn't be
@@ -505,6 +534,20 @@ see on the screen. The separate look at a picture and several of the rules below
 
 ### Since 0.21
 
+- **Subagents on the model you already use** (0.26). Every model in **Settings ▸ AI Models** has the
+  **Subagent** switch, the primary too, with how many at a time and, if you like, another model of the same
+  provider for them. Off everywhere means off: no subagent tools. Agents that work at the same time name their
+  files and are kept off each other's, and a provider that says to slow down is given time. See
+  [Several models](#several-models-primary-subagents-backups).
+- **A plan that keeps up** (0.26). The agent ticks a step when it is done and says so in the chat, a line above
+  the composer names the step it is on, and a run that is about to end with steps open is asked once to settle
+  them. The plan and its ticks are still there after a relaunch. See [The plan panel](#the-plan-panel).
+- **Videos of what moves** (0.26). `record_video` makes a clip of a window, a simulator or a phone, playing keys and
+  clicks into it if asked, and the chat plays it. The model gets frames of it. See
+  [Videos of what moves](#videos-of-what-moves).
+- **See the work after each iteration** (0.26). When a message or a round of a goal changed something visible, the chat
+  shows a picture of it, or a short video when it moves, without asking you for anything. What needs your permission is
+  offered instead. See [Seeing the work after each iteration](#seeing-the-work-after-each-iteration).
 - **Pick a goal back up** (0.22). A `/goal` saves its progress after every round — the rounds done, its
   plan's steps and which are ticked off, and the end of its last reply — so stopping it by accident, a
   block, an error, quitting or a crash doesn't lose the thread. **`/goal-resume`** (or **Resume Goal** on the
@@ -643,7 +686,7 @@ see on the screen. The separate look at a picture and several of the rules below
 
 ### Since 0.8
 
-- **Live processes and the machine** (0.8). `process_start`, `process_read`, `process_write`, `process_stop` and `process_list` talk to a running program. `screenshot`, `list_windows`, `screen_watch`, `ui_tree`, `inspect_process`, `mouse`, `keyboard`, `focus_app` and `view_image` look at and drive the Mac.
+- **Live processes and the machine** (0.8). `process_start`, `process_read`, `process_write`, `process_stop` and `process_list` talk to a running program. `screenshot`, `list_windows`, `screen_watch`, `record_video` (0.26), `ui_tree`, `inspect_process`, `mouse`, `keyboard`, `focus_app` and `view_image` look at and drive the Mac.
 - **Task Queue** (0.9; unattended since 0.10). `queue_task` adds follow-up work; `/queue` runs the queue one task at a time. A model outage retries until the server is back.
 - **Credentials Vault** (0.11). API keys and passwords live in the Keychain. The agent writes `{{vault:NAME}}` and never sees the value; `vault_search` lists names, not secrets.
 - **Background subagents** (0.12). `agent` with `run_in_background` (up to four per chat), plus `agent_status` and `agent_stop`.
@@ -696,6 +739,23 @@ down), the time to the first token, and the whole turn. The token count is the s
 (`usage.completion_tokens`, asked for in the stream where the server supports it); a `~` marks an estimate from
 the text when it reports none. Both are kept in the chat's file. A chat from an older build shows no time rather
 than a wrong one.
+
+### New chats and unsent text
+
+**A new chat you do nothing in doesn't stay.** It goes when you leave it: for another chat, another mode or another
+project. Pressing **New Chat** again keeps the one you have, and empty "New chat" rows from earlier are cleared away
+at the next launch. Anything done in a chat keeps it: a message, a goal, a queued task, a name you gave it, a folder
+you added, a worktree, a setting changed for it. So does a file in its own folder.
+
+**What you typed is kept without the chat.** Each chat keeps its own unsent text. In a new chat the text belongs to
+where you typed it, the mode (Chat, Code, Agent) and the project, and is there again in your next new chat there,
+after a relaunch too. It never shows up in another project (a worktree the app made counts as its repository).
+Pictures, files and folders wait with it; after a relaunch they are lines with their paths. A chat started by voice
+begins with an empty box, and the text waits for the next one.
+
+**The eraser** beside Send wipes the box clean in one click: text, pictures, files, folders and the saved copy. It
+shows whenever something is in the box, and **Session ▸ Clear Prompt** (⌥⌘⌫) does the same. **⌘Z** brings the text
+back.
 
 ### Voice input and reading aloud
 
@@ -785,10 +845,23 @@ on the Task Queue works in the same folder.
 
 **⇧⌘P** — or the checklist button in the toolbar, or **View ▸ Show Plan** — opens the plan beside the
 chat, in chat and code mode: the selected chat's `/goal`, its steps from `todo_write` with progress ("3 of
-7 done"), a plan proposed in plan mode, and the subagents working for it, with their server and how long
+7 steps done"), a plan proposed in plan mode, and the subagents working for it, with their server and how long
 they've run. It always shows the selected chat; while it's open the transcript keeps the plan to one
 line. Drag its edge to resize it. It opens by itself when the agent first makes a plan, unless you untick
 **Show when the agent makes a plan**.
+
+While the agent works, a line above the composer names the step it is on ("Step 3 of 6: Wire the flag"); click
+it to open the panel. Each step it ticks off leaves a line in the chat ("✓ Step 2 of 6: Add the parser"). When
+the work gets ahead of the plan, a short automatic note under a tool's result reminds the agent, and a run that
+is about to end with steps open is asked once to settle them: tick what is done, drop what isn't needed, or do
+what is left. It isn't asked when its reply asks you something, when a goal is blocked, or while background
+agents still work. When you said no to part of the work, it only brings the plan up to date and does no more of it.
+Vision never ticks a step for the agent: a run that ends with steps open says "Ended with 2 of 6 steps open". The
+plan is kept with the chat, so it is there after a relaunch.
+
+"Continue" goes on with the plan, also after a question or a picture in between. Another request sets it aside. A plan
+that was only proposed waits for your yes, in whatever words: when your next message changes files and the agent doesn't
+mention the plan, it is asked whether that was the plan's work.
 
 A plan is for planned work. A question or a small task gets neither the panel nor the phase card: the
 agent answers, using tools where it needs to. The card appears once the agent writes a step list of two or
@@ -815,7 +888,7 @@ behind it.
 | `/think off\|low\|medium\|high\|max\|default` | Thinking level for this chat. |
 | `/context` | Window size, usage, and where the window figure came from. |
 | `/swap [box] [model]` | Lists every Swapper box's models, or switches what one serves — the box behind the primary unless you name one. |
-| `/agents` | The kinds of subagent, the model servers they run on with how busy each is, and what is running now. |
+| `/agents` | The kinds of subagent, where they run (or that they are off, and how to turn them on) with how busy each server is, and what is running now. |
 | `/skills` · `/skill <name>` · `/skill new <what>` · `/<name> args` | Skills: list, select for this chat, have the model write one, or run one. |
 | `/help` | Lists these. |
 
@@ -825,27 +898,62 @@ from what it turned out to be about. Renaming by hand sticks (see the sidebar, b
 Long chats also compact automatically at 75% of the window (keeping up to ~96K recent tokens verbatim),
 including in the middle of one long tool-heavy turn.
 
-### Seeing what a goal made
+### Seeing the work after each iteration
 
-When a `/goal` or a queue task finishes and there is something to look at, the chat offers a picture of it above
-the message box: **Take Screenshot**. The agent opens the finished work — the page, the app, the game, the phone
-simulator — captures it, tries again if the picture is blank or still loading, and shows it in the chat: the newest
-picture of each window, page address or device, four at most. Click one for the full-size version in a popup, as
-large as your screen allows, with **Copy** and **Save…**; right-click works too. The pictures are kept with the chat
-at the size they were captured (`…/Vision/attachments`), so they are still there, and still sharp, after a relaunch.
+When a message, or a round of a `/goal` or a queue task, changed something you can see, the chat shows how it looks now:
+a card under the reply, "Screenshot of localhost:3000" or "Video of Godot". Mostly the picture is one the agent took anyway to
+check its work. If it took none after its last change, it is asked once, before it finishes, to open the work and
+capture it. The card has the newest picture of each window, page address or device, four at most. Click one for the
+full-size version in a popup, as large as your screen allows, with **Copy** and **Save…**; right-click works too. The
+pictures are kept with the chat (`…/Vision/attachments/work/<chat>`), so they are still there after a relaunch, and go
+when you delete it. One you asked for keeps the size it was captured at; the others are at most 2000 pixels on the long
+side.
 
-- **When it offers.** The goal changed something you can see (a page, a stylesheet, a SwiftUI or React view, a Godot
-  scene, a picture, slides, a PDF, a video), itself, through a subagent or with a command that made it; it worked in
-  an app, a web page or a phone; or its own words were about something visible. A goal with nothing to show gets no
-  offer. (The core's `VisualWork`.)
-- **Permission.** Your click lets the agent look at the screen for that one turn, without another question. Commands
-  and the mouse follow the chat's permission preset as always: a command that changes things, or using the mouse,
-  asks unless the chat has Full access. Git sync waits until your next message, so nothing is pushed or pulled before
-  you have seen the picture. The picture goes to the chat's model; a model that can't take pictures still gets one
-  taken for you.
-- **Turning it off.** **Not Now** drops the offer, and so does your next message. **Settings ▸ General ▸ Offer a
-  screenshot when a goal is done** stops them altogether. A chat whose model can't use this Mac's tools
-  (a person's thread, a Guardian chat route) offers nothing.
+- **What counts.** A page, a stylesheet, a SwiftUI or React view, a Godot scene, a picture, slides, a PDF or a video
+  was changed, by the agent, a subagent or a command. So does other code, when the agent then looked at the result. A
+  turn that changed nothing visible gets no picture, and the same state isn't shown twice. Files that a pull or a
+  checkout wrote are nobody's work here. (The core's `VisualWork`.)
+- **What is a picture of it.** A window the agent captured by name, a picture file, a simulator or phone, or a page from
+  this Mac or your network. A website it read up on isn't, and neither is your whole screen. (A page you deployed
+  doesn't count by itself either: ask for a picture of it.)
+- **A picture or a video.** A game, an animation or something dragged is recorded for a few seconds
+  ([Videos of what moves](#videos-of-what-moves)); anything else gets a picture. A page in the browser can only be
+  recorded when the agent may see your screen.
+- **It never asks for permission.** Nobody asked for these pictures, so the agent uses only what the chat may do already:
+  the browser, picture files, a simulator, and your screen once you have allowed it in that chat (or in full access).
+- **Otherwise it is offered.** Above the message box: **Take Screenshot**, or **Record Video**. That is also where you end
+  up when the agent couldn't show its work. Your click lets it look at the screen for that one turn, without another
+  question. Commands and the mouse follow the chat's permission preset as always. Git sync waits until your next message,
+  so nothing is pushed or pulled before you have seen the picture. A finished goal is offered one too when it only worked
+  in an app, a web page or a phone, or was about something visible. **Not Now** drops the offer, and so does your next
+  message.
+- **What it costs.** A picture goes to the chat's model, and a run that is asked for one takes a few more steps. It gives up
+  after twelve replies or five minutes, or when the model's server fails, and the reply you had stays the last word. Stop
+  does the same: the work was finished before. An agent that didn't manage it twice in a row isn't asked again until a
+  picture was taken. A model that can't see pictures takes one for you all the same, and is told not to judge it.
+- **The setting.** **Settings ▸ General ▸ Show the work after each iteration**: **Automatically**, **Ask** (only the offer)
+  or **Off**. A chat whose model can't use this Mac's tools (a person's thread, a Guardian chat route) shows nothing.
+
+### Videos of what moves
+
+A picture says little about a game or an animation. The agent's `record_video` makes a short clip of one, up to 20
+seconds, and the clip plays in the chat: click its first frame and it opens in a popup, going round, with **Save…**.
+
+- **What it records.** A window (that window alone, also when others cover it), a part of the screen, or the screen of
+  a running simulator, an Android emulator or a phone. H.264, at most 1280 pixels on the long side, no sound.
+- **Playing it meanwhile.** The agent can press and hold keys, click and drag while it records, at the seconds it
+  chooses: hold W for two seconds, jump at one. The keys go to the recorded app only. When another app comes to the
+  front they stop, and nothing stays held down.
+- **Videos the work makes** are shown the same way: .mp4, .mov and .m4v as clips, .gif as a picture that plays, and
+  .avi (what Godot's `--write-movie` writes), .webm and the like once ffmpeg is installed to convert them.
+- **What the model sees.** A few frames of the clip in one picture, each with its time, and in words whether anything
+  moved between them. The video itself is never sent to a model.
+- **Permission.** Recording asks for what a screenshot asks for, and playing keys and clicks for what the mouse and
+  the keyboard ask for. A phone, or a device you started, asks as with the other device tools.
+- **Where clips are kept.** With the chat's pictures (`…/Vision/attachments/work/<chat>`), so they play after a relaunch,
+  and go when you delete the chat. Ten seconds of a window take about 5 MB at most. Every take the agent recorded is in
+  `takes` in there; past 2 GB over all chats the oldest are cleared out, but never a clip on a card. A backup has the
+  clips on cards, not the other takes.
 
 ### Worktrees and extra folders
 
@@ -1056,7 +1164,7 @@ loopback only.
 Closing the window doesn't quit the app: the task queue, automations, background agents, and the
 API server keep working (Settings ▸ General can turn this off). The brain in the menu bar (filled while
 anything works) opens the launcher below and brings the window back; so does clicking the dock icon.
-Unsent prompts are drafted to disk every couple of seconds, so even a force-quit loses nothing typed.
+Unsent prompts are saved to disk as soon as you pause typing, so even a force-quit loses next to nothing.
 
 ### The menu-bar launcher
 
@@ -1286,9 +1394,10 @@ carries over and is compiled into the new one.
 skill. The agent walks you through it with Periscope, one step at a time, showing the exact call or
 `python -m periscope.packs …` command for each step so you can repeat it yourself:
 
-1. **Inspect the file.** It tells you whether Periscope can train this model here (Qwen 3.5, Gemma 3, Granite MoE)
-   or whether its weights change another way, and why. Periscope's own trainer can't open Qwen4 35B-A3B or
-   GLM-5.3-Flash, so for those the workshop takes the **private LoRA path** (step 5).
+1. **Inspect the file.** It tells you how Periscope can train this model on your Mac, or why it can't: small ones
+   straight into a new GGUF, large ones (Qwen4 35B-A3B, GLM-5.3-Flash and others of their size) as a small adapter
+   that llama.cpp loads next to the file you have. A large model is read piece by piece, so it may be larger than your
+   memory. This needs a Periscope newer than 0.2.0; with an older one large models get retrieval only.
 2. **Fill a pack:** your accepted answers, Godot 4.8's official docs (`seed-godot-docs`), and books you own (EPUB,
    PDF or photos of print pages). Book packs are marked `personal-copy` and won't export without force,
    DRM-protected books are refused, and pages are read by a local model unless you agree otherwise.
@@ -1297,8 +1406,8 @@ skill. The agent walks you through it with Periscope, one step at a time, showin
 4. **Plan, build, report:** it trains the packs into one strand, scores base against compiled on held-out questions,
    and promotes to a new GGUF only if the verdict says it helped. When a newer base model comes out, **rebuild** the
    same recipe on it.
-5. **Private LoRA path (Qwen4, GLM-5.3-Flash):** Periscope exports the packs as training data and writes a recipe
-   folder with the training script and plain steps. Qwen4 trains on your DGX Spark with Unsloth on the GGUF you serve
+5. **Other machines (Qwen4, GLM-5.3-Flash)**, when you want your Mac free or it would take too long: Periscope exports
+   the packs as training data and writes a recipe folder with the training script and plain steps. Qwen4 trains on your DGX Spark with Unsloth on the GGUF you serve
    (a 16-bit LoRA needs about 130 GB, so that route needs a rented H200 or 2x H100). GLM-5.3-Flash trains on rented
    GPUs (Hugging Face Jobs, a box you rent over SSH, or Together/Fireworks where they offer the model), then is merged
    and converted to EXL3 to serve on one Spark. `lora eval` judges your version against the stock model, Godot tasks
@@ -1385,10 +1494,23 @@ VisionHarnessCore/         the harness. No AppKit, no SwiftUI — headlessly tes
   FileTools.swift          read_file, write_file, edit, list_directory
   QwenTools.swift          glob, grep, read_many_files, exit_plan_mode
   CommandTools.swift       run_shell_command, web_fetch, todo_write
+  WorkPlan.swift           the plan behind todo_write: reading a call, ticks, how a list is said and stored
+  PlanKeeper.swift         a run and its plan: when the work has got ahead of it, and the reminder
+  ClosingAsk.swift         what a run is asked once before it ends (steps left open, work not shown yet), and keeping
+                           its reply
+  GitWritten.swift         which new files git put there itself (a pull, a checkout), so they don't count as work
+  WorkFiles.swift          the pictures and clips of a chat's work on disk: by chat, deleted with it, old takes cleared
+  VisualWork.swift         whether there is something to look at, whether it moves, and how it is captured and kept
+  RecordVideoTool.swift    record_video: what is recorded, the frames for the model, the clip for the chat
+  ClipScript.swift         the keys and clicks played during a clip, as a timeline
+  ScreenRecorder.swift     ScreenCaptureKit recording of a window or an area, and playing the timeline
+  ClipWriter.swift         frames in, H.264 out
+  ClipFrames.swift         a clip's length, first frame, frames in one picture, and whether anything moved
   AgentTool.swift          subagents (agent types, failover across servers) and delegate
   Fleet/                   AgentFleet (servers, leases, health), roster, agent definitions, delegate
   ProviderClients.swift    one factory: OpenAI-compatible routes, Guardian, and Amazon Bedrock
-  Fleet/                   AgentFleet (servers, leases, health, private servers), roster, agent definitions, delegate
+  Fleet/                   AgentFleet (servers, leases, health, private servers), roster, agent definitions, delegate,
+                           who is changing which file
   ProviderClients.swift    one factory: OpenAI-compatible routes and Amazon Bedrock, with backups and the shield
   FailoverClient.swift     backups for the primary
   SensitiveData.swift      the shield's detectors: secrets, emails, phones, IDs and cards, IPs, your terms
@@ -1437,11 +1559,14 @@ VisionMacApp/              SwiftUI
   VisionMacApp.swift       @main, menus, root split view, toolbar
   AppModel.swift           project, mode, sheets
   AppTransport.swift       engine per session, events → timeline, plugins, context
+  AppTransport+NewChats.swift  new chats nobody used: what counts as used, and when they go
+  PromptBox.swift          unsent text and cards: per chat, and per mode and project for new chats
   SessionVM.swift          one ordered timeline of messages, tool calls, and todos
   ConversationLog.swift    per-session JSON transcripts
   AutomationsView.swift    the calendar, the library, and the editor
   SetupWizard.swift        first-run configuration
   ModelRoutesSettings.swift  Settings › Models: the fleet card, a row per route, Guardian sign-in
+  SubagentSettings.swift   where subagents run, in words; how many at once and their model, under a route
   ModelPicker.swift        the searchable model picker shared by toolbar and composer
   SidebarView.swift        New Chat, search, chats by project or by recency, Agent threads
   ChatBars.swift           the folder and worktree bars, the finish sheet, the archive browser
@@ -1449,11 +1574,14 @@ VisionMacApp/              SwiftUI
   ChatArchive.swift        chats kept on disk after they leave the sidebar
   ChatNaming.swift         chat titles that keep up with the chat: when to ask, the request, reading the answer
   SendToGuardian.swift     send a chat to Guardian; the backup import sheet
-  ModelRoutesSettings.swift  Settings › AI Models: a row per route (on, primary, subagent, backup, private)
+  ModelRoutesSettings.swift  Settings ▸ AI Models: a row per route (on, primary, subagent, backup, private)
   SensitiveDataSettings.swift  Settings › AI Models › Sensitive data
   SwapperSettings.swift    Settings › Model Servers: the Swapper boxes
   SparkController.swift    the boxes: status, switching, installs, routes that follow
   PlanPanel.swift          the plan panel
+  PlanStrip.swift          the line above the composer: the step the agent is on
+  AppTransport+WorkPictures.swift  the picture or video after each iteration: what it may use, what counts, the card
+  ClipViews.swift          a clip in the chat: its first frame, and the player it opens in
   ChatMeta.swift           message times, the turn footer, the changed-files panel and its diff popover
   Swapper/                 the "Connect my Spark Swapper" guide
   Plans/                   the subscription plan guide
@@ -1515,6 +1643,8 @@ Verified on macOS 14+ / Apple Silicon:
 - **The shield masks what it recognises** — the patterns above and your own terms — not every name or
   detail in a conversation. Describe tasks for a model that isn't private in general terms, as the agent
   is told to.
+- **Recording a real window, simulator or phone** is not covered by the tests: they write clips from drawn frames
+  and use stand-ins for `simctl` and `adb`, since the test machine may not record its screen.
 - **Staying on task and the screen changes are tested with scripted model replies**, not yet measured against
   a live model driving a real desktop: how far they lift a given model is yours to see.
 - **Reasoning is shown live but not kept** in the transcript once the answer arrives. Servers

@@ -27,7 +27,7 @@ struct SubagentsBar: View {
                 StatusSpinner()
                 Text(headline(runs: runs, jobs: jobs))
                     .font(.system(size: 11, weight: .semibold))
-                Text(summary(runs))
+                Text(Self.summary(runs))
                     .foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.tail)
                 Spacer()
@@ -50,9 +50,12 @@ struct SubagentsBar: View {
                                 .font(Theme.badgeFont)
                                 .padding(.horizontal, 5).padding(.vertical, 1)
                                 .background(Theme.surfaceStrong, in: Capsule())
-                            Text(run.server ?? "waiting for a server")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(run.server == nil ? Color.secondary : Theme.accent)
+                            // A lone server isn't named, and one that still waits says so in what it does.
+                            if let server = run.server {
+                                Text(server)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Theme.accent)
+                            }
                             Text("“\(run.description)” — \(run.activity)")
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.tail)
@@ -77,11 +80,13 @@ struct SubagentsBar: View {
     }
 
     /// "Spark 2 ×2 · Amazon Bedrock" — where the running subagents are, busiest first.
-    /// A count appears only when two or more subagents share a server.
-    private func summary(_ runs: [AgentRun]) -> String {
-        guard !runs.isEmpty else { return "" }
+    /// A count appears only when two or more subagents share a server. With a single server, which isn't named, only
+    /// those that wait are mentioned.
+    static func summary(_ runs: [AgentRun]) -> String {
         var counts: [String: Int] = [:]
-        for run in runs { counts[run.server ?? "waiting for a server", default: 0] += 1 }
+        for run in runs {
+            if let place = run.place { counts[place, default: 0] += 1 }
+        }
         return counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
             .map { $0.value > 1 ? "\($0.key) ×\($0.value)" : $0.key }
             .joined(separator: " · ")

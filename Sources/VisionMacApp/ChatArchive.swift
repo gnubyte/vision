@@ -29,6 +29,8 @@ public final class ChatArchive {
     /// with what the folder held before.
     @ObservationIgnored private var edits = 0
     let directory: URL
+    /// The pictures and clips of the chats' work: a chat deleted for good takes its own with it.
+    @ObservationIgnored private let workFiles: WorkFiles?
 
     /// The parts of a chat file the archive reads. `items` stays a raw value
     /// so reading can't lose fields, and writing back is byte-faithful enough.
@@ -73,8 +75,9 @@ public final class ChatArchive {
     /// The Markdown copy of the chat archived last, still being written (tests wait on it).
     @ObservationIgnored private(set) var pendingWrite: Task<Void, Never>?
 
-    init(directory: URL) {
+    init(directory: URL, workFiles: WorkFiles? = nil) {
         self.directory = directory
+        self.workFiles = workFiles
         try? FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
         reload()
     }
@@ -211,6 +214,8 @@ public final class ChatArchive {
     func deleteForever(_ id: String) {
         waitForArrival(id)
         removeFiles(id)
+        // (Archiving keeps the pictures and clips of its work, for when it is brought back.)
+        if let workFiles { Task.detached(priority: .utility) { workFiles.remove(id) } }
         chats.removeAll { $0.id == id }
     }
 
@@ -289,7 +294,9 @@ public final class ChatArchive {
         if let project { out += "\nProject: `\(project)`" }
         if let branch { out += "\nBranch: `\(branch)`" }
         out += "\n"
-        for row in rows {
+        // Every change to the to-do list is a row of its own: the last one is how it was left.
+        let plan = rows.lastIndex { $0.kind == "todos" }
+        for (index, row) in rows.enumerated() {
             switch row.kind {
             case "user": out += "\n## You\n\n\(row.text ?? "")\n"
             case "assistant": out += "\n## Assistant\n\n\(row.text ?? "")\n"
@@ -297,10 +304,14 @@ public final class ChatArchive {
                 out += "\n> Tool: `\(row.tool ?? "tool")` \(row.args ?? "")\n"
                 if let summary = row.text, !summary.isEmpty { out += "> \(summary.replacingOccurrences(of: "\n", with: " "))\n" }
             case "compaction": out += "\n---\n\n*Earlier messages were summarized:*\n\n\(row.text ?? "")\n\n---\n"
-            case "notice", "error": out += "\n*\(row.text ?? "")*\n"
+            case "notice", "error", "ticks": out += "\n*\(row.text ?? "")*\n"
+            case "todos":
+                guard index == plan, let items = WorkPlan.read(row.output), !items.isEmpty else { break }
+                out += "\n" + items.map { "- [\($0.status == .completed ? "x" : " ")] \($0.content)" }.joined(separator: "\n") + "\n"
             case "shots":
-                for picture in WorkShots(goal: row.text, stored: row.output)?.pictures ?? [] {
-                    out += "\n*Screenshot of the finished work: \(picture.path ?? picture.name)*\n"
+                guard let shots = WorkShots(goal: row.text, subject: row.args, stored: row.output) else { break }
+                for picture in shots.pictures {
+                    out += "\n*\(picture.isClip ? "Video" : "Screenshot") of \(shots.what): \(picture.path ?? picture.name)*\n"
                 }
             default: break
             }

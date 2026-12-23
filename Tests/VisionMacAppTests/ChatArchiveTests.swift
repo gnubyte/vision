@@ -92,6 +92,24 @@ final class ChatArchiveTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: archive.directory.appendingPathComponent("c6.json").path))
     }
 
+    /// In the archive a chat keeps the pictures of its work, for when it is brought back.
+    func testThePicturesOfItsWorkGoWithTheChat() async throws {
+        let files = WorkFiles(attachments: root.appendingPathComponent("attachments"))
+        archive = ChatArchive(directory: root.appendingPathComponent("archive"), workFiles: files)
+        let picture = MessageAttachment(kind: .image, name: "page.png", data: Data([1, 2, 3]))
+        let path = try XCTUnwrap(files.cards(of: "c8").reference(picture).path)
+        seed("c8")
+        archive.archive("c8", from: log, reason: "x")
+        await archive.pendingWrite?.value
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        archive.deleteForever("c8")
+        let deadline = Date().addingTimeInterval(10)
+        while FileManager.default.fileExists(atPath: path), Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+    }
+
     func testMetadataSurvivesAReload() {
         seed("c7")
         log.updateMeta("c7") {

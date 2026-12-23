@@ -9,7 +9,8 @@ import Foundation
 //   - `ModelRequests`: every model session, so the app can drop all in-flight requests at once after a long sleep
 //     (a socket the server gave up on long ago otherwise waits out the whole idle timer before anything retries).
 //   - `ModelRequestGate`: a per-host queue for servers that run only a few requests at a time (Ollama, llama.cpp),
-//     so the waiting happens in the app, where Stop ends it and no URLSession timer counts it.
+//     so the waiting happens in the app, where Stop ends it and no URLSession timer counts it. A chat's own requests
+//     go before its subagents'.
 //   - `RouteCooldown`: when one chat hears "slow down" (a 429 with Retry-After, a used-up quota), every chat on the
 //     same route waits too, instead of each finding the limit on its own.
 
@@ -54,7 +55,8 @@ public enum ModelRequests {
 
 // MARK: - A queue per model server
 
-/// A cancellable first-come, first-served queue per host, for servers that can only run a few requests at a time.
+/// A cancellable queue per host, for servers that can only run a few requests at a time: first come, first served, with
+/// subagents' requests (`isSubagent`) behind the others (but never for ever, see `mostAheadOfASubagent`).
 ///
 /// A route with `maxParallelRequests` set takes a slot here before its request goes out, and gives it back when the
 /// reply ends (or fails, or is stopped). A route without it (the default — hosted services, and vLLM/SGLang, which
@@ -68,8 +70,14 @@ public final class ModelRequestGate: @unchecked Sendable {
     /// client's own request task (and the backups' through `FailoverClient`) without changing the stream's events.
     @TaskLocal public static var waitObserver: (@Sendable (Int?) -> Void)? = nil
 
+    /// Whether the requests made here are a subagent's. They queue behind every request that isn't, so on a server
+    /// with few slots the chat the user is talking to is answered before its subagents. Set as a task-local around a
+    /// subagent's whole run; the client's own request task (and a backup's through `FailoverClient`) inherits it.
+    @TaskLocal public static var isSubagent: Bool = false
+
     private struct Waiter {
         let id: UInt64
+        let isSubagent: Bool
         let continuation: CheckedContinuation<Void, Error>
         let reporter: WaitReporter?
     }
@@ -106,10 +114,32 @@ public final class ModelRequestGate: @unchecked Sendable {
         }
     }
 
+    /// How many requests in a row may go ahead of a waiting subagent's. With one chat it never comes to that: between
+    /// two of its requests the slot is free for its subagents. Several chats that keep a server busy could hold a
+    /// subagent off for ever, though, and with it the chat that waits for its report.
+    static let mostAheadOfASubagent = 4
+
     private struct Lane {
         var limit: Int
         var running = 0
         var queue: [Waiter] = []
+        /// How many got a slot since a subagent's request, waiting all the while, last did.
+        var ahead = 0
+
+        /// Whose turn it is: the first in line, or the first subagent's once enough others have gone ahead of it.
+        mutating func next() -> Waiter? {
+            guard let first = queue.first else { return nil }
+            guard !first.isSubagent, let subagent = queue.firstIndex(where: \.isSubagent) else {
+                ahead = 0
+                return queue.removeFirst()
+            }
+            if ahead >= ModelRequestGate.mostAheadOfASubagent {
+                ahead = 0
+                return queue.remove(at: subagent)
+            }
+            ahead += 1
+            return queue.removeFirst()
+        }
     }
 
     private let lock = NSLock()
@@ -159,6 +189,7 @@ public final class ModelRequestGate: @unchecked Sendable {
         guard let limit, limit > 0 else { return Slot(nil) }
         try Task.checkCancellation()
         let reporter = Self.waitObserver.map { WaitReporter($0) }
+        let isSubagent = Self.isSubagent
         // However the wait ends, the chat hears it is over (when it heard it was waiting).
         defer { reporter?.finish() }
         let id: UInt64 = lock.withLock {
@@ -167,7 +198,7 @@ public final class ModelRequestGate: @unchecked Sendable {
         }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                enum Outcome { case run, cancelled, queued(ahead: Int, stamp: UInt64) }
+                enum Outcome { case run, cancelled, queued(ahead: Int, stamp: UInt64, last: Bool) }
                 // Cancellation is checked under the lock: a cancel that lands before the waiter is queued is seen
                 // here, and one that lands after finds it in the queue (`onCancel` below takes the same lock).
                 let outcome: Outcome = lock.withLock {
@@ -179,15 +210,22 @@ public final class ModelRequestGate: @unchecked Sendable {
                         lanes[key] = lane
                         return .run
                     }
-                    lane.queue.append(Waiter(id: id, continuation: continuation, reporter: reporter))
+                    // A subagent's request goes to the end; any other one before the first subagent's.
+                    let place = isSubagent ? lane.queue.count
+                        : lane.queue.firstIndex(where: \.isSubagent) ?? lane.queue.count
+                    lane.queue.insert(Waiter(id: id, isSubagent: isSubagent, continuation: continuation, reporter: reporter),
+                                      at: place)
                     lanes[key] = lane
                     nextStamp &+= 1
-                    return .queued(ahead: lane.queue.count - 1, stamp: nextStamp)
+                    return .queued(ahead: place, stamp: nextStamp, last: place == lane.queue.count - 1)
                 }
                 switch outcome {
                 case .run: continuation.resume()
                 case .cancelled: continuation.resume(throwing: CancellationError())
-                case .queued(let ahead, let stamp): reporter?.report(ahead, stamp: stamp)
+                case .queued(let ahead, let stamp, let last):
+                    reporter?.report(ahead, stamp: stamp)
+                    // The ones it went ahead of moved back.
+                    if !last { announcePositions(key) }
                 }
             }
         } onCancel: {
@@ -214,8 +252,8 @@ public final class ModelRequestGate: @unchecked Sendable {
         lock.withLock {
             guard var lane = lanes[key] else { return }
             lane.running = max(0, lane.running - 1)
-            while lane.running < lane.limit, !lane.queue.isEmpty {
-                admitted.append(lane.queue.removeFirst())
+            while lane.running < lane.limit, let waiter = lane.next() {
+                admitted.append(waiter)
                 lane.running += 1
             }
             lanes[key] = lane.running == 0 && lane.queue.isEmpty ? nil : lane
@@ -251,8 +289,27 @@ public final class RouteCooldown: @unchecked Sendable {
 
     private let lock = NSLock()
     private var holds: [String: Hold] = [:]
+    private var observers: [UInt64: @Sendable (String) -> Void] = [:]
+    private var lastObserver: UInt64 = 0
 
     public init() {}
+
+    /// Have `handler` told the key of every route that starts to rest, or rests longer than it was going to: on the
+    /// thread that heard the server say so, and never with the lock held (it may ask `active`). The fleet uses it to
+    /// give such a server fewer subagents (see `AgentFleet`). Returns the ticket `stopObserving` takes.
+    func observe(_ handler: @escaping @Sendable (String) -> Void) -> UInt64 {
+        lock.withLock {
+            lastObserver &+= 1
+            observers[lastObserver] = handler
+            return lastObserver
+        }
+    }
+
+    func stopObserving(_ ticket: UInt64) {
+        // Taken out under the lock, let go of after it: what a handler holds may be freed with it.
+        let handler = lock.withLock { observers.removeValue(forKey: ticket) }
+        _ = handler
+    }
 
     /// The route a cool-down covers: the server and the key used on it (a rate limit belongs to the key), never
     /// the key itself.
@@ -267,12 +324,14 @@ public final class RouteCooldown: @unchecked Sendable {
     public func hold(_ key: String, for seconds: TimeInterval, status: Int, body: String, now: Date = Date()) {
         guard seconds > 0 else { return }
         let until = now.addingTimeInterval(seconds)
-        lock.withLock {
+        let tell: [@Sendable (String) -> Void] = lock.withLock {
             // Expired holds go as new ones come, so the table stays the size of the routes in trouble.
             holds = holds.filter { $0.value.until > now }
-            if let current = holds[key], current.until >= until { return }
+            if let current = holds[key], current.until >= until { return [] }
             holds[key] = Hold(until: until, status: status, body: body)
+            return Array(observers.values)
         }
+        for handler in tell { handler(key) }
     }
 
     /// The hold on `key` now, if it still runs.

@@ -59,7 +59,7 @@ public enum SlashCommand: Equatable, Sendable {
         .init(usage: "/skill <name>|new <what>", summary: "Select/deselect a skill for this chat, or have the model write a new one"),
         .init(usage: "/queue", summary: "Start the task queue — it works queued tasks one at a time, unattended"),
         .init(usage: "/git-sync on|off", summary: "Keep this chat's branch synced with origin before turns (fetch/pull/push, never force)"),
-        .init(usage: "/agents", summary: "Show the model servers subagents run on, how busy each is, and what is running now"),
+        .init(usage: "/agents", summary: "Show where subagents run (or that they are off), how busy each server is, and what is running now"),
         .init(usage: "/awake [on|off|display]", summary: "Keep the computer from sleeping while it's on (display: keep the screen on too)"),
         .init(usage: "/periscope [on|off|export]", summary: "Record open-model chats for Periscope training, or export this chat's capture now"),
         .init(usage: "/teach [fact]", summary: "Teach your private models: add a fact to your knowledge pack, or (bare) have the model propose facts from this chat"),
@@ -128,7 +128,8 @@ public enum GoalProtocol {
         GOAL: \(goal)
 
         Work on this goal autonomously until it is completely done. Use your tools; plan with `todo_write` \
-        for multi-step work; verify results (build, run, test, re-read files) instead of assuming.
+        for multi-step work, and tick each step as soon as it is done and checked; verify results (build, run, \
+        test, re-read files) instead of assuming.
         You will be prompted to continue after every reply, so it is fine to stop and resume in steps — \
         but do not stop to ask for confirmation of things you can decide or check yourself.
 
@@ -213,7 +214,8 @@ public enum GoalProtocol {
         [Goal round \(round)] \(why)
         GOAL (unchanged): \(goal)
 
-        Check what remains against the goal and continue. If everything is done, verify it one last time and \
+        Check what remains against the goal and continue. If you have a plan, bring it up to date with \
+        `todo_write` first. If everything is done, verify it one last time and \
         finish with a line containing exactly `\(completeMarker)` — the loop keeps going until you write that line. \
         If you are blocked on the user, finish with `\(blockedMarker): <what you need>`.
         """

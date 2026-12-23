@@ -18,7 +18,113 @@ The Mac app is ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
-## What's new in 0.25.0 — a picture of what a goal made, and chats that run until they're done
+## What's new in 0.26.0 — subagents on the model you already use, plans that keep up, and pictures of the work
+
+**Allow subagents, per provider**
+
+- **The primary can run its own subagents.** Every model in **Settings ▸ AI
+  Models** has a **Subagent** switch, the primary included. With one provider,
+  the chat hands out parts of a job and they run side by side, next to it,
+  under the same address and key.
+- **How many, and which model.** Under each model that allows subagents you
+  set how many work at a time, and optionally another model of the same
+  provider for them, a cheaper or faster one. The route's editor has the same
+  in a **Subagents** section.
+- **Off means off.** Your choice is remembered whichever model leads. When no
+  model allows subagents, the chat isn't offered them at all. The card in
+  Settings, the model menu and `/agents` say where subagents run, or that they
+  are off and how to turn them on.
+- **Nothing changes until you choose.** A model you never set this for behaves
+  as before: the primary runs subagents, the others don't.
+
+**Work that doesn't collide**
+
+- **Agents name their files.** A file one agent is changing is refused to the
+  others until it is done, in every chat that works in that folder. Subagents
+  can't switch branches, stash or reset while others are at work in it.
+- **`delegate` puts tasks in order.** Tasks that name the same file, or need
+  another's result, run one after the other; the rest run side by side. The
+  report lists the files each one changed.
+- **A provider that says "slow down" is listened to.** It gets no new subagents
+  until it has rested, then fewer at a time, building up again. The chat you are
+  talking to is answered before its subagents, and chats share the places.
+- **The bar above the composer** no longer says subagents wait for a server while
+  they work on the only one there is.
+
+**New chats and the prompt box**
+
+- **A new chat you do nothing in goes away** when you leave it, and empty ones
+  from before are cleared at launch. A chat with anything in it stays.
+- **The prompt box keeps what you typed**, separately for each chat. In a new
+  chat it is kept for the mode and project you are in, and waits in your next
+  new chat there, after a relaunch too. It never shows up in another project.
+- **Clear it in one click.** The eraser beside Send wipes the text, pictures,
+  files and folders. **⌥⌘⌫** does the same, and **⌘Z** brings the text back.
+- **Agent Mode to Automations works again.** ⌘4 from Agent Mode used to land in
+  Chat or Code.
+
+**See the work after each iteration**
+
+- **The chat shows how it looks now.** When a message, or a round of a `/goal`,
+  changed something you can see, a card under the reply shows it: "Screenshot
+  of localhost:3000". If the agent hadn't looked at its work after the last
+  change, it is asked to do so once before it finishes.
+- **A video when it moves.** Games and animations are recorded for a few
+  seconds instead.
+- **Only pictures of the work.** A page from your Mac or your network, a window,
+  a picture file, a simulator or a phone. Not a website it read up on, and not
+  files that a `git pull` brought.
+- **No new questions.** The agent uses only what the chat may do already. When
+  a picture needs your permission, or the agent couldn't take one, the chat
+  offers **Take Screenshot** or **Record Video** above the message box, now
+  after ordinary messages too.
+- **Your choice.** **Settings ▸ General ▸ Show the work after each iteration**:
+  **Automatically**, **Ask** or **Off**. It replaces the switch for the offer
+  after a goal; if you had that off, this is off. The pictures use the chat's
+  model and can add a few steps, five minutes at most. **Stop** ends only that:
+  the reply, or the finished goal, stays.
+- **Kept with the chat,** and deleted with it. The oldest recordings that are on
+  no card are cleared out once they fill 2 GB.
+- **Opening a picture in the project** no longer asks to see your screen.
+
+**Videos of what moves**
+
+- **The agent can record a short video** of a game, an animation or a drag, and
+  you play it in the chat. It opens in a popup, plays round and round, and has
+  **Save…**. It is still there after a relaunch.
+- **It plays while it records.** The agent can hold keys, click and drag during
+  the clip, so a game is shown being played. If you switch to another app, the
+  keys stop.
+- **Windows, simulators, emulators and phones** can be recorded, up to 20
+  seconds. A video or GIF the work made itself is shown too.
+- **Permissions are as before.** Recording counts as looking at the screen, and
+  keys and clicks as using the keyboard and mouse. Your model gets a few frames,
+  never the video.
+
+**A plan that keeps up**
+
+- **Steps are ticked as they are done.** The agent marks the step it is on and
+  ticks it once it is done and checked. Each tick leaves a line in the chat,
+  such as "✓ Step 2 of 5: Add the option".
+- **See where it is.** While it works, a line above the message box says "Step
+  3 of 6" and what that is. Click it to open the plan.
+- **No plan left half-finished by accident.** An agent that forgets its plan is
+  reminded, and before a run ends it is asked once to settle the steps still
+  open. It isn't asked when it has a question for you.
+- **It says how it ended.** "All 6 steps done", or "Ended with 2 of 6 steps
+  open". Vision never ticks a step for the agent.
+- **The plan stays with the chat** after a relaunch, and "continue" goes on
+  with it, also after a question in between. Saying "looks good, build it" to a
+  plan counts too.
+
+**Model Workshop**
+
+- **It asks Periscope what a model can do** instead of going by a list. With a
+  Periscope newer than 0.2.0, large models such as Qwen4 and GLM-5.3-Flash are
+  trained on your Mac as a small adapter, and the workshop says how long that
+  takes before it starts.
+
+## Also new since 0.24.0 (0.25.0 was not released) — a picture of what a goal made, and chats that run until they're done
 
 **See the result**
 

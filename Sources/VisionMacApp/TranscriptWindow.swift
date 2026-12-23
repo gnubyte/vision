@@ -148,7 +148,7 @@ struct TranscriptWindow: Equatable {
     static func canStart(_ entries: [ChatEntry], at index: Int) -> Bool {
         guard index > 0 else { return true }
         let entry = entries[index]
-        if case .todos = entry.kind { return false }
+        if entry.todos != nil { return false }
         if entry.message?.steer == .waiting { return false }
         return !(TranscriptLayout.foldable(entry) && TranscriptLayout.foldable(entries[index - 1]))
     }

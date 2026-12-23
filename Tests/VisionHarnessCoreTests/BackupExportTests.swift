@@ -88,6 +88,25 @@ final class BackupExportTests: XCTestCase {
         XCTAssertEqual(Set(names), ["app-support/Vision", "app-support/DSHMac", "openclaw", "preferences"])
     }
 
+    /// Every clip an agent recorded can be gigabytes. The ones on a chat's card are kept beside them, and those go in.
+    func testTheTakesOfClipsStayOut() throws {
+        let folder = FleetTestDirectory("vision-takes")
+        defer { folder.remove() }
+        try folder.write("Vision/attachments/work/chat-1/a.mp4", "on a card")
+        try folder.write("Vision/attachments/work/chat-1/takes/a.mp4", "on a card")
+        try folder.write("Vision/attachments/work/chat-1/takes/b.mp4", "a try")
+        try folder.write("Vision/notes/takes/c.txt", "somebody's own")
+        let from = folder.url.appendingPathComponent("Vision"), to = folder.url.appendingPathComponent("copy")
+        try BackupExport.copyTree(from: from, to: to, skippingTakes: true)
+        func isThere(_ path: String) -> Bool { FileManager.default.fileExists(atPath: to.appendingPathComponent(path).path) }
+        XCTAssertTrue(isThere("attachments/work/chat-1/a.mp4"))
+        XCTAssertFalse(isThere("attachments/work/chat-1/takes"))
+        XCTAssertTrue(isThere("notes/takes/c.txt"))
+        // The safety copy an import makes leaves nothing out.
+        try BackupExport.copyTree(from: from, to: to)
+        XCTAssertTrue(isThere("attachments/work/chat-1/takes/b.mp4"))
+    }
+
     func testKeychainItemsLandInItemsJSON() async throws {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home) }

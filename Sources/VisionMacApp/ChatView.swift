@@ -169,6 +169,7 @@ private struct TranscriptView: View {
         let running = session.running
         let streamingID = session.streamingID
         let planPanelOpen = model.config.planPanelOpen
+        let planLive = session.planIsLive
         let workspaceURL = session.workspaceURL
         let lastID = entries.last?.id
         // Only the window's rows are laid out (and diffed on each streamed chunk): a page or two, not the whole chat.
@@ -207,6 +208,7 @@ private struct TranscriptView: View {
                                          masked: entry.message == nil ? nil : session.masked[entry.id],
                                          retryPrompt: entry.id == lastID ? retryPrompt : nil,
                                          planPanelOpen: planPanelOpen,
+                                         planLive: entry.todos != nil && planLive,
                                          workspaceURL: workspaceURL)
                                     .equatable()
                             case .tools(let group):
@@ -409,17 +411,18 @@ enum TranscriptLayout {
     static let toolGap: CGFloat = 4
 
     /// Whether an entry can fold into a run: a tool call that finished, worked or not. A skill being used and a call
-    /// that captured pictures stay on their own (they have something to show).
+    /// that captured pictures or a clip stay on their own (they have something to show).
     static func foldable(_ entry: ChatEntry) -> Bool {
         guard case .tool(let activity) = entry.kind else { return false }
         return activity.isFinished && activity.name != UseSkillTool.name && activity.images.isEmpty
+            && activity.clips.isEmpty
     }
 
     /// A call still running: not drawn in the transcript (the working row names it), and it doesn't break the run
     /// it sits in — when it finishes it joins the same line.
     static func inFlight(_ entry: ChatEntry) -> Bool {
         guard case .tool(let activity) = entry.kind else { return false }
-        return !activity.isFinished && activity.images.isEmpty
+        return !activity.isFinished && activity.images.isEmpty && activity.clips.isEmpty
     }
 
     /// `keepOut`: tool calls whose card the user opened, which stay on their own rather than fold into a run under
@@ -500,31 +503,26 @@ private struct ChatComposer: View {
     /// Skills offered in the "/" autocomplete, loaded when the user starts typing a command.
     @State private var slashSkills: [Skill] = []
     @State private var slashSkillsRevision = -1
-    /// Draft autosave: keystrokes land on disk a couple of seconds after the
-    /// last one, so a crash or restart never loses an unsent prompt.
+    /// Draft autosave: keystrokes land on disk a moment after the last one, so
+    /// a crash or restart never loses an unsent prompt.
     @State private var draftSaveTask: Task<Void, Never>?
-    /// A draft restored from disk for this chat (shown with a Clear button).
-    @State private var restoredDraft = false
-    /// Attachments queued in other chats, kept while this view shows a different one.
-    @State private var attachmentStash: [String: [MessageAttachment]] = [:]
     /// Folders waiting in the box as chips ("Add Folder…"): they join the chat with the next message, which ends with
     /// a line for each (see `ChatFolders`).
     @State private var folders: [String] = []
-    /// Folder chips waiting in other chats' boxes.
-    @State private var folderStash: [String: [String]] = [:]
     /// Files linked by path (pasted or dropped from Finder): chips in the box, an "Attached file: /path" line each in
-    /// the message (see `ComposerLinks`). Those waiting in other chats' boxes are stashed like the folders.
+    /// the message (see `ComposerLinks`).
     @State private var fileLinks: [String] = []
-    @State private var fileLinkStash: [String: [String]] = [:]
+    /// The chat whose box this is showing. It is `session`, except for the moment between another chat coming up and
+    /// its box being opened here: what is typed until then is still the chat's before.
+    @State private var boxOwner: String?
+    /// The prompt's text view, for changes ⌘Z takes back (see `clearPrompt`).
+    @State private var editor = ComposerEditor()
     /// ⌃↑/⌃↓ (or ⌥⌘↑/⌥⌘↓) in the composer: the walk through the prompts sent before.
     @State private var recall = PromptRecall()
     /// Pictures and files the prompt's text names by path ("Attached image: /…", a recalled prompt): cards in the
     /// tray, read a moment after typing stops (`ComposerReferences`).
     @State private var referenced: [ComposerLink] = []
     @State private var references = ComposerReferences()
-    /// Where each picture and file waiting in the box is kept on disk (by `trayID`), so the saved draft can name
-    /// them by path and a relaunch brings them back as lines.
-    @State private var keptTray: [String: String] = [:]
     /// Pictures the prompt names by path are being read to go with it (see `send`).
     @State private var sendingPictures = false
     /// The run has been stopping for a while: the hourglass becomes Force Stop (see `stopButton`).
@@ -548,17 +546,10 @@ private struct ChatComposer: View {
             insertMention(mention)
             model.code.pendingMention = nil
         }
-        .onAppear {
-            // Restore an unsent draft this chat had when it was last closed.
-            let saved = ComposerLinks.restore(transport.savedDraft(session.id), chips: chipLinks)
-            if !saved.isEmpty, draft.isEmpty {
-                draft = saved
-                restoredDraft = true
-            }
-            takeReturnedDraft()
-        }
+        // What waits unsent in this chat (or, in a new one, in this mode and project).
+        .onAppear { openBox() }
         .onChange(of: draft) { _, text in
-            scheduleDraftSave(text)
+            keepBox()
             references.update(text) { referenced = $0 }
             // Typing over a recalled prompt keeps it: the walk is over.
             if recall.isBrowsing, text != recall.shown { recall.end() }
@@ -567,47 +558,39 @@ private struct ChatComposer: View {
         // "Read replies aloud" (ReadAloud.swift): the chat on screen finished a turn.
         .onChange(of: SpeechReader.Turn(session: session.id, running: session.running)) { was, now in
             if was.session == now.session, was.running, !now.running { SpeechReader.shared.turnEnded(in: session) }
+            // A new chat's first turn began (from the box or not): what is still in the box is this chat's now.
+            if now.running, boxOwner == now.session { transport.saveBox(for: now.session) }
         }
         // A chip added or taken off changes what the kept draft spells out, even with nothing typed.
-        .onChange(of: folders) { _, _ in scheduleDraftSave(draft) }
-        .onChange(of: fileLinks) { _, _ in scheduleDraftSave(draft) }
-        .onChange(of: attachments.map(\.trayID)) { _, _ in keepTrayForDraft() }
+        .onChange(of: [folders, fileLinks]) { _, _ in keepBox() }
+        .onChange(of: attachments.map(\.trayID)) { _, _ in keepBox() }
+        // Session ▸ Clear Prompt.
+        .onChange(of: model.clearPromptRequests) { _, _ in clearPrompt() }
         .onChange(of: model.pendingHistorySteps) { _, steps in
             // The screenshot mode walks the history the way the keys do.
             guard let steps else { return }
             for _ in 0..<abs(steps) { _ = stepHistory(steps > 0 ? 1 : -1) }
             model.pendingHistorySteps = nil
         }
-        .onChange(of: session.id) { oldID, newID in
-            // The chat changed under this view. What was typed for the previous chat is saved now — the autosave
-            // that was pending for it is about to be replaced by the new chat's — and its queued attachments wait
-            // with it instead of going out with the next chat's message.
-            draftSaveTask?.cancel()
-            transport.saveDraft(oldID, draftForDisk)
-            attachmentStash[oldID] = attachments.isEmpty ? nil : attachments
-            folderStash[oldID] = folders.isEmpty ? nil : folders
-            fileLinkStash[oldID] = fileLinks.isEmpty ? nil : fileLinks
-            attachments = attachmentStash[newID] ?? []
-            folders = folderStash[newID] ?? []
-            fileLinks = fileLinkStash[newID] ?? []
+        .onChange(of: session.id) { _, _ in
+            // The chat changed under this view. What was typed for the previous chat is saved now, and what it had
+            // attached waits with it instead of going out with this chat's message.
+            closeBox()
             // The other chat may be in another project, with other skills.
             slashSkills = []
             slashSkillsRevision = -1
-            let saved = ComposerLinks.restore(transport.savedDraft(newID), chips: chipLinks)
-            draft = saved
-            restoredDraft = !saved.isEmpty
             recall.reset(items: [])
-            takeReturnedDraft()
+            openBox()
         }
-        .onDisappear {
-            // Leaving the view (another mode, the window closing): don't wait for the autosave.
-            draftSaveTask?.cancel()
-            transport.saveDraft(session.id, draftForDisk)
-        }
+        // Leaving the view (another mode, the window closing): don't wait for the autosave.
+        .onDisappear { closeBox() }
         .onChange(of: model.pendingComposerText) { _, text in
             guard let text else { return }
-            draft = text
-            composerHeight = min(max(ComposerField.minHeight, 90), ComposerField.maxHeight)
+            // As an edit of the field, so ⌘Z brings back what was being typed.
+            if !editor.replace(draft, with: text) {
+                draft = text
+                composerHeight = min(max(ComposerField.minHeight, 90), ComposerField.maxHeight)
+            }
             model.pendingComposerText = nil
         }
         .onChange(of: model.pendingComposerAttachments) { _, items in
@@ -618,52 +601,74 @@ private struct ChatComposer: View {
         }
     }
 
-    /// Persist the draft a couple of seconds after typing stops. Sent prompts
-    /// clear it (see `send`).
-    private func scheduleDraftSave(_ text: String) {
+    // MARK: - What waits in the box
+
+    /// What is in the box, as it shows.
+    private var box: PromptBox {
+        PromptBox(text: draft, attachments: attachments, folders: folders, fileLinks: fileLinks)
+    }
+
+    /// What is kept of it: while an earlier prompt is only being looked at, the words typed before that, not a prompt
+    /// that was sent already.
+    private var unsent: PromptBox {
+        var kept = box
+        kept.text = recall.typed(draft)
+        return kept
+    }
+
+    /// Show what waits unsent in the chat on screen. A new chat nobody has used shows what was last typed in a new chat
+    /// of this mode and project (see PromptBox.swift).
+    private func openBox() {
+        let saved = transport.openBox(for: session)
+        boxOwner = session.id
+        draft = saved.text
+        attachments = saved.attachments
+        folders = saved.folders
+        fileLinks = saved.fileLinks
+        // Also when both boxes hold the same words, or none: ⌘Z must not bring the other chat's text into this one.
+        editor.forgetUndo()
+        takeReturnedDraft()
+    }
+
+    /// The box changed: remember it now, and have it on disk a moment after typing stops. (What is on screen, never
+    /// what a change brought: that may be from the chat before.)
+    private func keepBox() {
+        guard let owner = boxOwner else { return }
+        transport.keepBox(unsent, for: owner)
         draftSaveTask?.cancel()
-        let sessionID = session.id
         draftSaveTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 700_000_000)
             guard !Task.isCancelled else { return }
-            transport.saveDraft(sessionID, forDisk(text))
-            if !text.isEmpty { restoredDraft = false }
+            transport.saveBox(for: owner)
         }
     }
 
-    /// The folder and file chips in the box, as links — and the pictures and files waiting there that are kept on
-    /// disk, as the "Attached image:" / "Attached file:" lines a draft saved for a relaunch names them by.
-    private var chipLinks: [ComposerLink] {
-        folders.map(ComposerLink.folder) + fileLinks.map(ComposerLink.file)
-            + attachments.compactMap { item in
-                keptTray[item.trayID].map { item.kind == .image ? ComposerLink.image($0) : ComposerLink.file($0) }
-            }
+    /// This view is done with the box it shows: everything in it is saved now.
+    private func closeBox() {
+        draftSaveTask?.cancel()
+        guard let owner = boxOwner else { return }
+        transport.keepBox(unsent, for: owner)
+        transport.closeBox(for: owner)
+        boxOwner = nil
     }
 
-    /// Keep what waits in the box on disk (off the main thread), for the saved draft (`chipLinks`).
-    private func keepTrayForDraft() {
-        let waiting = attachments.filter { keptTray[$0.trayID] == nil }
-        guard !waiting.isEmpty else { return }
-        let store = transport.attachments
-        Task { @MainActor in
-            let kept = await Task.detached(priority: .utility) {
-                waiting.map { (id: $0.trayID, path: store.reference($0).path) }
-            }.value
-            for item in kept { if let path = item.path { keptTray[item.id] = path } }
-            scheduleDraftSave(draft)
-        }
+    /// Empty the box, and forget what was saved of it: the words, pictures, files and folders, in one go. The words go
+    /// as an edit of the field, so ⌘Z brings them back.
+    private func clearPrompt() {
+        guard composerEnabled, !box.isEmpty else { return }
+        recall.end()
+        _ = editor.replace(draft, with: "")
+        emptyBox()
     }
 
-    /// The draft as it is kept on disk: its chips written out as their lines, so a chat opened after a relaunch
-    /// brings the full paths back in the text (`ComposerLinks.restore` takes them off again while the chips are
-    /// still in the box).
-    private var draftForDisk: String { forDisk(draft) }
-
-    /// `text` with the chips written out. Without chips it is kept exactly as typed (`compose` trims the end, which
-    /// would eat a newline still being typed).
-    private func forDisk(_ text: String) -> String {
-        let links = chipLinks
-        return links.isEmpty ? text : ComposerLinks.compose(text, links: links)
+    /// Nothing waits in the box any more, on screen or on disk: it was sent, or cleared.
+    private func emptyBox() {
+        draftSaveTask?.cancel()
+        draft = ""
+        attachments = []
+        folders = []
+        fileLinks = []
+        transport.clearBox(for: boxOwner ?? session.id)
     }
 
     // MARK: - Composer
@@ -676,9 +681,11 @@ private struct ChatComposer: View {
                 GoalBanner(goal: goal, session: session)
             } else if let checkpoint = session.goalCheckpoint, !session.running {
                 GoalResumeBanner(checkpoint: checkpoint, session: session)
-            } else if let offer = session.screenshotOffer, !session.running {
+            } else if let offer = session.screenshotOffer, !session.running, session.runningBackgroundJobs.isEmpty,
+                      model.config.workPictures != .off {
                 ScreenshotOfferBanner(offer: offer, session: session)
             }
+            PlanStrip(session: session)
             // Always here, and nothing while no subagent runs: only the bar reads the subagents, which change with
             // every one of their tool calls, so those redraw the bar and not the composer.
             SubagentsBar(session: session)
@@ -707,7 +714,7 @@ private struct ChatComposer: View {
 
                 ComposerField(text: $draft, height: $composerHeight,
                               isEnabled: composerEnabled, onSubmit: send, onHistory: stepHistory,
-                              onMedia: take)
+                              onMedia: take, editor: editor)
                     .frame(height: composerHeight)
                     .overlay(alignment: .topLeading) {
                         if draft.isEmpty {
@@ -762,21 +769,6 @@ private struct ChatComposer: View {
                     ModelMenu(session: session)
                     ThinkingMenu(session: session)
                     SkillsButton(session: session)
-                    // The unsent prompt is saved every couple of seconds. A draft brought back from disk can be
-                    // cleared (with the field) in one click; one being typed is cleared the usual way.
-                    if restoredDraft {
-                        Button {
-                            draft = ""
-                            restoredDraft = false
-                            transport.clearDraft(session.id)
-                        } label: {
-                            Image(systemName: "eraser")
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
-                        .help("Clear the draft brought back from last time (unsent prompts are saved automatically every few seconds)")
-                        .accessibilityLabel("Clear draft")
-                    }
                     // (Adding a folder and sending to Guardian are in the + menu; the project is in the
                     // window's toolbar. They are not repeated here: this row is the model and how it runs.)
                 }
@@ -794,9 +786,25 @@ private struct ChatComposer: View {
             .layoutPriority(1)
             // A model change (or the first look) asks the server what window it serves; the meter follows the answer.
             .task(id: transport.activeModelID ?? "") { transport.ensureContextProbe() }
+            // Beside Send, not among the controls that scroll away in a narrow window.
+            if !box.isEmpty { eraser }
             sendButtons
         }
         .font(Theme.metaFont)
+    }
+
+    /// Wipes the box clean in one click, whenever something is in it.
+    private var eraser: some View {
+        Button(action: clearPrompt) {
+            Image(systemName: "eraser")
+                .frame(width: 20, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .disabled(!composerEnabled)
+        .help("Clear the prompt: the text, pictures, files and folders in the box (⌥⌘⌫). ⌘Z brings the text back.")
+        .accessibilityLabel("Clear prompt")
     }
 
     /// The field takes typing while the chat is idle, and while anything runs that isn't stopping: a turn that takes
@@ -956,7 +964,9 @@ private struct ChatComposer: View {
         guard let text = session.returnedDraft else { return }
         session.returnedDraft = nil
         guard !text.isEmpty else { return }
-        draft = draft.isEmpty ? text : text + "\n\n" + draft
+        // (Not an earlier prompt that is only being looked at.)
+        let typed = recall.typed(draft)
+        draft = typed.isEmpty ? text : text + "\n\n" + typed
         recall.end()
     }
 
@@ -1019,13 +1029,7 @@ private struct ChatComposer: View {
                          : "Pictures not found, so their lines went as plain text: \(names)")
         }
         recall.end()
-        draftSaveTask?.cancel()
-        draft = ""
-        attachments = []
-        folders = []
-        fileLinks = []
-        transport.clearDraft(session.id)
-        restoredDraft = false
+        emptyBox()
         scroll.userSent()
     }
 
@@ -1037,7 +1041,7 @@ private struct ChatComposer: View {
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.image]
         guard panel.runModal() == .OK else { return }
-        for url in panel.urls { stage(url, kind: .image) }
+        for url in panel.urls { stage(url, kind: .image, in: boxPlace) }
     }
 
     /// Pick a file (or folder) from disk and stage it as an attachment; a folder becomes a folder chip.
@@ -1049,9 +1053,9 @@ private struct ChatComposer: View {
         guard panel.runModal() == .OK else { return }
         for url in panel.urls {
             if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
-                stageFolders([url.path])
+                stageFolders([url.path], in: boxPlace)
             } else {
-                stage(url, kind: .file)
+                stage(url, kind: .file, in: boxPlace)
             }
         }
     }
@@ -1066,18 +1070,17 @@ private struct ChatComposer: View {
         panel.message = "Folders this chat also works in. They join it with your next message."
         if let project = session.workspaceURL { panel.directoryURL = project.deletingLastPathComponent() }
         guard panel.runModal() == .OK else { return }
-        stageFolders(panel.urls.map(\.path))
+        stageFolders(panel.urls.map(\.path), in: boxPlace)
     }
 
     /// Folder chips, each once; one too wide to work in (the whole disk, the home folder…) is refused with a note.
-    private func stageFolders(_ paths: [String]) {
+    private func stageFolders(_ paths: [String], in place: BoxPlace?) {
         for path in paths {
             if let reason = ChatFolders.refusal(path) {
                 session.note(reason)
                 continue
             }
-            let folder = ChatFolders.normalize(path)
-            if !folders.contains(folder) { folders.append(folder) }
+            put(PromptBox(folders: [ChatFolders.normalize(path)]), in: place)
         }
     }
 
@@ -1089,37 +1092,59 @@ private struct ChatComposer: View {
             let number = attachments.filter { $0.kind == .image }.count + 1
             stageImage(data, name: "Pasted Image \(number).png")
         case .files(let urls):
+            let place = boxPlace
             Task { @MainActor in
                 for (url, role) in await ComposerPasteboard.roles(of: urls) {
                     switch role {
-                    case .folder: stageFolders([url.path])
-                    case .image: stage(url, kind: .image)
-                    case .file:
-                        let file = ChatFolders.normalize(url.path)
-                        if !fileLinks.contains(file) { fileLinks.append(file) }
+                    case .folder: stageFolders([url.path], in: place)
+                    case .image: stage(url, kind: .image, in: place)
+                    case .file: put(PromptBox(fileLinks: [ChatFolders.normalize(url.path)]), in: place)
                     }
                 }
             }
         }
     }
 
+    /// The box on screen, for something that takes a moment to read (see `put`).
+    private var boxPlace: BoxPlace? {
+        boxOwner.flatMap { transport.place(of: $0) }
+    }
+
+    /// Put pictures, files and folders into the box they were meant for: this one, or, when another chat came up while
+    /// they were read, the one that was here then. `byContent`: a picture that is there under another name counts as
+    /// there.
+    private func put(_ cards: PromptBox, in place: BoxPlace?, byContent: Bool = false) {
+        if let place, !transport.shows(place, in: boxOwner) {
+            transport.add(cards, to: place)
+            return
+        }
+        for item in cards.attachments {
+            let known = attachments.contains { $0.data == item.data && (byContent || $0.name == item.name) }
+            if !known { attachments.append(item) }
+        }
+        for folder in cards.folders where !folders.contains(folder) { folders.append(folder) }
+        for file in cards.fileLinks where !fileLinks.contains(file) { fileLinks.append(file) }
+    }
+
     /// Picture data from the clipboard, re-encoded to PNG off the main thread (as `stage` does a picture file).
     private func stageImage(_ data: Data, name: String) {
+        let place = boxPlace
         Task { @MainActor in
             let png = await Task.detached(priority: .userInitiated) { () -> Data? in
                 NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:])
                     ?? NSImage(data: data)?.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:))?
                         .representation(using: .png, properties: [:])
             }.value
-            guard let png, !attachments.contains(where: { $0.data == png }) else { return }
-            attachments.append(MessageAttachment(kind: .image, name: name, data: png))
+            guard let png else { return }
+            let picture = MessageAttachment(kind: .image, name: name, data: png)
+            put(PromptBox(attachments: [picture]), in: place, byContent: true)
         }
     }
 
     /// Read the file and, for images, re-encode to PNG so any model can see
     /// it. Runs off the main thread — a large screenshot re-encoded on the
     /// main thread would freeze the window mid-typing.
-    private func stage(_ url: URL, kind: MessageAttachment.Kind) {
+    private func stage(_ url: URL, kind: MessageAttachment.Kind, in place: BoxPlace?) {
         Task { @MainActor in
             let staged = await Task.detached(priority: .userInitiated) { () -> MessageAttachment? in
                 guard let data = try? Data(contentsOf: url) else { return nil }
@@ -1134,8 +1159,7 @@ private struct ChatComposer: View {
                 return MessageAttachment(kind: kind, name: name, data: data)
             }.value
             guard let staged else { return }
-            guard !attachments.contains(where: { $0.name == staged.name && $0.data == staged.data }) else { return }
-            attachments.append(staged)
+            put(PromptBox(attachments: [staged]), in: place)
         }
     }
 
@@ -1222,6 +1246,8 @@ struct ComposerField: NSViewRepresentable {
     var onHistory: ((Int) -> Bool)? = nil
     /// A picture or files pasted or dropped onto the field (see `ComposerTextView`); nil leaves them to the text system.
     var onMedia: ((ComposerMedia) -> Void)? = nil
+    /// Given the field's text view, for changes that can be undone (a new `text` can't be).
+    var editor: ComposerEditor? = nil
 
     static let minHeight: CGFloat = 32
     static let maxHeight: CGFloat = 180
@@ -1247,17 +1273,23 @@ struct ComposerField: NSViewRepresentable {
         (textView as? ComposerTextView)?.onMedia = onMedia
         (textView as? ComposerTextView)?.onSubmit = onSubmit
         context.coordinator.textView = textView
+        editor?.textView = textView
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? NSTextView else { return }
         context.coordinator.parent = self
+        editor?.textView = textView
         // Only push text and re-measure when the string actually changed:
         // SwiftUI re-evaluates this view on every keystroke-adjacent update,
         // and a TextKit layout of a very long draft per update freezes typing.
         let changed = textView.string != text
-        if changed { textView.string = text }
+        if changed {
+            textView.string = text
+            // Another chat's box, a sent prompt, a recalled one: ⌘Z must not put back into it what was typed before.
+            context.coordinator.undo.removeAllActions()
+        }
         textView.isEditable = isEnabled
         (textView as? ComposerTextView)?.onMedia = onMedia
         (textView as? ComposerTextView)?.onSubmit = onSubmit
@@ -1269,8 +1301,12 @@ struct ComposerField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerField
         weak var textView: NSTextView?
+        /// The prompt's own undo history, apart from the window's, so it can be dropped with the text it is about.
+        let undo = UndoManager()
 
         init(_ parent: ComposerField) { self.parent = parent }
+
+        func undoManager(for view: NSTextView) -> UndoManager? { undo }
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
@@ -1334,6 +1370,35 @@ struct ComposerField: NSViewRepresentable {
     }
 }
 
+/// Changes the prompt the way typing does, so ⌘Z takes the change back.
+@MainActor
+final class ComposerEditor {
+    weak var textView: NSTextView?
+
+    /// Put `text` in the place of the whole prompt, `current`, and the cursor in the field. False when there is no
+    /// field that takes it, or it still shows something else (another chat came up in this very update): ⌘Z would bring
+    /// that chat's text back here.
+    func replace(_ current: String, with text: String) -> Bool {
+        guard let textView, textView.isEditable, textView.string == current,
+              let storage = textView.textStorage else { return false }
+        let all = NSRange(location: 0, length: storage.length)
+        // A step of its own: ⌘Z brings back everything at once, not with the last word typed.
+        textView.breakUndoCoalescing()
+        guard textView.shouldChangeText(in: all, replacementString: text) else { return false }
+        storage.replaceCharacters(in: all, with: NSAttributedString(string: text, attributes: textView.typingAttributes))
+        textView.didChangeText()
+        textView.breakUndoCoalescing()
+        textView.window?.makeFirstResponder(textView)
+        return true
+    }
+
+    /// Another chat's box is about to show: nothing done in the one before can be undone here.
+    func forgetUndo() {
+        textView?.breakUndoCoalescing()
+        textView?.undoManager?.removeAllActions()
+    }
+}
+
 /// The composer's round send and stop buttons.
 private struct RoundButton: View {
     let symbol: String
@@ -1370,10 +1435,13 @@ private struct EntryRow: View, Equatable {
     /// The prompt to send again, on the last row only when it is an error and the chat is idle.
     let retryPrompt: String?
     let planPanelOpen: Bool
+    /// On the to-do list: the work it is for is still going on.
+    let planLive: Bool
     let workspaceURL: URL?
 
     nonisolated static func == (a: EntryRow, b: EntryRow) -> Bool {
         a.session === b.session && a.isStreaming == b.isStreaming && a.planPanelOpen == b.planPanelOpen
+            && a.planLive == b.planLive
             && a.retryPrompt == b.retryPrompt && a.masked == b.masked && a.workspaceURL == b.workspaceURL
             && a.entry == b.entry
     }
@@ -1426,7 +1494,9 @@ private struct EntryRow: View, Equatable {
             }
         case .todos(let items):
             // One quiet line; it opens to the list (the plan panel has it in full).
-            CollapsedTodoCard(items: items)
+            CollapsedTodoCard(items: items, live: planLive)
+        case .ticks(let ticks):
+            TicksRow(ticks: ticks)
         case .compaction(let note):
             CompactionCard(note: note)
         case .shots(let shots):
@@ -1727,6 +1797,9 @@ private struct ToolCard: View {
             if !activity.images.isEmpty {
                 ToolImageStrip(images: activity.images)
             }
+            if !activity.clips.isEmpty {
+                ToolClipStrip(clips: activity.clips)
+            }
 
             if expanded, let output = activity.output, !output.isEmpty {
                 // A build log can run to megabytes, and laying it out in one go froze the window: the first part
@@ -1952,9 +2025,30 @@ private struct SkillCard: View {
     }
 }
 
+/// "✓ Step 2 of 5: Add the option": what the agent ticked off its to-do list, at the point where it did.
+private struct TicksRow: View {
+    let ticks: PlanTicks
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.successTint)
+                .accessibilityLabel("Done")
+            Text(ticks.line)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.leading, Theme.gutter)
+    }
+}
+
 /// The agent's task list.
 private struct TodoCard: View {
     let items: [TodoItem]
+    let live: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -1962,7 +2056,7 @@ private struct TodoCard: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: item.status.icon)
                         .font(.system(size: 10))
-                        .foregroundStyle(item.status.tint)
+                        .foregroundStyle(item.status == .inProgress && !live ? .secondary : item.status.tint)
                     Text(item.content)
                         .font(.callout)
                         .strikethrough(item.status == .completed, color: .secondary)
@@ -1978,18 +2072,28 @@ private struct TodoCard: View {
     }
 }
 
-/// The to-do list as one quiet line — "To-do list · 3 of 7 done ›" — that opens to the items.
+/// The to-do list as one quiet line — "To-do list · 3 of 7 steps done ›" — that opens to the items. Once every step
+/// is done it says that with a check mark; when the work ended before, it says how many are open.
 private struct CollapsedTodoCard: View {
     let items: [TodoItem]
+    /// The work it is for is still going on.
+    let live: Bool
     @State private var expanded = false
 
     var body: some View {
+        let done = WorkPlan.isDone(items)
+        let headline = WorkPlan.headline(items, live: live)
         VStack(alignment: .leading, spacing: 4) {
             Button {
                 withAnimation(.easeOut(duration: 0.12)) { expanded.toggle() }
             } label: {
                 HStack(spacing: 5) {
-                    Text("To-do list · \(items.filter { $0.status == .completed }.count) of \(items.count) done")
+                    if done {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.successTint)
+                    }
+                    Text(done ? headline : "To-do list · \(headline)")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     Image(systemName: "chevron.right")
@@ -2001,7 +2105,7 @@ private struct CollapsedTodoCard: View {
             }
             .buttonStyle(.plain)
             .padding(.leading, Theme.gutter)
-            if expanded { TodoCard(items: items) }
+            if expanded { TodoCard(items: items, live: live) }
         }
     }
 }
@@ -2199,7 +2303,7 @@ struct PhaseCard: View, Equatable {
         switch state.phase {
         case .planning: Theme.accent.opacity(0.35)
         case .execution, .validation: Theme.successTint.opacity(0.4)
-        case .results: Theme.successTint.opacity(0.55)
+        case .results: (state.stepsOpen == nil ? Theme.successTint : Theme.noticeTint).opacity(0.55)
         }
     }
 
@@ -2325,15 +2429,22 @@ struct PhaseCard: View, Equatable {
 
     // MARK: Results
 
+    /// What the results are headed: not a green "completed" over a plan with steps left.
+    nonisolated static func resultsTitle(_ state: TurnPhaseState) -> String {
+        guard let open = state.stepsOpen else { return "Completed with results" }
+        return "Ended with \(open) step\(open == 1 ? "" : "s") open"
+    }
+
     private var resultsBody: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let tint = state.stepsOpen == nil ? Theme.successTint : Theme.noticeTint
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
+                Image(systemName: state.stepsOpen == nil ? "checkmark.circle.fill" : "circle.lefthalf.filled")
                     .font(.system(size: 13))
-                    .foregroundStyle(Theme.successTint)
-                Text("Completed with results")
+                    .foregroundStyle(tint)
+                Text(Self.resultsTitle(state))
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Theme.successTint)
+                    .foregroundStyle(tint)
                 Spacer()
                 if let finished = state.finishedAt {
                     Text(finished, style: .time)

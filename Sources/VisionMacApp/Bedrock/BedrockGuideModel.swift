@@ -710,6 +710,7 @@ final class BedrockGuideModel {
             route.customHeaders = old.customHeaders
             route.subagentWorker = old.subagentWorker
             route.subagentParallel = old.subagentParallel
+            route.subagentModel = old.subagentModel
         }
         return route
     }

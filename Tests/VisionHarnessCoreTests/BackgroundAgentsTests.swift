@@ -437,6 +437,44 @@ final class BackgroundAgentsTests: XCTestCase {
         XCTAssertEqual(BackgroundAgents.capped("short"), "short")
     }
 
+    /// The model servers can change while a chat is open, and with them how many agents it may have in the background.
+    func testTheLimitFollowsTheModelServers() {
+        XCTAssertEqual([0, 1, 4, 7, 12, 40].map { BackgroundAgents.limit(capacity: $0) }, [4, 4, 4, 7, 12, 12])
+
+        let taken = FleetLog<Int>()
+        let pool = BackgroundAgents(limit: { 1 + taken.all.count })
+        func launch() -> Bool {
+            guard case .success = pool.launch(description: "long", work: {
+                while !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000) }
+                return (true, "")
+            }) else { return false }
+            return true
+        }
+        XCTAssertEqual(pool.maxConcurrent, 1)
+        XCTAssertTrue(launch())
+        XCTAssertFalse(launch())
+        taken.append(1)
+        XCTAssertEqual(pool.maxConcurrent, 2)
+        XCTAssertTrue(launch(), "it is asked anew each time")
+        XCTAssertFalse(launch())
+        pool.stopAll()
+    }
+
+    func testAgentStatusNamesTheFilesAnAgentChangedAndTheOnesItLeft() async {
+        let root = URL(fileURLWithPath: "/tmp/vision-background")
+        let pool = BackgroundAgents()
+        let ctx = ToolContext(workspace: root, policy: PermissionPolicy(preset: .fullAccess, workspaceRoot: root),
+                              client: ScriptedClient(turns: []), registry: ToolRegistry(tools: []), backgroundAgents: pool)
+        let left = RefusedFile(path: "b.ts", holder: "UI", key: "/b.ts")
+        guard case .success(let job) = pool.launch(description: "api",
+                                                   files: { [FileChange(root.appendingPathComponent("a.ts"), .created)] },
+                                                   refused: { [left] }, work: { (true, "built it") })
+        else { return XCTFail("launch failed") }
+        _ = await pool.wait(job.id, timeout: 5)
+        let status = await AgentStatusTool().execute(args: #"{"id":"bg-1"}"#, in: ctx).output
+        XCTAssertTrue(status.contains("built it\n\nFiles changed: a.ts (new)\nNot changed, because another agent had them at the time: b.ts (“UI” had it)."), status)
+    }
+
     func testTheChatsListIsBoundedLikeThePool() {
         func job(_ n: Int, _ status: BackgroundAgents.Status) -> BackgroundAgents.Job {
             BackgroundAgents.Job(id: "bg-\(n)", description: "j", startedAt: Date(), status: status)
