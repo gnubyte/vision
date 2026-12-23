@@ -32,9 +32,10 @@ public enum SimulatorWindow {
     }
 
     /// Find the window that shows `deviceName` and where its screen is. `aspect` is the device screen's width over its
-    /// height (from a screenshot). Nil with the reason when it can't be found.
-    public static func locate(deviceName: String, aspect: Double) -> Result<Placement, DeviceError> {
-        guard trusted(prompt: true) else {
+    /// height (from a screenshot). Nil with the reason when it can't be found. `prompt`: whether macOS may ask the user for
+    /// Accessibility when it is missing; not for only reading what is there.
+    public static func locate(deviceName: String, aspect: Double, prompt: Bool = true) -> Result<Placement, DeviceError> {
+        guard trusted(prompt: prompt) else {
             return .failure(DeviceError("Vision needs Accessibility permission to tap on the Simulator: System Settings → Privacy & Security → Accessibility → Vision. (Or install AXe — `brew install cameroncooke/axe/axe` — which taps without the mouse.)"))
         }
         guard let pid = simulatorPID() else {
@@ -133,6 +134,12 @@ public enum SimulatorWindow {
     /// Through the accessibility API: no AppleScript, so no Automation consent to wait on.
     public static func bringToFront() async -> Bool {
         guard trusted(prompt: true), let pid = simulatorPID() else { return false }
+        return await bringToFront(pid: pid)
+    }
+
+    /// The same for any app. It never asks: without Accessibility the answer is no.
+    static func bringToFront(pid: pid_t) async -> Bool {
+        guard pid > 0, trusted(prompt: false) else { return false }
         let app = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(app, 2)
         if isFrontmost(app) { return true }

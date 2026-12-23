@@ -153,6 +153,17 @@ final class ClipPlayerTests: XCTestCase {
         XCTAssertEqual(posted.items, ["down 13", "up 13"])
     }
 
+    /// Nor is their pointer pulled along for the rest of a drag.
+    func testADragStopsWhenAnotherAppComesToTheFront() async throws {
+        let posted = LockedList()
+        let report = await ClipPlayer.play(try cues(#"[{"at":0,"x":0,"y":0,"to_x":50,"to_y":50,"hold":3}]"#),
+                                           from: Date(), inFront: { !posted.items.contains("drag") }, recording: { true },
+                                           post: { event, _ in posted.add(Self.name(event)) })
+        XCTAssertTrue(report.stopped?.contains("another app came to the front") == true, report.stopped ?? "nil")
+        XCTAssertLessThan(posted.items.count, 100, "it would have been 180 moves")
+        XCTAssertEqual(posted.items.last, "release")
+    }
+
     func testAMouseButtonIsLetGoWhenTheRecordingEnds() async throws {
         let posted = LockedList()
         _ = await ClipPlayer.play(try cues(#"[{"at":0,"x":0,"y":0,"to_x":50,"to_y":50,"hold":0.2}]"#),

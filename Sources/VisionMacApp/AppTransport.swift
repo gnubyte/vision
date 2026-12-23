@@ -211,6 +211,8 @@ public final class AppTransport {
     @ObservationIgnored var missedPictures: [String: (means: GoalScreenshot.Means, times: Int)] = [:]
     /// Whether macOS lets Vision see the screen, without asking the user for it. (Tests say so themselves.)
     @ObservationIgnored var mayRecordScreen: @MainActor () -> Bool = { CGPreflightScreenCaptureAccess() }
+    /// The same for pressing keys and clicking.
+    @ObservationIgnored var mayPressKeys: @MainActor () -> Bool = { CGPreflightPostEventAccess() }
     @ObservationIgnored var runTasks: [String: Task<Void, Never>] = [:] {
         // Every run ends by clearing its entry: whatever was waiting for that chat to be idle looks again.
         didSet { if !idleWaiters.isEmpty { wakeIdleWaiters() } }
@@ -2347,7 +2349,7 @@ public final class AppTransport {
         if config.computerToolsEnabled { prompt += "\n\n" + WorkingRules.screen }
         if let means = showingMeans(for: vm) {
             let sees = visionOn(for: (client as? any ProviderClient)?.profile)
-            prompt += "\n\n" + WorkingRules.showing(means, acts: mayAct(vm), sees: sees)
+            prompt += "\n\n" + WorkingRules.showing(means, acts: mayActUnasked(vm), sees: sees)
         }
         // The user's own browser: how to drive it (see `BrowserRules`).
         if let browser = browserBlock() { prompt += "\n\n" + browser }
@@ -2708,6 +2710,7 @@ public final class AppTransport {
         vm.endStreaming()
         // Read, so in the timeline on disk below: the copy kept for a quit keeps only what is still waiting.
         keepWaitingSteers(sessionID)
+        goalCheckpointGoesOn(vm)
         guard let text = vm.markSteersRead(ids: messages.map(\.id)) else { return }
         log.recordItem(sessionID, kind: "user", text: text, toolName: nil, argSummary: nil, output: nil, isError: false,
                        steered: true)
@@ -3886,9 +3889,12 @@ public final class AppTransport {
             }
             // Only work that finished merges by itself: a goal the model declared complete, or a turn that passed
             // validation (a resumed goal may carry an earlier turn's phase card, so its verdict is the goal's own).
-            // (And not after a Stop, also when only the picture was missing.)
+            // (And not after a Stop, also when only the picture was missing. Taking that picture later doesn't make up for the
+            // Stop, nor for a check that failed.)
             let finished = cutShort == nil
-            if finished, !Task.isCancelled, goal != nil || vm.turnPhase?.lastValidationFailure == nil { autoMergeAfterTurn(vm) }
+            if finished, !takesPicture, !Task.isCancelled, goal != nil || vm.turnPhase?.lastValidationFailure == nil {
+                autoMergeAfterTurn(vm)
+            }
             // The chat's name may want to follow what the turn did.
             chatTurnFinished(vm, editsBefore: editsBefore, goal: goal, goalCompleted: goal != nil && finished,
                              planCompleted: !planDoneBefore && Self.stepListDone(vm.todos))
@@ -4636,7 +4642,7 @@ public final class AppTransport {
                             waitsOutUsageLimits: config.waitOutUsageLimits,
                             periscope: PeriscopeEngine.discover() != nil,
                             knowledge: config.knowledgeRoots.map(\.path) + [config.knowledgeDefaultPack],
-                            stepCap: stepCap(for: vm), shows: showingMeans(for: vm), acts: mayAct(vm))
+                            stepCap: stepCap(for: vm), shows: showingMeans(for: vm), acts: mayActUnasked(vm))
         if let previous = engineKeys[sessionID], previous.profile.model != profile.model {
             vm.note("The server is now serving `\(profile.model)` (was `\(previous.profile.model)`) — switched to it, \(window.formatted())-token window.")
         }
@@ -4662,9 +4668,12 @@ public final class AppTransport {
         let events = EventCoalescer<EngineEvent>()
         let progress = RunProgress()
         // How the work looks when this is done (see AppTransport+WorkPictures). From here on, so that what the sync above
-        // brought in isn't taken for the agent's.
-        vm.workBegan = Date()
-        let watch = watchWork(vm, generation: generation, request: vm.goal?.text ?? displayText)
+        // brought in isn't taken for the agent's. (A chat that carries on by itself has what came before to show as well: its
+        // background agents did their work then, and nobody has seen it. Not when the user has said Not Now to that.)
+        let unseen = autoTurns.contains(sessionID) ? vm.screenshotOffer?.goal ?? plainGoals[sessionID]?.goal : nil
+        let before = unseen == nil ? nil : vm.workBegan
+        vm.workBegan = before ?? Date()
+        let watch = watchWork(vm, generation: generation, request: vm.goal?.text ?? unseen ?? displayText, since: before)
         defer { stopWatching(vm, watch) }
         var toShow: ShowWork.Check?
         if let watch {
@@ -4785,7 +4794,9 @@ public final class AppTransport {
                           generation: Int) async -> ShowWork? {
         deliver(events, sessionID: sessionID, generation: generation)
         guard let vm = sessions.first(where: { $0.id == sessionID }), isCurrentRun(vm, generation) else { return nil }
-        return await workToShow(vm, watch)
+        guard let work = await workToShow(vm, watch) else { return nil }
+        if isCurrentRun(vm, generation) { goalCheckpointVerdict(vm) }
+        return work
     }
 
     /// What a turn reads from disk before it starts, read together on a background thread: every skill file the
@@ -5359,8 +5370,12 @@ public final class AppTransport {
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.draftsInFlight[sessionID]?.generation == generation { self.draftsInFlight[sessionID] = nil }
-                if let failure { self.reportSaveFailure("your unsent draft", failure) }
+                // (What couldn't be written stays here: it is the only copy.)
+                if let failure {
+                    self.reportSaveFailure("your unsent draft", failure)
+                } else if self.draftsInFlight[sessionID]?.generation == generation {
+                    self.draftsInFlight[sessionID] = nil
+                }
             }
         }
     }

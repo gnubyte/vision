@@ -102,7 +102,9 @@ public struct PermissionPolicy: Sendable {
             let mutating = ["rm ", "sudo", "> ", ">>", "mv ", "cp ", "mkdir", "chmod",
                             "chown", "dd ", "git push", "git commit", "git checkout",
                             "git reset", "brew install", "pip install", "npm install",
-                            "git branch -d", "git rebase", "git merge"]
+                            "git branch -d", "git rebase", "git merge",
+                            // (These change nothing, but they see the whole screen, which `screenshot` asks about.)
+                            "screencapture", "-f avfoundation"]
             for m in mutating where command.contains(m) {
                 return .ask
             }

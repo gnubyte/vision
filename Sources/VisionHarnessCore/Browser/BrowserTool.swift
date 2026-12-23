@@ -11,6 +11,8 @@ public struct BrowserPart: Sendable, Equatable {
     public var text: String
     public var image: Data?
     public var mimeType: String
+    /// The address of the page the picture is of.
+    public var page: String?
 
     public init(_ text: String) {
         self.text = text
@@ -231,7 +233,13 @@ public struct BrowserTool: ToolExecutor {
         } catch {
             return .done(.fail(error.localizedDescription))
         }
-        return .done(await backend.call(BrowserCall(tool: tool, args: args, chat: chat)))
+        var result = await backend.call(BrowserCall(tool: tool, args: args, chat: chat))
+        if tool == BrowserCatalog.screenshot, !result.isError, result.content.contains(where: \.isImage) {
+            // A click or a redirect may have led away from the page the agent opened.
+            let page = try? await backend.pageURL(chat: chat, tab: args.int("tab"))
+            for index in result.content.indices where result.content[index].isImage { result.content[index].page = page }
+        }
+        return .done(result)
     }
 
     /// Nil when the call may go ahead; otherwise the denial to return.
@@ -320,7 +328,9 @@ public struct BrowserTool: ToolExecutor {
         for part in result.content {
             guard let data = part.image else { continue }
             let suffix = part.mimeType == "image/jpeg" ? ".jpg" : ".png"
-            images.append(MessageAttachment(kind: .image, name: "browser-\(images.count + 1)\(suffix)", data: data))
+            var picture = MessageAttachment(kind: .image, name: "browser-\(images.count + 1)\(suffix)", data: data)
+            picture.page = part.page
+            images.append(picture)
         }
         let output: String
         if result.isError {

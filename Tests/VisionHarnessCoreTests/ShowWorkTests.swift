@@ -47,6 +47,19 @@ final class ShowWorkTests: XCTestCase {
         }
     }
 
+    /// A subagent, as far as its questions go: it wants to look at the screen, and to run a command.
+    private struct AskingAgent: ToolExecutor {
+        static let name = AgentTool.name
+        static let spec = ToolSpec(name: name, description: "a subagent", parameters: #"{"type":"object","properties":{}}"#)
+        var name: String { Self.name }
+        var spec: ToolSpec { Self.spec }
+        func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
+            let looks = await context.requestPermission("s1", "screenshot", "look at Safari")
+            let runs = await context.requestPermission("s2", "run_shell_command", "git push")
+            return ToolResult(output: "looks: \(looks), runs: \(runs)")
+        }
+    }
+
     /// The user's Stop, pressed while a tool runs.
     private final class Stop: @unchecked Sendable {
         private let lock = NSLock()
@@ -124,7 +137,7 @@ final class ShowWorkTests: XCTestCase {
         let notes = Notes()
         let plain = ["browser_screenshot", "screenshot", "run_shell_command"].map { NamedTool(called: $0) }
         let tools: [any ToolExecutor] = plain + [NamedTool(called: "browser_navigate", meanwhile: meanwhile)]
-        let engine = Engine(client: script, registry: ToolRegistry(tools: tools + [EchoTool(), TodoWriteTool()]),
+        let engine = Engine(client: script, registry: ToolRegistry(tools: tools + [EchoTool(), TodoWriteTool(), AskingAgent()]),
                             systemPrompt: "system", config: config, workspace: root,
                             policy: PermissionPolicy(preset: preset, workspaceRoot: root),
                             permissionGate: { _, _, detail in
@@ -247,6 +260,17 @@ final class ShowWorkTests: XCTestCase {
         // And in full access nothing is a question.
         let free = try await run([say(Self.answer), call("screenshot", #"{"window":"Safari"}"#), say(Self.shows)], preset: .fullAccess)
         XCTAssertTrue(free.notes.outputs.last?.hasPrefix("screenshot ran") == true, free.notes.outputs.last ?? "")
+    }
+
+    /// Handing the picture to a subagent is no way around that. What else a subagent needs, it may ask for.
+    func testASubagentDoesNotAskForThePictureEither() async throws {
+        let ran = try await run([say(Self.answer), call(AgentTool.name), say(Self.shows)])
+        XCTAssertEqual(ran.asked.count, 1)
+        XCTAssertEqual(ran.notes.questions, ["git push"])
+        XCTAssertEqual(ran.notes.outputs.last, "looks: false, runs: true")
+        // Before the run was asked for a picture, it asks as ever.
+        let before = try await run([call(AgentTool.name), say(Self.answer)], owes: nil)
+        XCTAssertEqual(before.notes.questions, ["look at Safari", "git push"])
     }
 
     func testWorkItGoesBackToMayAskButNotForLookingAtIt() {

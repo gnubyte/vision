@@ -37,6 +37,7 @@ final class GoalScreenshotHostTests: XCTestCase {
         made.retryPolicy = RetryPolicy(delay: { _ in 0.02 })
         made.goalErrorBackoff = { _ in 0.02 }
         made.mayRecordScreen = { false }   // whatever the Mac these run on allows
+        made.mayPressKeys = { false }
         return made
     }
 

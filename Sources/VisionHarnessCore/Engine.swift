@@ -364,7 +364,8 @@ public struct Engine: Sendable {
                     sink: @escaping @Sendable (EngineEvent) -> Void) async throws -> RunResult {
         // The chat's own agent is at work in the folder for as long as it runs. It claims no files. (A subagent is
         // entered by whoever started it, for its whole task.)
-        let claimant = config.claimant ?? Claimant(id: "chat:" + (config.processOwner ?? "-"), name: "the main agent",
+        // (An id for each run: one that Force Stop let go of may end while the chat's next one is at work.)
+        let claimant = config.claimant ?? Claimant(id: "chat:" + UUID().uuidString, name: "the main agent",
                                                    chat: config.processOwner, isSubagent: false)
         if config.claimant == nil { claims?.begin(claimant, in: workspace) }
         defer { if config.claimant == nil { claims?.end(claimant) } }
@@ -490,8 +491,13 @@ public struct Engine: Sendable {
         }
         // Where a call's question goes: to the user, or nowhere.
         func gate(for tool: String) -> PermissionGate {
-            if mayAsk(for: tool) { return askUser }
-            return PermissionPolicy.gate({ _, _, _ in false }, for: policy.preset)
+            guard mayAsk(for: tool) else { return PermissionPolicy.gate({ _, _, _ in false }, for: policy.preset) }
+            guard let ask = closing, tool == AgentTool.name || tool == DelegateTool.name else { return askUser }
+            // (A subagent asks for its own tools through this one: about looking at the work, nobody is asked there either.)
+            return PermissionPolicy.gate({ id, name, detail in
+                guard ask.mayAsk(for: name) else { return false }
+                return await askUser(id, name, detail)
+            }, for: policy.preset)
         }
         // What the run ends with: its latest words, or those from before it was asked to settle something.
         func lastWords() -> (finalText: String, lastReplyText: String) {

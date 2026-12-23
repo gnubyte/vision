@@ -165,26 +165,30 @@ enum ClipPlayer {
         var stopped: String?
     }
 
-    /// Plays `cues`, each at its time after `start`. `inFront` is asked before every key and click: the user may have
-    /// switched to another app meanwhile, and what was meant for a game must not be typed into their mail. Whatever is
-    /// held down when it ends, however it ends, is let go.
+    /// Plays `cues`, each at its time after `start`. `inFront` is asked before every key and click, and all through a drag:
+    /// the user may have switched to another app meanwhile, and what was meant for a game must not be typed into their mail,
+    /// nor their pointer pulled away. Whatever is held down when it ends, however it ends, is let go.
     static func play(_ cues: [ClipScript.Cue], from start: Date, inFront: @Sendable () -> Bool,
                      recording: @Sendable () -> Bool, post: @Sendable (ClipScript.Event, _ flags: CGEventFlags) -> Void) async -> Report {
         var held: [ClipScript.Press] = []
         var button: (point: CGPoint, button: ClipScript.Button)?
         var report = Report()
+        var looked = Date.distantPast
         for cue in cues {
             let wait = start.timeIntervalSinceNow + cue.at
             if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
             if Task.isCancelled { break }
             if !recording() { break }
             switch cue.event {
-            case .keyDown, .mouseDown:
+            case .keyUp, .mouseUp: break
+            // (A drag moves sixty times a second: ten looks are enough.)
+            case .mouseDrag where looked.timeIntervalSinceNow > -0.1: break
+            case .keyDown, .mouseDown, .mouseMove, .mouseDrag:
+                looked = Date()
                 guard inFront() else {
                     report.stopped = "another app came to the front \(CaptureGeometry.number(max(0, -start.timeIntervalSinceNow), places: 1)) s in, so the rest of the actions weren't played"
                     break
                 }
-            default: break
             }
             if report.stopped != nil { break }
             switch cue.event {

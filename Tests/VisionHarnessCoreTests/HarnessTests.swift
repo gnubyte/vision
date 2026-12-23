@@ -321,7 +321,9 @@ final class PermissionTests: XCTestCase {
     }
 
     func testMutatingCommandsAskUnderWorkspaceWrite() {
-        for command in ["rm -rf build", "git push origin main", "brew install jq", "echo x > out"] {
+        // (The last two only look, but at the whole screen, which the `screenshot` tool asks about too.)
+        for command in ["rm -rf build", "git push origin main", "brew install jq", "echo x > out",
+                        "screencapture -x shot.png", "ffmpeg -f avfoundation -i 1 -frames:v 1 shot.png"] {
             guard case .ask = policy(.workspaceWrite).checkShell(command: command) else {
                 return XCTFail("\(command) should ask")
             }

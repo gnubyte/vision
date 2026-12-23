@@ -73,6 +73,8 @@ public struct MessageAttachment: Codable, Hashable, Sendable {
     public var name: String
     /// Raw content (base64-encoded on the wire for images).
     public var data: Data
+    /// The address of the web page it shows, when the browser took it.
+    public var page: String?
 
     public init(kind: Kind, name: String, data: Data) {
         self.kind = kind

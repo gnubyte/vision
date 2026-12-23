@@ -53,14 +53,15 @@ class CapturingRun {
 @MainActor
 final class WorkWatch: CapturingRun {
     let request: String
-    let start = Date()
+    let start: Date
     /// It was asked to show its work.
     var asked = false
     /// What it had done when that was last judged, by how much there was to go by then.
     var judged: (edits: Int, calls: Int, work: WorkDone?)?
 
-    init(generation: Int, request: String) {
+    init(generation: Int, request: String, start: Date = Date()) {
         self.request = request
+        self.start = start
         super.init(generation: generation)
     }
 }
@@ -110,6 +111,11 @@ extension AppTransport {
         vm.preset == .fullAccess || grants(for: vm.id).has(.control)
     }
 
+    /// The same where nobody asked for it, so that macOS, which has a question of its own the first time, may not ask either.
+    func mayActUnasked(_ vm: SessionVM) -> Bool {
+        mayAct(vm) && mayPressKeys()
+    }
+
     /// The ways the prompt tells the agent to show its work with (`WorkingRules.showing`); nil when it isn't to show it by
     /// itself. (Picture files alone are too little to tell every chat about: the run is asked when it made one.)
     func showingMeans(for vm: SessionVM) -> GoalScreenshot.Means? {
@@ -121,11 +127,16 @@ extension AppTransport {
     // MARK: One iteration
 
     /// A turn or a round begins. Nil when the chat isn't to show its work by itself, or the run is taking a picture anyway.
-    func watchWork(_ vm: SessionVM, generation: Int, request: String) -> WorkWatch? {
+    /// `since`: when it carries on with work from before that nobody has seen, the time that began.
+    func watchWork(_ vm: SessionVM, generation: Int, request: String, since: Date? = nil) -> WorkWatch? {
         watches[vm.id] = nil
         guard config.workPictures == .automatic, vm.preset != .plan, vm.person == nil, isLive(vm),
               shotRuns[vm.id] == nil else { return nil }
-        let watch = WorkWatch(generation: generation, request: request)
+        // (What the chat has shown since isn't shown again.)
+        let shown = since.flatMap { since in
+            vm.entries.reversed().prefix(while: { $0.at >= since }).first { $0.shots != nil }?.at
+        }
+        let watch = WorkWatch(generation: generation, request: request, start: shown ?? since ?? Date())
         watches[vm.id] = watch
         return watch
     }
@@ -139,17 +150,18 @@ extension AppTransport {
     /// of it, or when it has no way to take one that needs no question.
     func workToShow(_ vm: SessionVM, _ watch: WorkWatch) async -> ShowWork? {
         let means = freeMeans(for: vm)
-        guard !watch.asked, means.any, !givesUpOnPictures(vm, means) else { return nil }
+        // (The user may have switched this off since the turn began.)
+        guard config.workPictures == .automatic, !watch.asked, means.any, !givesUpOnPictures(vm, means) else { return nil }
         guard let work = await judge(vm, watch), watches[vm.id] === watch, means.canShow(work.change),
               currentCaptures(of: watch, showing: work, in: vm).isEmpty else { return nil }
         watch.asked = true
         return ShowWork(what: work.change.reason.what, means: means, moves: work.change.moves && means.records,
-                        acts: mayAct(vm))
+                        acts: mayActUnasked(vm))
     }
 
     /// The run has ended by itself: put what it captured of the work as it is now on a card.
     func showWork(_ vm: SessionVM, _ watch: WorkWatch) async {
-        guard let work = await judge(vm, watch), isLive(vm), !Task.isCancelled else { return }
+        guard config.workPictures == .automatic, let work = await judge(vm, watch), isLive(vm), !Task.isCancelled else { return }
         let captures = GoalScreenshot.kept(currentCaptures(of: watch, showing: work, in: vm))
         let kept = await references(to: captures, in: vm, asCaptured: false)
         guard watches[vm.id] === watch, isCurrentRun(vm, watch.generation), isLive(vm), !Task.isCancelled else { return }

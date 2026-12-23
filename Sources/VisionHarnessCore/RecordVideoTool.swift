@@ -251,15 +251,21 @@ public struct RecordVideoTool: ToolExecutor {
         guard SimulatorWindow.mayPostEvents() else {
             return .failure(ClipError("Vision needs Accessibility permission to press keys and click: System Settings → Privacy & Security → Accessibility → Vision. (Without `actions` it can still record.)"))
         }
+        var front: (name: String, pid: pid_t)?
         if let window {
-            let bring = "tell application \"System Events\" to set frontmost of (first process whose unix id is \(window.pid)) to true"
-            let result = await runBinary("/usr/bin/osascript", ["-e", bring], timeout: 10)
-            guard result.status == 0 else {
-                return .failure(ClipError("couldn't bring \(window.owner) to the front: \(String(decoding: result.err, as: UTF8.self).prefix(200))"))
+            // (AppleScript only where that doesn't work: macOS asks the user before an app may use it on another.)
+            if await SimulatorWindow.bringToFront(pid: window.pid) {
+                front = (name: window.owner, pid: window.pid)
+            } else {
+                let bring = "tell application \"System Events\" to set frontmost of (first process whose unix id is \(window.pid)) to true"
+                let result = await runBinary("/usr/bin/osascript", ["-e", bring], timeout: 10)
+                guard result.status == 0 else {
+                    return .failure(ClipError("couldn't bring \(window.owner) to the front: \(String(decoding: result.err, as: UTF8.self).prefix(200))"))
+                }
             }
             try? await Task.sleep(nanoseconds: 350_000_000)
         }
-        let front = await KeyboardTool.frontmostProcess()
+        if front == nil { front = await KeyboardTool.frontmostProcess() }
         if script.hasKeys, let refusal = KeyboardTool.guardRefusal(front: front, requested: nil) {
             return .failure(ClipError(withoutPrefix(refusal)))
         }
@@ -464,6 +470,9 @@ public struct RecordVideoTool: ToolExecutor {
         guard let sheet = drawn.sheet else {
             return .init(output: "Error: no frame of \(taken.label) could be read. If it is a video file, save it as H.264.")
         }
+
+        // (Stopped meanwhile: nobody gets the clip, and when the chat was deleted its folder must not come back.)
+        if Task.isCancelled { return .init(output: ToolWatchdog.cancelledMessage) }
 
         // The user's copy, kept before the result names it.
         var clips: [RecordedClip] = []

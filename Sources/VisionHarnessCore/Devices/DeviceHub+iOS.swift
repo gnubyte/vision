@@ -185,7 +185,8 @@ extension DeviceHub {
         // The Simulator window's own accessibility elements, when it has them; positions in device pixels.
         if case .success(let geometry) = await currentGeometry(device), geometry.deviceHeight > 0,
            case .success(let placement) = SimulatorWindow.locate(deviceName: device.name,
-                                                                 aspect: Double(geometry.deviceWidth) / Double(geometry.deviceHeight)),
+                                                                 aspect: Double(geometry.deviceWidth) / Double(geometry.deviceHeight),
+                                                                 prompt: false),
            let snapshot = SimulatorWindow.elements(placement: placement, pointWidth: Double(geometry.deviceWidth)) {
             return .success((snapshot, 1, "the Simulator window's accessibility; may be incomplete"))
         }

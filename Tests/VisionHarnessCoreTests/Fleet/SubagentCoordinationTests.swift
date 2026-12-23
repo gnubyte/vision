@@ -456,6 +456,44 @@ final class SubagentCoordinationTests: XCTestCase {
         XCTAssertEqual(claims.atWork, [])
     }
 
+    /// A tool that runs until it is let go.
+    private final class HeldTool: ToolExecutor, @unchecked Sendable {
+        static let name = "hold"
+        static let spec = ToolSpec(name: name, description: "holds", parameters: #"{"type":"object","properties":{}}"#)
+        private let lock = NSLock()
+        private var held = true
+        func letGo() { lock.withLock { held = false } }
+        func execute(args: JSONString, in context: ToolContext) async -> ToolResult {
+            _ = await fleetEventually(20) { self.lock.withLock { !self.held } }
+            return ToolResult(output: "let go")
+        }
+    }
+
+    /// Force Stop lets go of a run that hangs, and the chat's next one begins. When the old one ends at last, the new one is
+    /// still at work.
+    func testARunThatEndsLateLeavesTheNextOneAtWork() async throws {
+        let claims = WorkspaceClaims(), folder = root.url
+        func start(_ tool: HeldTool) -> Task<RunResult, Error> {
+            let client = ScriptedClient(turns: [.init(calls: [ToolCall(id: "1", name: "hold", arguments: "{}")]), .init(text: "done")])
+            var config = EngineConfig(model: "m")
+            config.processOwner = "chat"
+            let engine = Engine(client: client, registry: ToolRegistry(tools: [tool]), systemPrompt: "system", config: config,
+                                workspace: folder, policy: PermissionPolicy(preset: .fullAccess, workspaceRoot: folder),
+                                permissionGate: { _, _, _ in true }, claims: claims)
+            return Task { try await engine.run(messages: [], userText: "go", sink: { _ in }) }
+        }
+        let old = HeldTool(), new = HeldTool()
+        let first = start(old), second = start(new)
+        let both = await fleetEventually { claims.atWork.count == 2 }
+        XCTAssertTrue(both)
+        old.letGo()
+        _ = try await first.value
+        XCTAssertEqual(claims.atWork.map(\.claimant.chat), ["chat"])
+        new.letGo()
+        _ = try await second.value
+        XCTAssertEqual(claims.atWork, [])
+    }
+
     /// So that the chat the user is talking to goes first on a server with few slots (see `ModelRequestGate`).
     func testASubagentsRequestsAreMarkedAsSuch() async {
         let client = FleetTaskClient(["ONE": [.init(text: "done")]])

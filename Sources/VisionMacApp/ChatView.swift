@@ -681,7 +681,8 @@ private struct ChatComposer: View {
                 GoalBanner(goal: goal, session: session)
             } else if let checkpoint = session.goalCheckpoint, !session.running {
                 GoalResumeBanner(checkpoint: checkpoint, session: session)
-            } else if let offer = session.screenshotOffer, !session.running {
+            } else if let offer = session.screenshotOffer, !session.running, session.runningBackgroundJobs.isEmpty,
+                      model.config.workPictures != .off {
                 ScreenshotOfferBanner(offer: offer, session: session)
             }
             PlanStrip(session: session)

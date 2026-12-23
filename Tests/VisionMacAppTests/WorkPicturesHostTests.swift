@@ -54,6 +54,7 @@ final class WorkPicturesHostTests: XCTestCase {
         made.retryPolicy = RetryPolicy(delay: { _ in 0.02 })
         made.goalErrorBackoff = { _ in 0.02 }
         made.mayRecordScreen = { false }   // whatever the Mac these run on allows
+        made.mayPressKeys = { false }
         return made
     }
 
@@ -240,6 +241,30 @@ final class WorkPicturesHostTests: XCTestCase {
         transport.watches[vm.id] = nil
     }
 
+    /// The page sent the browser on to a sign-in page elsewhere: that isn't the work either.
+    func testAPictureOfWhereARedirectLedIsNotTheWork() async throws {
+        let vm = transport.newSession(cwd: project.path)
+        let watch = WorkWatch(generation: vm.runGeneration, request: "build the page")
+        transport.watches[vm.id] = watch
+        let change = try XCTUnwrap(VisualWork.change(request: "build the page", files: ["/p/index.html"], tools: [],
+                                                     contents: { _ in nil }))
+        watch.asked = true
+        watch.judged = (edits: 0, calls: 0, work: WorkDone(change: change, at: watch.start))
+        vm.entries.append(ChatEntry(id: "n", kind: .tool(ToolActivity(name: "browser_navigate", preview: "http://localhost:5173"))))
+        for (id, address) in [("a", "https://accounts.example.com/login"), ("b", "http://localhost:5173/cart")] {
+            await transport.showWork(vm, watch)
+            XCTAssertEqual(cards(vm), [])
+            vm.entries.append(ChatEntry(id: id, kind: .tool(ToolActivity(name: "browser_screenshot", preview: "browser_screenshot"))))
+            var picture = MessageAttachment(kind: .image, name: "\(id).png", data: Data([1]))
+            picture.page = address
+            transport.collectShots(vm, toolID: id, images: [picture])
+        }
+        await transport.showWork(vm, watch)
+        XCTAssertEqual(cards(vm).map(\.subject), ["localhost:5173/cart"])
+        XCTAssertEqual(cards(vm).first?.pictures.map(\.name), ["b.png"])
+        transport.watches[vm.id] = nil
+    }
+
     /// A checkout or a pull writes files as well. They are somebody else's work.
     func testWhatGitWroteIsNotTheTurnsWork() async throws {
         let script = """
@@ -327,6 +352,11 @@ final class WorkPicturesHostTests: XCTestCase {
         // macOS would ask the user itself.
         transport.mayRecordScreen = { false }
         XCTAssertFalse(transport.freeMeans(for: vm).screen)
+        transport.grants(for: vm.id).grant(.control)
+        XCTAssertTrue(transport.mayAct(vm))
+        XCTAssertFalse(transport.mayActUnasked(vm))
+        transport.mayPressKeys = { true }
+        XCTAssertTrue(transport.mayActUnasked(vm))
         transport.mayRecordScreen = { true }
         config.workPictures = .ask
         XCTAssertNil(transport.showingMeans(for: vm))
@@ -374,6 +404,90 @@ final class WorkPicturesHostTests: XCTestCase {
         XCTAssertEqual(timesAsked, 0)
     }
 
+    /// Off holds from the moment it is chosen, for the turn that is running too.
+    func testSwitchedOffInTheMiddleOfATurnNothingIsShown() async throws {
+        FakeModelServer.reset { seen, _ in
+            switch seen.results {
+            case 0: return draw
+            case 1: return look
+            default: return .slow(1, "The chart is drawn.")
+            }
+        }
+        let vm = transport.newSession(cwd: project.path)
+        XCTAssertTrue(transport.send("draw the sales by month", sessionID: vm.id))
+        try await waitUntil("the picture it looked at") { FakeModelServer.seen.contains { $0.results == 2 } }
+        config.workPictures = .off
+        try await waitUntil("the turn to end") { !vm.running }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(timesAsked, 0)
+        XCTAssertEqual(cards(vm), [])
+        XCTAssertNil(vm.screenshotOffer)
+    }
+
+    // MARK: Background agents
+
+    /// What they report goes to the run at work, and one that only takes a picture would do nothing with it.
+    func testNoPictureIsTakenWhileBackgroundAgentsWork() async throws {
+        FakeModelServer.reset { seen, _ in
+            if seen.messages.first?["content"]?.hasPrefix("You are a focused subagent") == true { return .slow(2, "Three places.") }
+            if seen.lastUser.contains("Your background agents finished") { return .text("All of it is on the page.") }
+            switch seen.messages.filter({ $0["role"] == "tool" }).count {
+            case 0: return page
+            case 1: return .toolCall("agent", #"{"description":"look","prompt":"Look around","run_in_background":true}"#)
+            default: return .text("I put it together when they are done.")
+            }
+        }
+        let vm = transport.newSession(cwd: project.path)
+        XCTAssertTrue(transport.send("say hello on the front page", sessionID: vm.id))
+        try await waitUntil("the offer") { !vm.running && vm.screenshotOffer != nil }
+        XCTAssertFalse(vm.runningBackgroundJobs.isEmpty)
+        XCTAssertFalse(transport.takeGoalScreenshot(vm))
+        XCTAssertTrue(vm.entries.contains { $0.message?.text.hasPrefix("Background agents are still working in this chat.") == true })
+        try await waitUntil("the chat to carry on") { !vm.running && replies(vm).last == "All of it is on the page." }
+        XCTAssertNotNil(vm.screenshotOffer, "it is there again")
+        FakeModelServer.reset { _, _ in .text("There is no browser here.") }
+        XCTAssertTrue(transport.takeGoalScreenshot(vm))
+        try await waitUntil("the picture's run to end") { !vm.running && vm.screenshotOffer != nil }
+    }
+
+    /// They did their work before the turn that carries on with it began.
+    func testWhatBackgroundAgentsMadeIsShownWhenTheChatCarriesOn() async throws {
+        FakeModelServer.reset { seen, _ in
+            if seen.messages.first?["content"]?.hasPrefix("You are a focused subagent") == true {
+                return seen.fresh ? draw : .text("Drawn.")
+            }
+            if seen.isShowing { return seen.results == 0 ? look : .text("A bar for each of the twelve months.") }
+            if seen.lastUser.contains("Your background agents finished") { return .text("The chart is drawn.") }
+            return seen.fresh ? .toolCall("agent", #"{"description":"chart","prompt":"Draw it","run_in_background":true}"#)
+                : .text("It is being drawn.")
+        }
+        let vm = transport.newSession(cwd: project.path)
+        XCTAssertTrue(transport.send("draw the sales by month", sessionID: vm.id))
+        try await waitUntil("the picture") { !vm.running && !cards(vm).isEmpty }
+        XCTAssertEqual(timesAsked, 1)
+        XCTAssertEqual(cards(vm).map(\.subject), ["chart.png"])
+        XCTAssertEqual(cards(vm).first?.goal, "draw the sales by month")
+        XCTAssertNil(vm.screenshotOffer, "it has just been shown")
+    }
+
+    /// The user asks for something else while the picture they clicked for is taken: the one from before that is out of date.
+    func testAPictureFromBeforeWhatTheUserWroteIsNotShown() async throws {
+        config.workPictures = .ask
+        FakeModelServer.reset { seen, _ in seen.results == 0 ? draw : .text("The chart is drawn.") }
+        let vm = transport.newSession(cwd: project.path)
+        try await ask("draw the sales by month", in: vm)
+        _ = try await offer(in: vm)
+        FakeModelServer.reset { seen, _ in
+            if seen.allUserText.contains("put it on a page") { return seen.messages.last?["role"] == "tool" ? .text("It is on a page.") : page }
+            return seen.results == 0 ? look : .slow(1.5, "The chart.")
+        }
+        XCTAssertTrue(transport.takeGoalScreenshot(vm))
+        try await waitUntil("the picture to be taken") { FakeModelServer.seen.count == 2 }
+        XCTAssertTrue(transport.steer("put it on a page", sessionID: vm.id))
+        try await waitUntil("the end") { !vm.running && replies(vm).last == "It is on a page." && vm.screenshotOffer != nil }
+        XCTAssertEqual(cards(vm), [])
+    }
+
     // MARK: A goal
 
     func testEachRoundShowsItsWorkAndTheEndHasNothingLeftToOffer() async throws {
@@ -410,6 +524,29 @@ final class WorkPicturesHostTests: XCTestCase {
         XCTAssertFalse(said.contains { $0.hasPrefix("Stopped") }, "\(said)")
         XCTAssertNil(vm.goalCheckpoint)
         XCTAssertEqual(cards(vm), [], "a picture that was on its way isn't shown")
+    }
+
+    /// The app quits while only the picture is missing: there is nothing to resume. Unless the user has asked for more.
+    func testAFinishedGoalThatShowsItsWorkIsNotLeftUnfinished() async throws {
+        FakeModelServer.reset { seen, _ in
+            if seen.allUserText.contains("make it wider") { return .slow(10, "too late") }
+            if seen.isShowing { return .slow(1.5, "Twelve bars.") }
+            return seen.results == 0 ? draw : .text("The chart is drawn.\nGOAL_COMPLETE")
+        }
+        let vm = transport.newSession(cwd: project.path)
+        transport.send("/goal draw the sales by month", sessionID: vm.id)
+        try await waitUntil("the goal to be saved") { transport.goalCheckpoints.load(vm.id) != nil }
+        XCTAssertNotNil(transport.log.session(vm.id)?.turnStartedAt)
+        try await waitUntil("the question") { timesAsked == 1 }
+        XCTAssertNil(transport.goalCheckpoints.load(vm.id))
+        XCTAssertNil(transport.log.session(vm.id)?.turnStartedAt)
+        XCTAssertTrue(transport.steer("make it wider", sessionID: vm.id))
+        try await waitUntil("the goal to go on") { FakeModelServer.seen.last?.allUserText.contains("make it wider") == true }
+        try await waitUntil("it to be saved again") {
+            transport.goalCheckpoints.load(vm.id) != nil && transport.log.session(vm.id)?.turnStartedAt != nil
+        }
+        transport.stopSession(vm.id)
+        try await waitUntil("the stop") { !vm.running }
     }
 
     // MARK: What moves

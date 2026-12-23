@@ -17,6 +17,7 @@ import VisionHarnessCore
 final class ShotRun: CapturingRun {
     /// Screen access was lent to the chat for this run.
     let lent: Bool
+    let start = Date()
 
     init(generation: Int, lent: Bool) {
         self.lent = lent
@@ -140,6 +141,12 @@ extension AppTransport {
     @discardableResult
     public func takeGoalScreenshot(_ vm: SessionVM) -> Bool {
         guard let offer = vm.screenshotOffer, !vm.running, runTasks[vm.id] == nil else { return false }
+        // (What the chat's background agents report goes to the run at work. This one is to change nothing, so the chat
+        // would never go on with it.)
+        guard vm.runningBackgroundJobs.isEmpty else {
+            vm.note("Background agents are still working in this chat. **\(offer.button)** is there again once they are done.")
+            return false
+        }
         if isServerSwitching?() == true {
             vm.note("The main model's server is switching models right now. Click **\(offer.button)** once the chat says the model is ready.")
             return false
@@ -207,16 +214,17 @@ extension AppTransport {
         guard let run = capturing(vm),
               let tool = vm.entries.last(where: { $0.id == toolID })?.tool else { return }
         let pictures = images.filter { $0.kind == .image }
-        // A page is told from another by its address.
+        // A page is told from another by its address: the one the browser gave with the picture, else the one it was last
+        // sent to.
         let target = (tool.name.hasPrefix("browser_") ? pageOpened(in: vm) : nil) ?? tool.preview
         if tool.name == "browser_batch" {
             // Several steps in one call: each picture is a view of its own.
             for (index, picture) in pictures.enumerated() {
-                run.captures.append(.init(tool: tool.name, target: "\(target)#\(index)", picture: picture))
+                run.captures.append(.init(tool: tool.name, target: "\(picture.page ?? target)#\(index)", picture: picture))
             }
         } else if let picture = pictures.last {
             // (Watching the screen gives several frames: the last is how it ended up.)
-            run.captures.append(.init(tool: tool.name, target: target, picture: picture))
+            run.captures.append(.init(tool: tool.name, target: picture.page ?? target, picture: picture))
         }
         // Full-size pictures: what an earlier try showed isn't held on to.
         run.captures = GoalScreenshot.newest(run.captures, limit: 3 * GoalScreenshot.limit)
@@ -264,7 +272,14 @@ extension AppTransport {
         let stopped = Task.isCancelled
         guard sessions.contains(where: { $0 === vm }) else { return }
         // Stopped by the user: what it had so far may be a blank window, and they didn't want to wait for the rest.
-        let captures = stopped ? [] : GoalScreenshot.kept(run.captures)
+        var taken = stopped ? [] : run.captures
+        // What the user wrote meanwhile may have changed the work: a picture from before that doesn't show it any more.
+        let since = vm.entries.reversed().prefix(while: { $0.at >= run.start })
+        if let wrote = since.first(where: { $0.message?.steer == .read })?.at,
+           let changed = await Self.workDone(workTrace(of: vm, request: offer.goal, since: wrote))?.at {
+            taken.removeAll { $0.at < changed }
+        }
+        let captures = GoalScreenshot.kept(taken)
         let kept = await references(to: captures, in: vm, asCaptured: true)
         guard sessions.contains(where: { $0 === vm }) else { return }
         guard !kept.isEmpty else {

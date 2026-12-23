@@ -158,6 +158,19 @@ final class BrowserToolTests: XCTestCase {
         XCTAssertEqual(BrowserTool.toolResult(.ok([])).output, "Done.")
     }
 
+    /// A click or a redirect may have led away from the page the agent opened: the picture says which one it is of.
+    func testAPictureSaysWhichPageItIsOf() async throws {
+        let shot = BrowserResult(content: [BrowserPart("Screenshot of tab 1"), BrowserPart(image: Data([1, 2, 3]), mimeType: "image/png")],
+                                 isError: false)
+        let browser = FakeBrowser(url: "https://accounts.example.com/login", answers: [BrowserCatalog.screenshot: shot])
+        let context = context(.fullAccess, asker: Asker(allow: true))
+        let one = try await tool(BrowserCatalog.screenshot, browser).execute(args: "{}", in: context)
+        XCTAssertEqual(one.images.map(\.page), ["https://accounts.example.com/login"])
+        let steps = #"{"actions":[{"tool":"navigate","args":{"url":"localhost:3000"}},{"tool":"screenshot","args":{}}]}"#
+        let batch = try await tool(BrowserCatalog.batch, browser).execute(args: JSONString(steps), in: context)
+        XCTAssertEqual(batch.images.map(\.page), ["https://accounts.example.com/login"])
+    }
+
     // MARK: Batches
 
     func testABatchRunsItsStepsInOrderAndStopsAtTheFirstError() async throws {

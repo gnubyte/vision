@@ -70,10 +70,16 @@ public enum VisualWork {
     private static func names(of paths: [String]) -> [String] {
         var names: [String] = []
         for path in paths {
-            let name = (path as NSString).lastPathComponent
+            let name = plain((path as NSString).lastPathComponent)
             if !names.contains(name) { names.append(name) }
         }
         return names
+    }
+
+    /// A file's name for a sentence, also one that a model reads: on one line, and no longer than a name needs to be.
+    private static func plain(_ name: String) -> String {
+        let line = name.components(separatedBy: CharacterSet.controlCharacters.union(.newlines)).joined(separator: " ")
+        return line.count > 80 ? String(line.prefix(79)) + "…" : line
     }
 
     /// What was looked at last, which says best what the result is.
