@@ -141,4 +141,67 @@ final class ActiveAgentsRegistryTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
     }
+
+    // MARK: A running chat keeps its own model when the main model changes
+
+    /// Picking a model for another chat makes it the app-wide main route and forgets every chat's engine
+    /// (`makeMain` + `resetRouteCache`, what `ModelPicker` does). A chat already running a turn must still be
+    /// listed with the model its turn is on, not the new main model it isn't running on.
+    func testARunningChatKeepsItsOwnModelWhenTheMainModelChanges() async throws {
+        OpenAIClient.protocolClassesForTesting = [FakeModelServer.self]
+        defer { OpenAIClient.protocolClassesForTesting = nil }
+        // The first chat's turn stays in flight (a slow reply), so it is still listed when the main model changes.
+        FakeModelServer.reset { _, _ in .slow(30, "Done.\nGOAL_COMPLETE") }
+        let config = transport.config
+        config.store(.init(kind: .openAICompat, name: "second", baseURL: "http://second.test/v1",
+                           model: "second-model"))
+
+        // A code-mode chat, mid-turn on the stub model (its engine built with it while it was the main route).
+        let vm = transport.newSession(cwd: nil, select: false)
+        vm.historyBucket = .code
+        XCTAssertTrue(transport.send("hello", sessionID: vm.id))
+        let registry = ActiveAgentsRegistry()
+        registry.minimumInterval = 0.05
+        registry.start(transport)
+        defer { registry.stop() }
+        // The turn's route is resolved (and remembered for the run) shortly after it starts; wait for it to show.
+        try await waitUntil { self.transport.runningModel(for: vm.id) != nil }
+        try await waitUntil { registry.count == 1 }
+        XCTAssertEqual(registry.agents.first?.model, "stub-model")
+
+        // Now the main model changes to the other chat's pick (the way the picker does it). The running chat's
+        // engine is forgotten with every other chat's, but its turn's route is remembered: it keeps its own model.
+        config.makeMain("second")
+        transport.resetRouteCache()
+        XCTAssertEqual(transport.runningModel(for: vm.id), "stub-model",
+                       "the ongoing turn keeps the model it is running on")
+        XCTAssertEqual(transport.modelInUse(for: vm.id), "stub-model")
+        try await waitUntil { registry.agents.first?.model == "stub-model" }
+        transport.stopAll()
+    }
+
+    /// The same answer through `modelInUse(for:)`: a running chat's own model wins over the active route's; with
+    /// no turn in flight it falls back to the active route, as before. (The fake server answers every host's
+    /// `/models` with the one stub id, so what a *new* turn on the other route resolves to isn't checked here —
+    /// that the active route is what an idle chat is answered with is.)
+    func testModelInUsePrefersTheRunningModelsOwnModel() async throws {
+        OpenAIClient.protocolClassesForTesting = [FakeModelServer.self]
+        defer { OpenAIClient.protocolClassesForTesting = nil }
+        FakeModelServer.reset { _, _ in .slow(30, "Done.\nGOAL_COMPLETE") }
+        let config = transport.config
+        config.store(.init(kind: .openAICompat, name: "second", baseURL: "http://second.test/v1",
+                           model: "second-model"))
+        let vm = transport.newSession(cwd: nil, select: false)
+        XCTAssertTrue(transport.send("hello", sessionID: vm.id))
+        try await waitUntil { self.transport.runningModel(for: vm.id) != nil }
+        config.makeMain("second")
+        transport.resetRouteCache()
+        XCTAssertEqual(transport.modelInUse(for: vm.id), "stub-model")
+        transport.stopAll()
+        // Nothing of this chat's is running now: the active route is the answer again — the route it is, which
+        // the fake server serves as its one stub id.
+        try await waitUntil { !vm.running }
+        XCTAssertEqual(transport.modelInUse(for: vm.id), transport.activeModelID)
+        XCTAssertEqual(transport.activeModelID, "stub-model")
+    }
 }

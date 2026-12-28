@@ -275,6 +275,12 @@ public final class AppTransport {
     @ObservationIgnored private var queueFollowedSession: String?
     /// Per chat, the route a retry switched the engine to mid-run.
     @ObservationIgnored private var retryRoute: [String: ProviderProfile] = [:]
+    /// Per chat, the route its running turn resolved at the start of the turn, with the run's generation — kept
+    /// for as long as the turn runs (the engine holds it too from when it is built, but this one survives
+    /// `resetRouteCache` forgetting every engine, and an evicted idle chat), so the Active Agents list can always
+    /// say which model a running chat is on. The generation makes a run a run that was let go of (Force Stop,
+    /// replaced by a newer one) unable to plant its route into the newer run's slot. Cleared when the turn ends.
+    @ObservationIgnored private var runRoute: [String: (generation: Int, profile: ProviderProfile)] = [:]
     /// Per chat, the adjacent-chat snapshot the peer tools read (refreshed
     /// each turn on the main actor; the tools run on a pool thread).
     @ObservationIgnored private var chatBoxes: [String: ChatDirectoryBox] = [:]
@@ -736,6 +742,7 @@ public final class AppTransport {
         if stopped > 0 { Log.process.info("chat \(id, privacy: .public) went: stopped \(stopped) of its background process(es)") }
         engines[id] = nil
         engineKeys[id] = nil
+        runRoute[id] = nil
         transcripts[id] = nil
         systemPrompts[id] = nil
         chatBoxes[id] = nil
@@ -1813,10 +1820,20 @@ public final class AppTransport {
             vm.screenshotOffer = nil
         }
         dropStaleShotRun(vm)
+        // A new run starts with no route of its own remembered: whatever an earlier run recorded is not this
+        // run's (and a run that was let go of can't plant one — see `runRoute`).
+        runRoute[vm.id] = nil
         cancelNaming(vm.id, onlyIfAsking: true)
         if turn { log.updateMeta(vm.id) { $0.turnStartedAt = .now } }
         reconcileKeepAwake()
         return vm.runGeneration
+    }
+
+    /// Remember the route a run is on, for as long as the run lasts (see `runRoute`) — only while this run is
+    /// still the chat's own, so one that was let go of can't plant its route into a newer run's slot.
+    private func noteRunRoute(_ vm: SessionVM, _ generation: Int, _ profile: ProviderProfile) {
+        guard isCurrentRun(vm, generation) else { return }
+        runRoute[vm.id] = (generation, profile)
     }
 
     /// Whether the run that got `generation` is still the chat's own.
@@ -1841,6 +1858,8 @@ public final class AppTransport {
         vm.endStreaming()
         autoTurns.remove(vm.id)
         runTasks[vm.id] = nil
+        runRoute[vm.id] = nil
+        retryRoute[vm.id] = nil
         if log.session(vm.id)?.turnStartedAt != nil { log.updateMeta(vm.id) { $0.turnStartedAt = nil } }
         reconcileKeepAwake()
     }
@@ -3384,7 +3403,7 @@ public final class AppTransport {
                 if !Task.isCancelled { continueAfterBackgroundAgents(vm) }
             }
         }
-        switch await compactSession(vm, focus: focus) {
+        switch await compactSession(vm, focus: focus, run: generation) {
         case .nothingYet:
             vm.note("Nothing to compact yet.")
         case .noModel:
@@ -3407,13 +3426,17 @@ public final class AppTransport {
 
     /// Fold the older part of a session's conversation into a summary now,
     /// whatever its size. Shared by `/compact` and a goal round that overflowed.
-    /// Leaves the session's running state alone.
-    private func compactSession(_ vm: SessionVM, focus: String?) async -> CompactOutcome {
+    /// Leaves the session's running state alone. `run` is the generation of the run this compaction belongs to
+    /// (a `/compact` run, or the turn that overflowed), when it is known: the route is remembered for that run
+    /// (see `runRoute`), and only for it.
+    private func compactSession(_ vm: SessionVM, focus: String?, run: Int? = nil) async -> CompactOutcome {
         let sessionID = vm.id
         if transcripts[sessionID] == nil { await hydrateAwaited(vm) }
         let messages = transcripts[sessionID] ?? []
         guard messages.contains(where: { $0.role == .user }) else { return .nothingYet }
         guard let profile = await resolveRoute() else { return .noModel }
+        // So the Active Agents list says which model the compaction is on, like a turn's (see `runRoute`).
+        if let run { noteRunRoute(vm, run, profile) }
         let prompt = systemPrompts[sessionID] ?? basePrompt
         let before = TokenEstimate.request(systemPrompt: prompt, messages: messages)
         guard let plan = Compaction.plan(usedTokens: before, limit: contextLimit(),
@@ -4617,6 +4640,9 @@ public final class AppTransport {
         let prepared = await preparedTurn
         guard isCurrentRun(vm, generation) else { throw CancellationError() }
         guard let profile = route else { throw LLMError.noModel }
+        // Remembered for the turn's whole run: the Active Agents list says which model this chat is on even if
+        // its engine is forgotten mid-run (the main model changing, an idle eviction). See `runRoute`.
+        noteRunRoute(vm, generation, profile)
         let window = vm.person != nil ? (profile.contextWindow ?? contextLimit()) : contextLimit()
         let thinking = vm.thinking
         let skillState = prepared.skills
@@ -4656,6 +4682,9 @@ public final class AppTransport {
                                  window: window, thinking: thinking, skillState: skillState, unattended: unattended)
             engineKeys[sessionID] = key
         }
+        // (The run's remembered route — `runRoute` — stays for the turn's whole run: the engine holding it now
+        // doesn't make it redundant, because `resetRouteCache` forgets every engine mid-run and the Active
+        // Agents list must still say which model this chat is on. It is cleared when the turn ends.)
         retryRoute[sessionID] = nil
         failoverNoticed.remove(sessionID)
         let input = transcripts[sessionID] ?? []
@@ -5214,9 +5243,12 @@ public final class AppTransport {
         """
     }
 
-    /// Ask the model to write a skill (optionally from a chat, or improving one).
-    public func generateSkill(goal: String, from vm: SessionVM?, improving: String? = nil) async throws -> GeneratedSkill {
+    /// Ask the model to write a skill (optionally from a chat, or improving one). `run` is the generation of the
+    /// chat's `/skill new` run, when it is one: the route is remembered for that run (see `runRoute`), and only
+    /// for it — a chat already working on a turn keeps the turn's own route.
+    public func generateSkill(goal: String, from vm: SessionVM?, improving: String? = nil, run: Int? = nil) async throws -> GeneratedSkill {
         guard let profile = await resolveRoute() else { throw LLMError.noModel }
+        if let vm, let run { noteRunRoute(vm, run, profile) }
         if let vm, transcripts[vm.id] == nil { hydrate(vm) }
         let conversation = vm.flatMap { transcripts[$0.id] } ?? []
         let request = SkillGenerationRequest(goal: goal, conversation: conversation,
@@ -5239,7 +5271,7 @@ public final class AppTransport {
             }
         }
         do {
-            let generated = try await generateSkill(goal: goal, from: vm)
+            let generated = try await generateSkill(goal: goal, from: vm, run: generation)
             if Task.isCancelled { return }
             let scope: SkillScope = vm.workspaceURL != nil ? .project : .user
             let draft = try SkillDrafts.create(text: generated.text, scope: scope, projectRoot: vm.workspaceURL,
@@ -5942,10 +5974,30 @@ public final class AppTransport {
     /// The clock the progress lines read (see `ProgressClock`). One for the app; tests may give a transport its own.
     @ObservationIgnored var progressClock: ProgressClock = .shared
 
-    /// The model a chat is running on: a retry's backup, else what its engine was built with, else (no engine
-    /// yet) the active route's. For the sidebar's Active Agents list.
+    /// The model a chat is running on: what its turn is running on (`runningModel`), else a retry's backup, else
+    /// the active route's. For the sidebar's Active Agents list.
     public func modelInUse(for sessionID: String) -> String? {
-        (retryRoute[sessionID] ?? engineKeys[sessionID]?.profile ?? activeStoredRoute.map(effective))?.model
+        runningModel(for: sessionID) ?? (retryRoute[sessionID] ?? activeStoredRoute.map(effective))?.model
+    }
+
+    /// The model the session's turn is running on right now, if a turn is in flight: the route the turn resolved
+    /// at its start (`runRoute`, kept for the turn's whole run), else the engine's or a retry's — resolved
+    /// against what the server serves, so a Spark swap between the turn beginning and now is followed. A chat
+    /// that shows as running with no route of its own yet (a turn still resolving, or a chat marked running
+    /// without one) gets the active route's, as before; nil only when nothing of this session's is running.
+    ///
+    /// The Active Agents list reads this rather than `modelInUse(for:)`'s fallback: a chat running a turn keeps
+    /// showing its own model when the main model changes in the middle of it. Picking a model for another chat
+    /// switches the app-wide main route and `resetRouteCache` forgets every chat's engine; falling back to the
+    /// new main model there relabelled an ongoing agent with the model it isn't on.
+    @MainActor
+    func runningModel(for sessionID: String) -> String? {
+        guard sessions.contains(where: { $0.id == sessionID && $0.running }) else { return nil }
+        // The run's own record first (it survives `resetRouteCache` forgetting the engine), then the engine's,
+        // then a retry's; a running chat with none of those yet is answered with the active route's.
+        guard let profile = runRoute[sessionID]?.profile ?? engineKeys[sessionID]?.profile
+              ?? retryRoute[sessionID] ?? activeStoredRoute.map(effective) else { return nil }
+        return effective(profile).model
     }
 
     public func note(_ message: String) { banner = message }
@@ -6154,6 +6206,14 @@ public final class AppTransport {
         routeRevision &+= 1
         engines.removeAll()
         engineKeys.removeAll()
+        // A running chat's retry route was resolved against the cache that was just forgotten: forget it too, so
+        // its next retry re-resolves instead of comparing against a route that no longer exists. (What the run
+        // is on is remembered separately — `runRoute` — and survives this.) An *idle* chat's engine key is gone
+        // with the rest, and its retry route stays: `rerouteForRetry` still compares against it, and the next
+        // turn's `resolveRoute` rebuilds the engine either way.
+        for id in retryRoute.keys where sessions.contains(where: { $0.id == id && $0.running }) {
+            retryRoute[id] = nil
+        }
         ensureContextProbe()
     }
 

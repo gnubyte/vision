@@ -61,7 +61,9 @@ final class ActiveAgentsRegistry {
         let sources = withObservationTracking {
             Self.sources(sessions: transport.sessions,
                          queueTask: { transport.queue.runningTask },
-                         model: { transport.modelInUse(for: $0) },
+                         // A running chat's own model, not the app-wide main one: a model picked for another chat
+                         // (which switches the main route) must not relabel an ongoing agent (see `runningModel`).
+                         model: { transport.runningModel(for: $0) },
                          runningSince: trackRunning,
                          watchingSince: watchingSince,
                          slack: minimumInterval + 2,

@@ -18,6 +18,16 @@ The Mac app is ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.26.1 — Active Agents keeps each chat's own model
+
+- **An ongoing agent keeps the model it is running on.** Picking a model for
+  one chat makes it the main model, and before this every other running chat
+  was relabelled in the sidebar's **Active Agents** list with the new main
+  model — the one its turn isn't on. Each running chat now shows the model its
+  turn resolved at its start, in the list, the menu-bar launcher and Siri's
+  "show active agents", even while the main model changes underneath it.
+  `/compact` and `/skill new` runs show their model too.
+
 ## What's new in 0.26.0 — subagents on the model you already use, plans that keep up, and pictures of the work
 
 **Allow subagents, per provider**
