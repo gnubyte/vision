@@ -194,16 +194,21 @@ public enum ImageLimit {
     ///   LM Studio       "Model does not support images. Please use a model that does."
     ///   OpenAI          "Invalid content type. image_url is only supported by certain models."
     ///   vLLM            "At most 0 image(s) may be provided in one prompt." (a text-only model)
+    ///   A text-only session on an OpenAI-shaped server ("The Splash session is text-only."): it says *text-only*
+    ///   about the session rather than "image", so it needs its own wording.
     public static func refusesPictures(_ text: String) -> Bool {
         if parse(text) == 0 { return true }
         let t = text.lowercased()
+        // "plaintext-only" holds "text-only" inside it, and says nothing about pictures.
+        let textOnly = (t.contains("text-only") || t.contains("text only") || t.contains("text_only"))
+            && !t.contains("plain")
         return [
             "image input is not supported", "image inputs are not supported", "images are not supported",
             "image is not supported", "does not support image", "doesn't support image", "do not support image",
             "not support image input", "image_url is only supported", "image_url is not supported",
             "image content is not supported", "vision is not supported", "does not support vision",
             "multimodal input is not supported", "not a multimodal model", "not a vision model",
-        ].contains { t.contains($0) }
+        ].contains { t.contains($0) } || textOnly
     }
 
     /// The server refused a request that carried `sent` pictures: the limit to use from now on, or nil when the

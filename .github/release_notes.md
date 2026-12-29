@@ -18,6 +18,18 @@ The Mac app is ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.26.2 — text-only model servers no longer jam a goal run
+
+- **A model server that takes no pictures no longer fails the run.** A server
+  whose session is text-only (it answers a request carrying a picture with
+  something like "The Splash session is text-only.") was refused every time a
+  screenshot or attached picture went out — and a `/goal` run just kept
+  retrying the same request until it gave up. Vision now reads that refusal as
+  "this model takes no pictures": it drops the pictures from the request and
+  carries on, remembers the limit for the route, tells the chat once, and from
+  then the model works from text (pictures and screenshots become a note, and
+  the model can be pointed back at them on disk).
+
 ## What's new in 0.26.1 — Active Agents keeps each chat's own model
 
 - **An ongoing agent keeps the model it is running on.** Picking a model for

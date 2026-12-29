@@ -232,6 +232,19 @@ final class VisionBudgetTests: XCTestCase {
         XCTAssertNil(ImageLimit.learned(from: LLMError.http(400, "This model does not support tools"), sent: 2))
     }
 
+    func testATextOnlySessionTeachesZero() {
+        // A text-only session on an OpenAI-shaped server: the refusal names the session's kind, not "image".
+        let splash = LLMError.http(400, #"{"error":{"message":"The Splash session is text-only.","type":"invalid_request_error","code":"invalid_request_error"}}"#)
+        XCTAssertTrue(ImageLimit.refusesPictures("The Splash session is text-only."))
+        XCTAssertTrue(ImageLimit.refusesPictures("This model server runs a text-only session."))
+        XCTAssertEqual(ImageLimit.learned(from: splash, sent: 1), 0)
+        XCTAssertEqual(ImageLimit.learned(from: splash, sent: 8), 0)
+        // ...but only when pictures were carried: nothing to learn from a text-only run with no pictures.
+        XCTAssertNil(ImageLimit.learned(from: splash, sent: 0))
+        // A "plaintext-only" mention holds "text-only" inside it and says nothing about pictures.
+        XCTAssertFalse(ImageLimit.refusesPictures("plaintext-only editor content was rejected"))
+    }
+
     func testTheNoticeSaysWhatTheServerTakes() {
         XCTAssertTrue(ImageLimit.notice(limit: 1, model: "qwen").contains("at most 1 picture per request"))
         XCTAssertTrue(ImageLimit.notice(limit: 4, model: "qwen").contains("at most 4 pictures"))
@@ -437,6 +450,42 @@ private final class PictureLimitedClient: LLMClient, @unchecked Sendable {
     func listModels() async throws -> [String] { ["limited"] }
 }
 
+/// A text-only session on an OpenAI-shaped server: any request carrying a picture is refused with the server's
+/// own wording, and otherwise it answers from its script.
+private final class TextOnlyClient: LLMClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var turns: [ScriptedClient.Turn]
+    private(set) var refusals = 0
+    private(set) var accepted: [LLMRequest] = []
+
+    init(turns: [ScriptedClient.Turn]) {
+        self.turns = turns
+    }
+
+    func stream(_ request: LLMRequest) -> AsyncThrowingStream<LLMStreamEvent, Error> {
+        let count = ImageRollOff.imageCount(request.messages)
+        lock.lock()
+        if count > 0 {
+            refusals += 1
+            lock.unlock()
+            return AsyncThrowingStream { continuation in
+                continuation.finish(throwing: LLMError.http(400,
+                    #"{"error":{"message":"The session is text-only.","type":"invalid_request_error","code":"invalid_request_error"}}"#))
+            }
+        }
+        accepted.append(request)
+        let turn = turns.isEmpty ? ScriptedClient.Turn(text: "done") : turns.removeFirst()
+        lock.unlock()
+        return AsyncThrowingStream { continuation in
+            continuation.yield(.text(turn.text))
+            continuation.yield(.done(calls: turn.calls, finish: "stop", usage: turn.usage))
+            continuation.finish()
+        }
+    }
+
+    func listModels() async throws -> [String] { ["text-only"] }
+}
+
 /// A screenshot tool that returns a distinct picture on every call.
 private struct CountingShotTool: ToolExecutor {
     static let name = "screenshot"
@@ -527,6 +576,21 @@ final class PictureLimitEngineTests: XCTestCase {
         XCTAssertEqual(sent.attachments?.map(\.name), ["mock-1.png"])
         XCTAssertTrue(sent.content?.contains("mock-2.png") == true)
         XCTAssertTrue(sent.content?.contains("mock-3.png") == true)
+    }
+
+    func testATextOnlySessionDoesNotStickTheRun() async throws {
+        // The `/goal` failure this replaces: a text-only session on an OpenAI-shaped server answers every request
+        // carrying a picture with "The Splash session is text-only." The run learns zero pictures, drops them,
+        // and finishes instead of failing round after round.
+        let client = TextOnlyClient(turns: shots(2))
+        let learned = Learned()
+        let result = try await engine(client, maxImages: 8, learned: learned)
+            .run(messages: [], userText: "look at the screen", sink: { _ in })
+        XCTAssertEqual(result.finalText, "finished")
+        XCTAssertEqual(client.refusals, 1, "refused once, then the pictures stay out")
+        XCTAssertEqual(learned.all, [0])
+        // From the correction on, no request carries a picture.
+        XCTAssertLessThanOrEqual(client.accepted.map { ImageRollOff.imageCount($0.messages) }.max() ?? 0, 0)
     }
 
     func testAFileAttachmentReachesTheModelAsText() async throws {
