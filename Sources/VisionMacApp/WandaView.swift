@@ -35,6 +35,7 @@ struct WandaView: View {
         .background(Theme.canvas)
         .onAppear { wanda.setVisible(true) }
         .task {
+            await localVoice.refresh(.pocket, language: "en")
             await localVoice.refresh(.kitten, language: "en")
             await localVoice.refresh(.tinyasr, language: DictationSettings.localeIdentifier)
         }
@@ -89,7 +90,24 @@ struct WandaView: View {
                 Button("AI Models…") { model.settingsTab = .models; model.showSettings = true }
                 Button("Voice & Local Models…") { model.settingsTab = .general; model.showSettings = true }
                 Button("Computer & Voice Permissions…") { model.settingsTab = .computer; model.showSettings = true }
-                if localVoice.state(for: .kitten).ready && localVoice.state(for: .tinyasr).ready {
+                if let recommendation = wanda.localSetup.currentRecommendation {
+                    Button("Use Local Qwen · \(recommendation.nickname)") {
+                        Task { await wanda.useRecommendedLocalModel() }
+                    }
+                    .disabled(wanda.localSetup.appliedRecommendation?.routeID == recommendation.routeID && model.config.wandaRoute == recommendation.routeID)
+                } else {
+                    Button("Find Best Local Model") { Task { await wanda.useRecommendedLocalModel() } }
+                        .disabled(wanda.localSetup.isRefreshing)
+                }
+                Button("Prepare Local Voice Automatically") { Task { await wanda.prepareLocalVoices() } }
+                    .disabled(wanda.localSetup.isPreparingVoices || localVoice.isInstalling)
+                if localVoice.state(for: .pocket).ready && localVoice.state(for: .tinyasr).ready {
+                    Button("Use Full-Duplex Local Voice (Butler + tinyASR)") {
+                        dictationEngine = DictationEngine.tinyASR.rawValue
+                        speechEngine = SpeechVoiceEngine.pocketTTS.rawValue
+                    }
+                    .disabled(dictationEngine == DictationEngine.tinyASR.rawValue && speechEngine == SpeechVoiceEngine.pocketTTS.rawValue)
+                } else if localVoice.state(for: .kitten).ready && localVoice.state(for: .tinyasr).ready {
                     Button("Use Local Voice (KittenTTS + tinyASR)") {
                         dictationEngine = DictationEngine.tinyASR.rawValue
                         speechEngine = SpeechVoiceEngine.kittenTTS.rawValue
@@ -131,6 +149,8 @@ struct WandaView: View {
                         Text("·")
                         Label("\(DictationEngine(rawValue: dictationEngine)?.label ?? "Apple") ASR · \(SpeechVoiceEngine(rawValue: speechEngine)?.label ?? "System") TTS",
                               systemImage: "waveform")
+                        Text("·")
+                        Text(wanda.fullDuplex ? "Full duplex" : "Half duplex")
                     }
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)

@@ -1,0 +1,111 @@
+import Foundation
+
+/// Text rules for a continuous voice conversation. These deliberately do not depend on audio frameworks, so barge-in
+/// and echo behavior can be tested without a microphone.
+public enum WandaConversation {
+    public enum Utterance: Equatable, Sendable {
+        case ignore
+        case stop
+        case submit(String)
+    }
+
+    /// Strip an optional wake phrase and recognize the local controls that must work even while a model is busy.
+    public static func utterance(_ raw: String, spoken: String? = nil) -> Utterance {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isEcho(text, spoken: spoken) else { return .ignore }
+        let lower = normalized(text)
+        if ["stop", "stop wanda", "wanda stop", "hey wanda stop", "pause", "pause wanda", "wanda pause",
+            "cancel", "cancel wanda", "wanda cancel", "wait", "wait wanda", "wanda wait"].contains(lower) {
+            return .stop
+        }
+        for prefix in ["hey wanda", "okay wanda", "ok wanda", "wanda"] {
+            guard lower == prefix || lower.hasPrefix(prefix + " ") else { continue }
+            text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.hasPrefix(",") || text.hasPrefix(":") { text = String(text.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines) }
+            break
+        }
+        return text.isEmpty ? .ignore : .submit(text)
+    }
+
+    /// A new non-echo partial freezes computer work immediately; the final utterance is submitted after the pause.
+    /// Requiring two words (apart from an explicit stop) avoids cancelling a click on a single uncertain ASR token.
+    public static func shouldInterrupt(partial: String, spoken: String?, busy: Bool) -> Bool {
+        guard busy, !isEcho(partial, spoken: spoken) else { return false }
+        if case .stop = utterance(partial) { return true }
+        return words(partial).count >= 2
+    }
+
+    /// Acoustic echo cancellation is the first line of defense. This textual check is the second: short fragments of
+    /// the answer currently playing must not become new user requests when microphone/headset routing is imperfect.
+    public static func isEcho(_ raw: String, spoken: String?) -> Bool {
+        let heard = normalized(raw)
+        guard heard.count > 1, let spoken else { return false }
+        let output = normalized(spoken)
+        guard !output.isEmpty else { return false }
+        if output.contains(heard) { return true }
+        let incoming = words(heard)
+        guard !incoming.isEmpty else { return true }
+        // Compare against a bounded recent-output window. A long answer should not make every common future sentence
+        // look like an echo merely because its words occurred somewhere much earlier.
+        let recent = words(output).suffix(48)
+        let overlap = incoming.filter { recent.contains($0) }.count
+        return incoming.count >= 2 && Double(overlap) / Double(incoming.count) >= 0.86
+    }
+
+    /// Keep the just-finished reply available through the pending-ASR-checkpoint window. Otherwise the final echoed
+    /// clause can arrive after playback clears its text and be mistaken for a new user request.
+    public static func echoReference(current: String?, recent: String?, endedAt: Date?, now: Date = .now,
+                                     maximumAge: TimeInterval = 12) -> String? {
+        if let current, !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return current }
+        guard let recent, let endedAt, now.timeIntervalSince(endedAt) >= 0,
+              now.timeIntervalSince(endedAt) <= maximumAge else { return nil }
+        return recent
+    }
+
+    /// ASR revisions can continue after the speaker stops. Checkpoint from actual audio quiet, with a bounded fallback,
+    /// rather than letting an endlessly revised partial transcript hold the user's request forever.
+    public static func shouldCheckpoint(hasText: Bool, endOfTurnReady: Bool,
+                                        audioQuiet: TimeInterval, transcriptQuiet: TimeInterval) -> Bool {
+        hasText && (endOfTurnReady || audioQuiet > 1.6 || transcriptQuiet > 8)
+    }
+
+    /// Short chunks let a warm local TTS begin speaking before the rest of the answer has been synthesized. Split at
+    /// sentence/clause boundaries where possible, and never return an empty audio request.
+    public static func speechChunks(_ text: String, maxCharacters: Int = 150) -> [String] {
+        let limit = max(40, maxCharacters)
+        let clean = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return [] }
+        var chunks: [String] = []
+        var remaining = Substring(clean)
+        while !remaining.isEmpty {
+            if remaining.count <= limit {
+                chunks.append(String(remaining).trimmingCharacters(in: .whitespacesAndNewlines))
+                break
+            }
+            let prefix = remaining.prefix(limit + 1)
+            var split = prefix.lastIndex(where: { ".!?;".contains($0) })
+            if split == nil || prefix.distance(from: prefix.startIndex, to: split!) < limit / 2 {
+                split = prefix.lastIndex(where: { ",:".contains($0) })
+            }
+            if split == nil || prefix.distance(from: prefix.startIndex, to: split!) < limit / 3 {
+                split = prefix.lastIndex(of: " ")
+            }
+            let index = split ?? prefix.index(prefix.startIndex, offsetBy: limit)
+            // Keep punctuation with the clause it terminates; only separator whitespace is discarded.
+            let end = ".!?;,:".contains(remaining[index]) ? remaining.index(after: index) : index
+            let part = remaining[..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !part.isEmpty { chunks.append(String(part)) }
+            remaining = remaining[end...].drop(while: { $0 == " " })
+        }
+        return chunks.filter { !$0.isEmpty }
+    }
+
+    private static func normalized(_ text: String) -> String {
+        words(text).joined(separator: " ")
+    }
+
+    private static func words(_ text: String) -> [String] {
+        text.lowercased().split { !($0.isLetter || $0.isNumber) }.map(String.init)
+    }
+}

@@ -34,6 +34,10 @@ enum DictationTarget {
     /// composer's "send on silence" preference. Wanda uses this; the two closures have the same ownership rules.
     case conversation(@MainActor (_ text: String, _ final: Bool) -> Void,
                       submit: @MainActor () -> Void)
+    /// A full-duplex local conversation: utterances checkpoint without closing recognition, and independent AVAudioPlayer
+    /// playback keeps the raw microphone intelligible. Current/recent-speech textual guards reject echo.
+    case continuousConversation(@MainActor (_ text: String, _ final: Bool) -> Void,
+                                submit: @MainActor (_ text: String) -> Void)
 }
 
 enum DictationEngine: String, CaseIterable, Sendable {
@@ -98,13 +102,26 @@ final class DictationController {
     var isActive: Bool { phase != .idle }
     /// Whether the active target is Wanda's hands-free conversation rather than an ordinary composer or menu-bar
     /// handler. Wanda uses this to avoid cancelling somebody else's dictation while its own view disappears.
-    var isConversationActive: Bool { isActive && target is ConversationSink }
+    var isConversationActive: Bool { isActive && (target is ConversationSink || requestedConversation != nil) }
+    var isContinuousConversationActive: Bool {
+        guard isActive else { return false }
+        if let sink = target as? ConversationSink { return sink.continuous }
+        return requestedConversation == true
+    }
+    /// Ordinary dictation must stop playback to avoid recognizing the app. Full-duplex Wanda instead routes playback
+    /// through its voice-processing audio engine and filters any residual textual echo.
+    var blocksSpeech: Bool { isActive && !isContinuousConversationActive }
 
     /// Opens a new chat for `.newChat`; installed by the app (it needs the AppModel).
     @ObservationIgnored var openNewChat: (@MainActor () -> Void)?
+    /// Continuous Wanda owns Esc directly; relying on SwiftUI focus lets model work continue when the composer has it.
+    @ObservationIgnored var onContinuousEscape: (@MainActor () -> Void)?
 
     // The running dictation.
     @ObservationIgnored private var target: Sink?
+    /// Set synchronously when a conversation start is requested, before authorization/sink resolution. Stop must be
+    /// able to cancel that attempt even while `target` is still nil.
+    @ObservationIgnored private var requestedConversation: Bool?
     @ObservationIgnored private var transcript = DictationTranscript()
     @ObservationIgnored private var recognizer: SFSpeechRecognizer?
     @ObservationIgnored private var localASR: LocalASRClient?
@@ -115,11 +132,16 @@ final class DictationController {
     @ObservationIgnored private var tasks: [Int: SFSpeechRecognitionTask] = [:]
     @ObservationIgnored private var generationStartedAt = Date()
     @ObservationIgnored private var lastHeardAt = Date()
+    @ObservationIgnored private var lastAudioActivityAt = Date()
     @ObservationIgnored private var recentFailures: [Date] = []
     @ObservationIgnored private var monitor: Task<Void, Never>?
     @ObservationIgnored private var escapeMonitor: Any?
     @ObservationIgnored private var configurationObserver: NSObjectProtocol?
     @ObservationIgnored private var sendPending = false
+    @ObservationIgnored private var checkpointInFlight = false
+    @ObservationIgnored private var checkpointSerial = 0
+    @ObservationIgnored private var checkpointTextOverride: String?
+    @ObservationIgnored private var endOfTurnReady = false
     /// Counts starts, so a start that is still asking for permission when it's stopped and started again gives up
     /// rather than running alongside the new one.
     @ObservationIgnored private var attempt = 0
@@ -149,6 +171,11 @@ final class DictationController {
     /// Start listening into `target`. Does nothing while already listening (call `stop` first).
     func start(target: DictationTarget = .focusedComposer) {
         guard phase == .idle else { return }
+        switch target {
+        case .conversation: requestedConversation = false
+        case .continuousConversation: requestedConversation = true
+        default: requestedConversation = nil
+        }
         errorMessage = nil
         errorPermission = nil
         phase = .starting
@@ -165,6 +192,42 @@ final class DictationController {
         phase = .finishing
         sendPending = send
         Task { await finish() }
+    }
+
+    /// Play one local-audio chunk through the continuous conversation's shared audio engine. The microphone stays
+    /// open, and the completion starts the next already-synthesized chunk.
+    func playConversationAudio(_ data: Data) async throws {
+        guard isContinuousConversationActive else { throw CancellationError() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                Task { @MainActor in
+                    do {
+                        try await audio.play(data) { continuation.resume() }
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.stopConversationPlayback() }
+        }
+    }
+
+    func stopConversationPlayback() {
+        Task { await audio.stopPlayback() }
+    }
+
+    func startConversationPCM() async throws {
+        guard isContinuousConversationActive else { throw CancellationError() }
+        try await audio.startPCM()
+    }
+
+    func enqueueConversationPCM(_ pcm16: Data) {
+        audio.enqueuePCM(pcm16)
+    }
+
+    func finishConversationPCM() async {
+        await audio.finishPCM()
     }
 
     private func begin(_ requested: DictationTarget, attempt: Int) async {
@@ -199,6 +262,9 @@ final class DictationController {
         target = sink
         transcript = DictationTranscript()
         heard = ""
+        checkpointInFlight = false
+        checkpointTextOverride = nil
+        endOfTurnReady = false
         generation = 0
         recentFailures = []
         sendsByItself = sink.canSubmit && (DictationSettings.sendOnSilence || DictationSettings.voiceSend || sink.sendsOnSilence)
@@ -210,6 +276,10 @@ final class DictationController {
                 let command = try LocalVoiceCommands.asr(root: LocalVoiceCommands.defaultRoot, language: language)
                 let client = LocalASRClient(command: command, onText: { [weak self] text, final in
                     Task { @MainActor in self?.receivedLocal(text, final: final) }
+                }, onCheckpoint: { [weak self] text in
+                    Task { @MainActor in self?.receivedCheckpoint(text) }
+                }, onEndOfTurn: { [weak self] _ in
+                    Task { @MainActor in self?.receivedEndOfTurn() }
                 }, onError: { [weak self] message in
                     Task { @MainActor in self?.localFailed(message) }
                 })
@@ -233,10 +303,15 @@ final class DictationController {
             }
             try await audio.start(onLevel: { [weak self] level in
                 Task { @MainActor in self?.meter(level) }
-            }, onPCM: pcmHandler)
+            // Raw tinyASR stays intelligible on this Mac; Voice Processing made both speaker and user speech
+            // unrecognizable. Full-duplex echo is handled by Wanda's current/recent-speech textual guards instead.
+            // Playback uses SpeechReader's independent AVAudioPlayer, not a graph player node. The microphone stays
+            // raw and available for barge-in; no disconnected AVAudioPlayerNode is ever scheduled.
+            }, onPCM: pcmHandler, voiceProcessing: false, conversationPlayback: false)
         } catch {
             guard current else { return }
             target = nil
+        requestedConversation = nil
             fail((error as? DictationAudio.Failure)?.message ?? "The microphone couldn't start: \(error.localizedDescription)")
             return
         }
@@ -247,6 +322,7 @@ final class DictationController {
         }
         startedAt = .now
         lastHeardAt = .now
+        lastAudioActivityAt = .now
         phase = .listening
         if local == nil { startTask() }
         installMonitors()
@@ -295,6 +371,7 @@ final class DictationController {
             localASR = nil
         }
         target = nil
+        requestedConversation = nil
         let wantsSend = sendPending
         sendPending = false
         if let sink, sink.canSubmit, DictationSettings.voiceSend, let stripped = VoiceCommand.strippingSend(from: text) {
@@ -327,6 +404,7 @@ final class DictationController {
         localASR = nil
         target?.finish(transcript.text)
         target = nil
+        requestedConversation = nil
         level = 0
         startedAt = nil
         sendsByItself = false
@@ -346,6 +424,26 @@ final class DictationController {
             lastHeardAt = .now
             target?.show(heard)
         }
+    }
+
+    private func receivedEndOfTurn() {
+        guard phase == .listening, target?.continuous == true, !transcript.isEmpty else { return }
+        endOfTurnReady = true
+    }
+
+    private func receivedCheckpoint(_ text: String) {
+        checkpointInFlight = false
+        endOfTurnReady = false
+        guard phase == .listening, target?.continuous == true else { return }
+        let final = (checkpointTextOverride ?? text).trimmingCharacters(in: .whitespacesAndNewlines)
+        checkpointTextOverride = nil
+        transcript = DictationTranscript()
+        heard = ""
+        lastHeardAt = .now
+        target?.show("")
+        guard !final.isEmpty else { return }
+        target?.finish(final)
+        target?.submit()
     }
 
     private func localFailed(_ message: String) {
@@ -421,6 +519,7 @@ final class DictationController {
         guard phase == .listening else { return }
         // Rise quickly, fall gently, so the meter reads as a voice rather than flicker.
         let target = Double(value)
+        if self.target?.continuous == true, target > 0.08 { lastAudioActivityAt = .now }
         level = target > level ? target : level * 0.75 + target * 0.25
     }
 
@@ -439,6 +538,15 @@ final class DictationController {
             else { return event }
             let handled = MainActor.assumeIsolated { () -> Bool in
                 guard DictationController.shared.phase == .listening else { return false }
+                // Full duplex keeps listening during computer work. Let Wanda's Esc handler interrupt that work and
+                // clear queued requests instead of consuming Esc here merely to tear down the microphone.
+                if DictationController.shared.isContinuousConversationActive {
+                    if let interrupt = DictationController.shared.onContinuousEscape {
+                        interrupt()
+                        return true
+                    }
+                    return false
+                }
                 DictationController.shared.stop()
                 return true
             }
@@ -469,6 +577,9 @@ final class DictationController {
         guard phase == .listening, audio.isRunning, Date().timeIntervalSince(startedAt ?? .now) > 1,
               Date().timeIntervalSince(lastInputRestart) > 1 else { return }
         lastInputRestart = .now
+        // Replacing the engine invalidates every scheduled PCM buffer. Cancel the reply instead of silently dropping
+        // its remaining audio or letting late chunks enter a new playback session after AirPods/USB changes.
+        if SpeechReader.shared.isSpeaking { SpeechReader.shared.stop() }
         Task {
             do {
                 try await audio.restart()
@@ -485,8 +596,42 @@ final class DictationController {
     private func tick() {
         guard phase == .listening else { return }
         let quiet = Date().timeIntervalSince(lastHeardAt)
+        let audioQuiet = Date().timeIntervalSince(lastAudioActivityAt)
         let canSubmit = target?.canSubmit ?? false
-        // "Send it" at the end, followed by a short pause: stop and send.
+        // Full-duplex Wanda commits an utterance in place. The microphone and warm ASR model remain running while the
+        // model works and while Wanda answers; a later utterance can therefore interrupt either one.
+        if canSubmit, target?.continuous == true {
+            // The global "send it" preference is text processing here, never a reason to tear down continuous ASR.
+            if DictationSettings.voiceSend, quiet > 0.9,
+               let stripped = VoiceCommand.strippingSend(from: transcript.text) {
+                var cleaned = DictationTranscript()
+                cleaned.apply(stripped, generation: max(1, generation), isFinal: false)
+                transcript = cleaned
+                heard = stripped
+                checkpointTextOverride = stripped
+            }
+            // tinyASR's English end-of-turn head commits at about 480 ms. Other models use their native 1.6–3 s
+            // sentence boundary; the conservative fallback avoids duplicating words that have not committed yet.
+            if !checkpointInFlight,
+               WandaConversation.shouldCheckpoint(hasText: !transcript.isEmpty, endOfTurnReady: endOfTurnReady,
+                                                  audioQuiet: audioQuiet, transcriptQuiet: quiet) {
+                checkpointInFlight = true
+                checkpointSerial += 1
+                let serial = checkpointSerial
+                endOfTurnReady = false
+                let client = localASR
+                // Preserve audio order and keep a blocked pipe write off the main actor: every earlier PCM push is
+                // already on this serial queue, so the native session cannot reset before those samples arrive.
+                localAudioQueue.async { client?.checkpoint() }
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    guard let self, self.checkpointInFlight, self.checkpointSerial == serial else { return }
+                    self.localFailed("the utterance checkpoint took too long")
+                }
+            }
+            return
+        }
+        // "Send it" at the end, followed by a short pause: stop and send for ordinary, non-continuous dictation.
         if canSubmit, DictationSettings.voiceSend, quiet > 0.9, VoiceCommand.strippingSend(from: transcript.text) != nil {
             stop(send: true)
             return
@@ -563,6 +708,8 @@ final class DictationController {
             return HandlerSink(handler)
         case .conversation(let handler, let submit):
             return ConversationSink(handler, submit: submit)
+        case .continuousConversation(let handler, let submit):
+            return ConversationSink(handler, continuousSubmit: submit)
         case .textView(let textView):
             return TextViewSink(textView)
         case .focusedComposer:
@@ -633,11 +780,13 @@ private protocol Sink: AnyObject {
     var canSubmit: Bool { get }
     /// Wanda always sends at a pause; ordinary composers opt in through Voice settings.
     var sendsOnSilence: Bool { get }
+    var continuous: Bool { get }
     func submit()
 }
 
 private extension Sink {
     var sendsOnSilence: Bool { false }
+    var continuous: Bool { false }
 }
 
 @MainActor
@@ -654,15 +803,37 @@ private final class HandlerSink: Sink {
 private final class ConversationSink: Sink {
     let handler: @MainActor (String, Bool) -> Void
     let send: @MainActor () -> Void
+    let continuousSend: (@MainActor (String) -> Void)?
+    let continuous: Bool
+    private var finalText = ""
+
     init(_ handler: @escaping @MainActor (String, Bool) -> Void, submit: @escaping @MainActor () -> Void) {
         self.handler = handler
         send = submit
+        continuousSend = nil
+        continuous = false
     }
+
+    init(_ handler: @escaping @MainActor (String, Bool) -> Void,
+         continuousSubmit: @escaping @MainActor (String) -> Void) {
+        self.handler = handler
+        send = {}
+        continuousSend = continuousSubmit
+        continuous = true
+    }
+
     func show(_ text: String) { handler(text, false) }
-    func finish(_ text: String) { handler(text, true) }
+    func finish(_ text: String) {
+        finalText = text
+        handler(text, true)
+    }
     var canSubmit: Bool { true }
     var sendsOnSilence: Bool { true }
-    func submit() { DispatchQueue.main.async { self.send() } }
+    func submit() {
+        // Already on the main actor at a recognition checkpoint. An extra queue hop lets Stop/Hide land before this
+        // callback and used to allow a stale utterance to start work afterward; Wanda also validates ownership.
+        if let continuousSend { continuousSend(finalText) } else { send() }
+    }
 }
 
 /// Types into a text view at the caret, replacing its own words as they're revised. If the person edits the text
@@ -738,8 +909,14 @@ final class DictationAudio: @unchecked Sendable {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var onLevel: (@Sendable (Float) -> Void)?
     private var onPCM: (@Sendable (Data) -> Void)?
-    private var converter: AVAudioConverter?
     private var pcmFormat: AVAudioFormat?
+    private var voiceProcessing = false
+    private var conversationPlayback = false
+    private var player: AVAudioPlayerNode?
+    private var playbackID: UUID?
+    private var playbackCompletion: (@Sendable () -> Void)?
+    private var pcmPending = 0
+    private var pcmFinal = false
     private var lastLevel: CFAbsoluteTime = 0
 
     /// From now on, buffers go to `request`.
@@ -757,10 +934,14 @@ final class DictationAudio: @unchecked Sendable {
     }
 
     func start(onLevel: @escaping @Sendable (Float) -> Void,
-               onPCM: (@Sendable (Data) -> Void)? = nil) async throws {
+               onPCM: (@Sendable (Data) -> Void)? = nil,
+               voiceProcessing: Bool = false,
+               conversationPlayback: Bool = false) async throws {
         lock.withLock {
             self.onLevel = onLevel
             self.onPCM = onPCM
+            self.voiceProcessing = voiceProcessing
+            self.conversationPlayback = conversationPlayback
         }
         try await onQueue { try self.startEngine() }
     }
@@ -778,8 +959,166 @@ final class DictationAudio: @unchecked Sendable {
             request = nil
             onLevel = nil
             onPCM = nil
-            converter = nil
             pcmFormat = nil
+            voiceProcessing = false
+            conversationPlayback = false
+        }
+    }
+
+    func play(_ audio: Data, onFinished: @escaping @Sendable () -> Void) async throws {
+        try await onQueue {
+            guard let engine = self.engine, let player = self.player, engine.isRunning,
+                  player.engine === engine else { throw CancellationError() }
+            let url = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("vision-wanda-\(UUID().uuidString).wav")
+            try audio.write(to: url, options: .atomic)
+            do {
+                let file = try AVAudioFile(forReading: url)
+                engine.disconnectNodeOutput(player)
+                engine.connect(player, to: engine.mainMixerNode, format: file.processingFormat)
+                guard self.isPlayable(player, on: engine, format: file.processingFormat) else {
+                    try? FileManager.default.removeItem(at: url)
+                    throw CancellationError()
+                }
+                let id = UUID()
+                self.lock.withLock {
+                    self.playbackID = id
+                    self.playbackCompletion = onFinished
+                }
+                player.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                    try? FileManager.default.removeItem(at: url)
+                    guard let self else { return }
+                    let completion = self.lock.withLock { () -> (@Sendable () -> Void)? in
+                        guard self.playbackID == id else { return nil }
+                        self.playbackID = nil
+                        let completion = self.playbackCompletion
+                        self.playbackCompletion = nil
+                        return completion
+                    }
+                    completion?()
+                }
+                player.play()
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+                throw error
+            }
+        }
+    }
+
+    /// AVAudioPlayerNode.play() raises an Objective-C exception (not a Swift Error) when its graph connection is gone.
+    /// Verify/repair that connection on the audio queue before any schedule/play call, and reject detached players.
+    private func isPlayable(_ player: AVAudioPlayerNode, on engine: AVAudioEngine, format: AVAudioFormat) -> Bool {
+        guard player.engine === engine, engine.isRunning else { return false }
+        if engine.outputConnectionPoints(for: player, outputBus: 0).isEmpty {
+            engine.connect(player, to: engine.mainMixerNode, format: format)
+        }
+        return !engine.outputConnectionPoints(for: player, outputBus: 0).isEmpty
+    }
+
+    func startPCM() async throws {
+        try await onQueue {
+            guard let engine = self.engine, let player = self.player, engine.isRunning,
+                  player.engine === engine else { throw CancellationError() }
+            guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000,
+                                             channels: 1, interleaved: false) else {
+                throw Failure(message: "Pocket TTS's 24 kHz audio format is unavailable.")
+            }
+            player.stop()
+            engine.disconnectNodeOutput(player)
+            engine.connect(player, to: engine.mainMixerNode, format: format)
+            guard self.isPlayable(player, on: engine, format: format) else { throw CancellationError() }
+            let previous = self.lock.withLock { () -> (@Sendable () -> Void)? in
+                let previous = self.playbackCompletion
+                self.playbackID = UUID()
+                self.playbackCompletion = nil
+                self.pcmPending = 0
+                self.pcmFinal = false
+                return previous
+            }
+            previous?()
+        }
+    }
+
+    func enqueuePCM(_ data: Data) {
+        queue.async {
+            guard data.count >= 2, data.count % 2 == 0, data.count <= 24_000 * 30 * 2 else { return }
+            let (id, player, engine): (UUID?, AVAudioPlayerNode?, AVAudioEngine?) = self.lock.withLock {
+                guard !self.pcmFinal else { return (nil, nil, nil) }
+                return (self.playbackID, self.player, self.engine)
+            }
+            guard let id, let player, let engine else { return }
+            let frames = data.count / 2
+            guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000,
+                                             channels: 1, interleaved: false),
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+                  let destination = buffer.int16ChannelData?[0],
+                  self.isPlayable(player, on: engine, format: format) else { return }
+            buffer.frameLength = AVAudioFrameCount(frames)
+            data.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(destination, base, data.count) }
+            }
+            self.lock.withLock { self.pcmPending += 1 }
+            player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                self?.completePCMBuffer(id: id)
+            }
+            if !player.isPlaying { player.play() }
+        }
+    }
+
+    func finishPCM() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                let finishNow = self.lock.withLock {
+                    self.pcmFinal = true
+                    return self.pcmPending == 0
+                }
+                if finishNow {
+                    self.finishPlayback(id: self.playbackID)
+                    continuation.resume()
+                } else {
+                    self.lock.withLock { self.playbackCompletion = { continuation.resume() } }
+                }
+            }
+        }
+    }
+
+    private func completePCMBuffer(id: UUID) {
+        let shouldFinish = lock.withLock {
+            guard playbackID == id else { return false }
+            pcmPending = max(0, pcmPending - 1)
+            return pcmFinal && pcmPending == 0
+        }
+        if shouldFinish { finishPlayback(id: id) }
+    }
+
+    private func finishPlayback(id: UUID?) {
+        let completion = lock.withLock { () -> (@Sendable () -> Void)? in
+            guard playbackID == id else { return nil }
+            playbackID = nil
+            let completion = playbackCompletion
+            playbackCompletion = nil
+            pcmPending = 0
+            pcmFinal = false
+            return completion
+        }
+        completion?()
+    }
+
+    func stopPlayback() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                self.player?.stop()
+                let completion = self.lock.withLock { () -> (@Sendable () -> Void)? in
+                    self.playbackID = nil
+                    let completion = self.playbackCompletion
+                    self.playbackCompletion = nil
+                    self.pcmPending = 0
+                    self.pcmFinal = false
+                    return completion
+                }
+                completion?()
+                continuation.resume()
+            }
         }
     }
 
@@ -804,6 +1143,19 @@ final class DictationAudio: @unchecked Sendable {
         }
         let engine = AVAudioEngine()
         let input = engine.inputNode
+        let wantsVoiceProcessing = lock.withLock { voiceProcessing }
+        if wantsVoiceProcessing {
+            do {
+                // Input and output share this engine, so playback is the reference signal for macOS acoustic echo
+                // cancellation. Enable before reading formats: voice processing can change the input format.
+                try input.setVoiceProcessingEnabled(true)
+                // The output side supplies the echo reference. Input-only voice processing can suppress the user's
+                // voice and cannot cancel Pocket/Kitten playback correctly.
+                try engine.outputNode.setVoiceProcessingEnabled(true)
+            } catch {
+                throw Failure(message: "Full-duplex voice processing couldn't start: \(error.localizedDescription)")
+            }
+        }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw Failure(message: "The microphone isn't giving any sound. Check the input in System Settings ▸ Sound.")
@@ -811,17 +1163,19 @@ final class DictationAudio: @unchecked Sendable {
         let wantsPCM = lock.withLock { onPCM != nil }
         if wantsPCM {
             guard let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
-                                                channels: 1, interleaved: false),
-                  let converter = AVAudioConverter(from: format, to: pcmFormat) else {
+                                                channels: 1, interleaved: false) else {
                 throw Failure(message: "This microphone's format can't be converted for tinyASR.")
             }
-            lock.withLock {
-                self.pcmFormat = pcmFormat
-                self.converter = converter
-            }
+            lock.withLock { self.pcmFormat = pcmFormat }
         }
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             self?.take(buffer)
+        }
+        var player: AVAudioPlayerNode?
+        if lock.withLock({ conversationPlayback }) {
+            let node = AVAudioPlayerNode()
+            engine.attach(node)
+            player = node
         }
         engine.prepare()
         do {
@@ -830,27 +1184,40 @@ final class DictationAudio: @unchecked Sendable {
             input.removeTap(onBus: 0)
             throw Failure(message: "The microphone couldn't start: \(error.localizedDescription)")
         }
-        lock.withLock { self.engine = engine }
+        lock.withLock {
+            self.engine = engine
+            self.player = player
+        }
     }
 
     private func stopEngine() {
-        let engine = lock.withLock { () -> AVAudioEngine? in
-            defer { self.engine = nil }
-            return self.engine
+        let (engine, player, completion) = lock.withLock { () -> (AVAudioEngine?, AVAudioPlayerNode?, (@Sendable () -> Void)?) in
+            defer {
+                self.engine = nil
+                self.player = nil
+                self.playbackID = nil
+                self.playbackCompletion = nil
+                self.pcmPending = 0
+                self.pcmFinal = false
+            }
+            return (self.engine, self.player, self.playbackCompletion)
         }
+        player?.stop()
+        completion?()
         guard let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        if let player { engine.detach(player) }
     }
 
     /// One buffer from the tap (the audio thread): into the request, and a level for the meter now and then.
     private func take(_ buffer: AVAudioPCMBuffer) {
-        let (request, onLevel, onPCM, converter, pcmFormat) = lock.withLock {
-            (self.request, self.onLevel, self.onPCM, self.converter, self.pcmFormat)
+        let (request, onLevel, onPCM, pcmFormat) = lock.withLock {
+            (self.request, self.onLevel, self.onPCM, self.pcmFormat)
         }
         request?.append(buffer)
-        if let onPCM, let converter, let pcmFormat, buffer.frameLength > 0,
-           let data = Self.convert(buffer, using: converter, to: pcmFormat), !data.isEmpty {
+        if let onPCM, let pcmFormat, buffer.frameLength > 0,
+           let data = Self.convert(buffer, to: pcmFormat), !data.isEmpty {
             onPCM(data)
         }
         guard let onLevel, let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
@@ -866,25 +1233,37 @@ final class DictationAudio: @unchecked Sendable {
     }
 
     /// Microphone float samples → 16 kHz mono float32 little-endian PCM. The output is capped below tinyASR's
-    /// 30-second message limit; ordinary taps are about 20–100 ms.
-    static func convert(_ input: AVAudioPCMBuffer, using converter: AVAudioConverter,
-                        to format: AVAudioFormat) -> Data? {
-        let ratio = format.sampleRate / input.format.sampleRate
-        let capacity = min(16_000 * 30, AVAudioFrameCount(ceil(Double(input.frameLength) * ratio)) + 1_024)
-        guard capacity > 0, let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
-        var supplied = false
-        var conversionError: NSError?
-        let status = converter.convert(to: output, error: &conversionError) { _, status in
-            if supplied {
-                status.pointee = .endOfStream
-                return nil
+    /// 30-second message limit; ordinary taps are about 20–100 ms. Downmix and linearly resample directly: AVAudioConverter
+    /// is stateful and could emit only the first packet, then silence, when fed independent real-time tap buffers.
+    static func convert(_ input: AVAudioPCMBuffer, to format: AVAudioFormat) -> Data? {
+        let inputRate = input.format.sampleRate, outputRate = format.sampleRate
+        let frames = Int(input.frameLength), channels = Int(input.format.channelCount)
+        guard inputRate > 0, outputRate > 0, frames > 0, channels > 0,
+              let channelData = input.floatChannelData else { return nil }
+        let count = min(16_000 * 30, Int(ceil(Double(frames) * outputRate / inputRate)))
+        guard count > 0 else { return nil }
+        let interleaved = input.format.isInterleaved
+        let ratio = inputRate / outputRate
+        var output = [Float](repeating: 0, count: count)
+        for index in 0..<count {
+            let position = Double(index) * ratio
+            let left = min(Int(position), frames - 1)
+            let right = min(left + 1, frames - 1)
+            let fraction = Float(position - Double(left))
+            var value: Float = 0
+            for channel in 0..<channels {
+                if interleaved {
+                    let samples = channelData[0]
+                    let a = samples[left * channels + channel]
+                    let b = samples[right * channels + channel]
+                    value += a + (b - a) * fraction
+                } else {
+                    let samples = channelData[channel]
+                    value += samples[left] + (samples[right] - samples[left]) * fraction
+                }
             }
-            supplied = true
-            status.pointee = .haveData
-            return input
+            output[index] = value / Float(channels)
         }
-        guard conversionError == nil, status != .error, output.frameLength > 0,
-              let samples = output.floatChannelData?[0] else { return nil }
-        return Data(bytes: samples, count: Int(output.frameLength) * MemoryLayout<Float>.size)
+        return output.withUnsafeBytes { Data($0) }
     }
 }

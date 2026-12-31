@@ -94,6 +94,7 @@ cp "$ROOT/assets/logo/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/assets/logo/logo.png"     "$APP/Contents/Resources/Logo.png"
 # Built-in local TTS/ASR: the small helper only; runtimes and models are installed on demand under Application Support.
 cp "$ROOT/Sources/VisionMacApp/LocalVoiceRuntime.py" "$APP/Contents/Resources/LocalVoiceRuntime.py"
+cp "$ROOT/Sources/VisionMacApp/PocketVoiceRuntime.py" "$APP/Contents/Resources/PocketVoiceRuntime.py"
 # Siri and Shortcuts' actions, when the step above made them.
 [ -d "$AI_WORK/Resources/Metadata.appintents" ] && cp -R "$AI_WORK/Resources/Metadata.appintents" "$APP/Contents/Resources/"
 
@@ -107,8 +108,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <!-- The settings file is named after the identifier (AppIdentity.bundleIdentifier). The first launch brings
        over the settings, data folder and Keychain items of the build before the rename (LaunchMigration). -->
   <key>CFBundleIdentifier</key>      <string>com.503cm.vision.mac</string>
-  <key>CFBundleVersion</key>         <string>32</string>
-  <key>CFBundleShortVersionString</key> <string>0.27.0</string>
+  <key>CFBundleVersion</key>         <string>33</string>
+  <key>CFBundleShortVersionString</key> <string>0.28.0</string>
   <key>CFBundlePackageType</key>     <string>APPL</string>
   <key>CFBundleExecutable</key>      <string>Vision</string>
   <key>CFBundleIconFile</key>        <string>AppIcon</string>

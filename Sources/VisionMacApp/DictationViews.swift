@@ -222,9 +222,12 @@ struct VoiceSettingsSection: View {
                     Text(option.label).tag(option.rawValue)
                 }
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
             if engine == SpeechVoiceEngine.elevenLabs.rawValue {
                 ElevenLabsVoiceSettings()
+            } else if engine == SpeechVoiceEngine.pocketTTS.rawValue {
+                PocketVoicePicker()
+                LocalVoiceSetupView(engine: .pocket, language: "en")
             } else if engine == SpeechVoiceEngine.kittenTTS.rawValue {
                 LocalVoicePicker(engine: .kitten)
                 LocalVoiceSetupView(engine: .kitten, language: "en")
@@ -264,6 +267,20 @@ struct VoiceSettingsSection: View {
 }
 
 // MARK: - Built-in local voices
+
+private struct PocketVoicePicker: View {
+    @AppStorage(ReadAloudSettings.pocketVoiceKey) private var voice = PocketVoiceOption.butler.id
+
+    var body: some View {
+        let selected = PocketVoiceOption.option(id: voice) ?? .butler
+        Picker("Streaming voice", selection: $voice) {
+            ForEach(PocketVoiceOption.all) { option in Text(option.label).tag(option.id) }
+        }
+        Text(selected.summary + " " + selected.license + ".")
+            .font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
 
 private struct LocalVoicePicker: View {
     let engine: LocalVoiceEngine

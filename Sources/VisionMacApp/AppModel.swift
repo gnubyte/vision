@@ -277,10 +277,10 @@ final class AppModel {
         // Bedrock routes sign their requests with credentials the AWS CLI exports for their profile.
         AWSAccounts.install()
         transport = AppTransport(config: config)
-        wanda = WandaController(config: config, transport: transport)
+        spark = SparkController(config: config, transport: transport)
+        wanda = WandaController(config: config, transport: transport, spark: spark)
         // A new chat nobody used goes when the user leaves it (see AppTransport+NewChats).
         transport.letsUnusedChatsGo = true
-        spark = SparkController(config: config, transport: transport)
         // Guardian's shared state: prompts on submit, turn durations for the
         // multitenant ETA cache, and the transport back-reference for the
         // sign-in-time ETA blend.
@@ -430,6 +430,10 @@ final class AppModel {
         }
         // New chats an earlier run left behind and nobody used go, in the background.
         transport.removeLeftoverNewChats()
+        wanda.setOpenAction { [weak self] in
+            self?.mode = .wanda
+            AppDelegate.openMainWindow()
+        }
     }
 
     private func refreshFleetRoutes() {

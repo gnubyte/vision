@@ -394,26 +394,33 @@ To remove Vision's sign-in: `aws logout --profile vision-bedrock`.
 Electron app, Node sidecar, second model configuration, or background capture service. Choose **Wanda** in the mode
 picker or press **⌘5**.
 
-1. Configure a tool-capable chat model as usual. A fast local vision model is a good default; Ollama, LM Studio,
-   OpenAI-compatible servers, hosted plans and Bedrock all use the same routes, failover and sensitive-data shield as
-   the other modes. Wanda follows a server that swaps models and uses its reported context window. A Guardian
-   chat-only route can talk but cannot drive this Mac, so Wanda asks for a tool-capable route instead.
+1. Configure one or more tool-capable chat models as usual. On first use Wanda probes only your existing private
+   local/LAN routes, then pins its own best ready route — Qwen4 35B-A3B, including a local Atomic Chat Qwen4, is the
+   strongest preference, and a loopback copy wins over LAN for the same model. It never changes your ordinary chats'
+   routes, switches a model server, installs a model, or falls back to cloud through this recommender. The pinned
+   route follows a later server-side model swap and uses its reported context window; failover stays on private routes.
+   A Guardian chat-only route cannot drive this Mac.
 2. Allow **Screen Recording**, **Accessibility**, and **Microphone** when macOS asks. Apple dictation also needs
-   **Speech Recognition**. For an entirely local voice loop, open **Settings ▸ General ▸ Voice** and set up
-   **KittenTTS** (eight English ONNX voices, no account) or **NeuTTS Mini 1** (multilingual, Apple-silicon native
-   runtime; its account-gated model download needs terms acceptance and a Hugging Face READ token once), plus
-   **tinyASR** for live dictation. Setup puts pinned runtimes and models under Vision's Application Support folder;
-   inference runs offline. NeuTTS telemetry is off and its token is not passed to inference. Apple and System Voice
-   remain available, and failed local speech falls back to the system voice with a notice.
-3. Choose **Start Talking** (or **⇧⌘S** in Wanda). Wanda shows the words as it hears them and submits after a pause —
-   the same 0.8–6-second pause configured under **Settings ▸ General ▸ Voice**. It speaks the closing reply and then
-   listens again. When both KittenTTS and tinyASR are ready, Wanda's gear menu offers **Use Local Voice** in one click.
-   Turn **Speak replies** off for a silent loop. You can always type instead.
+   **Speech Recognition**. For an entirely local voice loop, open **Settings ▸ General ▸ Voice** and set up **Pocket
+   TTS** plus **tinyASR** with **Prepare Local Voice**. Pocket streams low-latency English neural speech and includes
+   Vision's original **Butler** assistant preset (not an imitation of Paul Bettany or Jarvis). **KittenTTS** remains a
+   lightweight fallback; **NeuTTS Mini 1** is optional/multilingual and its account-gated model needs terms acceptance
+   and a Hugging Face READ token once. Setup puts pinned runtimes/models under Application Support; inference is
+   offline and voice cloning is disabled. Existing Kitten + tinyASR selections made by the previous automatic setup
+   upgrade to Pocket once; a later deliberate voice change is respected.
+3. Choose **Start Talking** (or **⇧⌘S** in Wanda). With tinyASR and Pocket/Kitten selected, the microphone stays open
+   while the model works and Wanda speaks. tinyASR's neural end-of-turn support commits an utterance without closing
+   the recognizer, and the next utterance starts with fresh acoustic state. Just start talking to interrupt speech or
+   computer work; Wanda answers in short local streaming-audio chunks. Apple/System voices use a safe half-duplex loop
+   instead. Turn **Speak replies** off for a silent loop, or type instead.
 
-Tap the microphone while Wanda speaks to interrupt it and talk instead. Sending another request while it works stops
-the current turn and replaces it with the new one. **Esc** interrupts the current action or utterance without losing
-hands-free mode; **Stop** (or **⌘.**) stops work, speech and listening. Leaving Wanda stops the microphone and spoken
-reply and cancels pending screen/control work: there is no hidden recording, watching or clicking.
+A floating, nonactivating **Wanda Status** panel stays above other apps and full-screen workspaces. It distinguishes
+listening, speaking, model work, and actual computer control, names the current tool/action, and provides **Open
+Vision**, **Interrupt**, and **Stop Listening** controls as appropriate. **Esc** interrupts the current action and
+clears any queued replacement without losing hands-free mode; **Stop** (or **⌘.**) stops work, speech and listening.
+Leaving Wanda stops the microphone and spoken reply and cancels pending screen/control work: there is no hidden
+recording, watching or clicking. Full-duplex local speech failures stay quiet and keep listening rather than routing
+an uncancelled system voice back into the microphone.
 
 ### Wanda's three control levels
 
@@ -438,8 +445,8 @@ have seen a screenshot.
 ### Voice, model and context limits
 
 - **Speech is not sent to the chat model as audio.** Apple or tinyASR turns it into text, the existing streaming
-  chat provider answers, and System, KittenTTS, NeuTTS or ElevenLabs speech reads the answer. Thus Wanda works with
-  ordinary streaming chat models rather than requiring a separate realtime-audio provider. Cloud routes receive task
+  chat provider answers, and Pocket, KittenTTS, NeuTTS, System or ElevenLabs speech reads the answer. Thus Wanda works
+  with ordinary streaming chat models rather than requiring a separate realtime-audio provider. Cloud routes receive task
   context and screenshots;
   Wanda labels those routes and warns that pictures cannot be scanned for secrets. Text is masked by the same shield
   as other chats.

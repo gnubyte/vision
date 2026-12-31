@@ -22,6 +22,7 @@ final class WandaControllerTests: XCTestCase {
         config.activate(.init(kind: .openAICompat, name: "stub", baseURL: "http://stub.test/v1",
                               model: "stub-model", contextWindow: 8_192))
         config.wandaReadReplies = false
+        config.wandaRoute = config.activeRoute
         transport = AppTransport(config: config,
                                  log: ConversationLog(dir: dir.appendingPathComponent("log", isDirectory: true)),
                                  queueFile: dir.appendingPathComponent("task-queue.json"),
@@ -66,7 +67,8 @@ final class WandaControllerTests: XCTestCase {
         XCTAssertTrue(system.contains("short, spoken-friendly prose"))
         XCTAssertFalse(system.contains("capable coding agent"))
         XCTAssertTrue(wanda.contextUsed > 0)
-        XCTAssertEqual(wanda.contextLimit, 8_192)
+        XCTAssertEqual(wanda.contextLimit, 8_192,
+                       "Wanda route: \(config.wandaRoute ?? "nil"); providers: \(config.providers.map { "\($0.routeID)=\($0.contextWindow ?? -1)" })")
 
         let store = dir.appendingPathComponent("wanda/conversation.json")
         try await waitUntil({ FileManager.default.fileExists(atPath: store.path) }, "the durable transcript was not written")
@@ -138,6 +140,31 @@ final class WandaControllerTests: XCTestCase {
         XCTAssertEqual(config.wandaControlMode, .confirmEachStep)
         wanda.setControlMode(.autoRun)
         XCTAssertEqual(config.wandaControlMode, .autoRun)
+    }
+
+    func testInterruptClearsAQueuedReplacementInsteadOfRestartingWork() async throws {
+        FakeModelServer.reset { _, _ in .slow(30, "This answer must not be needed.") }
+        wanda.submit("first request")
+        try await waitUntil({ self.wanda.running }, "the first request did not start")
+        try await waitUntil({ FakeModelServer.seen.count == 1 }, "the first request did not reach the model")
+        wanda.submit("queued replacement")
+        wanda.interrupt() // Esc and the overlay's Interrupt use this same explicit-stop path.
+        try await finishTurn()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertFalse(wanda.entries.contains { $0.role == .user && $0.text == "queued replacement" })
+        XCTAssertFalse(wanda.running)
+        XCTAssertEqual(FakeModelServer.seen.count, 1, "the queued request ran after the user stopped")
+    }
+
+    func testInterruptCancelsRetryBackoff() async throws {
+        FakeModelServer.reset { _, _ in .http(503, #"{"error":"unavailable"}"#) }
+        wanda.submit("trigger retries")
+        try await waitUntil({ self.wanda.activity?.contains("retry") == true }, "the run did not enter retry backoff")
+        wanda.interrupt()
+        try await finishTurn()
+        XCTAssertFalse(wanda.running)
+        XCTAssertTrue(wanda.entries.contains { $0.role == .notice && $0.text == "Stopped." })
     }
 
     func testStopAllLeavesNoVoiceOrRunState() async throws {

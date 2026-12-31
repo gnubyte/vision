@@ -96,13 +96,19 @@ final class LocalVoiceTests: XCTestCase {
             input.floatChannelData?[0][index] = value
             input.floatChannelData?[1][index] = value
         }
-        let converter = AVAudioConverter(from: sourceFormat, to: targetFormat)!
-        let data = try XCTUnwrap(DictationAudio.convert(input, using: converter, to: targetFormat))
+        let data = try XCTUnwrap(DictationAudio.convert(input, to: targetFormat))
         XCTAssertEqual(data.count % 4, 0)
         XCTAssertEqual(data.count / 4, 1_600, accuracy: 20)
         let samples = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
         XCTAssertTrue(samples.allSatisfy { $0.isFinite && abs($0) <= 0.26 })
         XCTAssertTrue(samples.contains { abs($0) > 0.1 }, "conversion should retain the test tone, not silence")
+
+        // The live tap reuses one converter for thousands of buffers. Ending the first input packet must not starve
+        // every later packet: this used to leave Wanda with only the first 100 ms of the user's request.
+        let second = try XCTUnwrap(DictationAudio.convert(input, to: targetFormat))
+        XCTAssertEqual(second.count / 4, 1_600, accuracy: 20)
+        let secondSamples = second.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        XCTAssertTrue(secondSamples.contains { abs($0) > 0.1 }, "the second tap buffer must also retain the tone")
     }
 
     func testCancellingLocalProcessTerminatesItPromptly() async throws {

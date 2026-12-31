@@ -20,6 +20,7 @@ enum SpeechVoiceEngine: String, CaseIterable, Sendable {
     case elevenLabs = "elevenlabs"
     case neuTTS = "neutts"
     case kittenTTS = "kittentts"
+    case pocketTTS = "pockettts"
 
     var label: String {
         switch self {
@@ -27,6 +28,7 @@ enum SpeechVoiceEngine: String, CaseIterable, Sendable {
         case .elevenLabs: "ElevenLabs"
         case .neuTTS: "NeuTTS"
         case .kittenTTS: "KittenTTS"
+        case .pocketTTS: "Pocket TTS"
         }
     }
 
@@ -34,9 +36,11 @@ enum SpeechVoiceEngine: String, CaseIterable, Sendable {
         switch self {
         case .neuTTS: .neutts
         case .kittenTTS: .kitten
-        case .system, .elevenLabs: nil
+        case .system, .elevenLabs, .pocketTTS: nil
         }
     }
+
+    var isLocalNeural: Bool { localEngine != nil || self == .pocketTTS }
 }
 
 enum ReadAloudSettings {
@@ -49,6 +53,7 @@ enum ReadAloudSettings {
     static let neuTTSVoiceKey = "Vision.speech.neutts.voice"
     static let neuTTSLanguageKey = "Vision.speech.neutts.language"
     static let kittenVoiceKey = "Vision.speech.kitten.voice"
+    static let pocketVoiceKey = "Vision.speech.pocket.voice"
     /// The account's voices as last listed (names and ids only, nothing secret), so the picker has them at once.
     static let elevenLabsVoicesKey = "Vision.speech.elevenlabs.voices"
 
@@ -66,8 +71,12 @@ enum ReadAloudSettings {
         case .kitten:
             let chosen = defaults.string(forKey: kittenVoiceKey) ?? "Leo"
             return LocalSpeechVoice.kitten.contains(where: { $0.id == chosen }) ? chosen : "Leo"
-        case .tinyasr: return ""
+        case .pocket, .tinyasr: return ""
         }
+    }
+
+    static func pocketVoice(in defaults: UserDefaults = .standard) -> PocketVoiceOption {
+        PocketVoiceOption.option(id: defaults.string(forKey: pocketVoiceKey) ?? "") ?? .butler
     }
 
     static func neuTTSLanguage(in defaults: UserDefaults = .standard) -> String {
@@ -111,6 +120,9 @@ final class SpeechReader {
 
     /// What is being read (the reply's markdown), nil when quiet.
     private(set) var speaking: String?
+    /// Plain text used by Wanda's residual-echo filter while full-duplex recognition stays active.
+    private(set) var spokenText: String?
+    private(set) var lastSynthesisFirstAudioMilliseconds: Double?
 
     var isSpeaking: Bool { speaking != nil }
 
@@ -133,6 +145,9 @@ final class SpeechReader {
     @ObservationIgnored private var reading: UUID?
     @ObservationIgnored private var player: AVAudioPlayer?
     @ObservationIgnored private let playerDelegate = PlayerDelegate()
+    @ObservationIgnored private var localClient: LocalTTSClient?
+    @ObservationIgnored private var pocketClient: PocketVoiceClient?
+    @ObservationIgnored private var localWork: Task<Void, Never>?
 
     private init() {
         synthesizer.delegate = delegate
@@ -140,11 +155,16 @@ final class SpeechReader {
             guard let self, self.current == utterance else { return }
             self.current = nil
             self.speaking = nil
+            self.spokenText = nil
         }
         playerDelegate.onDone = { [weak self] finished in
             guard let self, let player = self.player, ObjectIdentifier(player) == finished else { return }
             self.player = nil
+            // A full-duplex reply may have several synthesized chunks. Finishing chunk N must not clear chunk N+1.
+            guard self.localWork == nil else { return }
             self.speaking = nil
+            self.spokenText = nil
+            self.reading = nil
         }
     }
 
@@ -152,11 +172,19 @@ final class SpeechReader {
     func speak(_ markdown: String) {
         let text = SpeechText.plain(fromMarkdown: markdown)
         stop()
-        guard !text.isEmpty, !DictationController.shared.isActive else { return }
+        guard !text.isEmpty, !DictationController.shared.blocksSpeech else { return }
+        let engine = ReadAloudSettings.engine
+        if DictationController.shared.isContinuousConversationActive, !engine.isLocalNeural {
+            // A mid-session voice change must not bypass the full-duplex echo path with System/ElevenLabs playback.
+            onNotice?("Wanda needs Pocket, KittenTTS or NeuTTS while continuous listening is on; no speech was played.")
+            return
+        }
         speaking = markdown
-        switch ReadAloudSettings.engine {
+        spokenText = text
+        switch engine {
         case .elevenLabs: speakWithElevenLabs(text)
         case .neuTTS, .kittenTTS: speakWithLocal(text)
+        case .pocketTTS: speakWithPocket(text)
         case .system: speakWithSystemVoice(text)
         }
     }
@@ -165,6 +193,10 @@ final class SpeechReader {
     /// cancellation kills the process group. The resulting WAV plays through the same cancellable player as ElevenLabs.
     private func speakWithLocal(_ text: String) {
         guard let engine = ReadAloudSettings.engine.localEngine else { return }
+        if DictationController.shared.isContinuousConversationActive {
+            speakChunksWithLocal(text, engine: engine)
+            return
+        }
         let id = UUID()
         reading = id
         let root = LocalVoiceCommands.defaultRoot
@@ -197,6 +229,86 @@ final class SpeechReader {
             case .failure(let error):
                 if error is CancellationError { return }
                 self.fallBack(text, because: "\(engine.label): \(error.localizedDescription). Run setup in Settings ▸ General ▸ Voice if needed.")
+            }
+        }
+    }
+
+    /// Full-duplex Wanda: keep one warm helper, synthesize short chunks concurrently, and play each through the
+    /// independent AVAudioPlayer while raw ASR stays open. Playback of chunk N overlaps synthesis of chunk N+1.
+    private func speakChunksWithLocal(_ text: String, engine: LocalVoiceEngine) {
+        let id = UUID()
+        reading = id
+        let root = LocalVoiceCommands.defaultRoot
+        let voice = ReadAloudSettings.localVoice(for: engine)
+        let language = ReadAloudSettings.neuTTSLanguage()
+        let speed = min(2, max(0.5, Double(ReadAloudSettings.rate) / 0.5))
+        if localClient == nil {
+            localClient = LocalTTSClient(command: LocalVoiceCommands.ttsService(root: root, engine: engine, language: language))
+        }
+        guard let client = localClient else { return }
+        let chunks = WandaConversation.speechChunks(text)
+        localWork = Task { @MainActor [weak self] in
+            do {
+                // The helper serializes model inference, while these requests are all queued up front.
+                let work = chunks.map { chunk in
+                    Task { @MainActor in
+                        try await client.synthesize(text: chunk, voice: voice, language: language, speed: speed)
+                    }
+                }
+                for item in work {
+                    try Task.checkCancellation()
+                    let url = try await item.value
+                    let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+                    try? FileManager.default.removeItem(at: url)
+                    guard let self, self.reading == id else { return }
+                    self.play(data, orRead: text, source: engine.label, applyRate: false)
+                }
+                guard let self, self.reading == id else { return }
+                self.localWork = nil
+                self.speaking = nil
+                self.spokenText = nil
+                self.reading = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, self.reading == id else { return }
+                self.localWork = nil
+                self.fallBack(text, because: "\(engine.label): \(error.localizedDescription). Run setup in Settings ▸ General ▸ Voice if needed.")
+            }
+        }
+    }
+
+    private func speakWithPocket(_ text: String) {
+        let id = UUID()
+        reading = id
+        let voice = ReadAloudSettings.pocketVoice()
+        if pocketClient == nil {
+            do { pocketClient = try PocketVoiceClient(voice: voice) }
+            catch {
+                fallBack(text, because: error.localizedDescription)
+                return
+            }
+        }
+        guard let client = pocketClient else { return }
+        // AVAudioPlayer is independent of the microphone engine: starting it cannot throw AVFAudio's uncatchable
+        // disconnected-player-node exception. Raw ASR and the current/recent-speech guards handle full-duplex echo.
+        localWork = Task { @MainActor [weak self] in
+            do {
+                guard let self else { return }
+                let result = try await client.speak(text, voice: voice)
+                defer { try? FileManager.default.removeItem(at: result.output) }
+                try Task.checkCancellation()
+                guard self.reading == id else { return }
+                let data = try Data(contentsOf: result.output, options: [.mappedIfSafe])
+                self.lastSynthesisFirstAudioMilliseconds = result.firstAudioMs
+                self.localWork = nil
+                self.play(data, orRead: text, source: "Pocket TTS", applyRate: false)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, self.reading == id else { return }
+                self.localWork = nil
+                self.fallBack(text, because: "Pocket TTS: \(error.localizedDescription). Run its setup in Voice settings if needed.")
             }
         }
     }
@@ -253,6 +365,17 @@ final class SpeechReader {
 
     /// The ElevenLabs voice didn't work: say why, and read it with the system voice.
     private func fallBack(_ text: String, because reason: String) {
+        if DictationController.shared.isContinuousConversationActive {
+            // System speech cannot be routed through the microphone's shared engine. Stay quiet and keep
+            // listening rather than letting an external player become Wanda's next imagined user request.
+            onNotice?("Wanda couldn't speak the reply: \(reason)")
+            speaking = nil
+            spokenText = nil
+            reading = nil
+            current = nil
+            DictationController.shared.stopConversationPlayback()
+            return
+        }
         onNotice?("Read Aloud used the system voice: \(reason)")
         guard speaking != nil else { return }
         speakWithSystemVoice(text)
@@ -264,12 +387,19 @@ final class SpeechReader {
     }
 
     func stop() {
-        guard speaking != nil || synthesizer.isSpeaking || player != nil || fetching != nil else { return }
+        guard speaking != nil || synthesizer.isSpeaking || player != nil || fetching != nil || localWork != nil else { return }
         speaking = nil
+        spokenText = nil
         current = nil
         reading = nil
         fetching?.cancel()
         fetching = nil
+        localWork?.cancel()
+        localWork = nil
+        localClient?.cancel()
+        localClient = nil
+        pocketClient?.cancel()
+        DictationController.shared.stopConversationPlayback()
         player?.stop()
         player = nil
         synthesizer.stopSpeaking(at: .immediate)

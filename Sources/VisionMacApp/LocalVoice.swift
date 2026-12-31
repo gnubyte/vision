@@ -13,6 +13,7 @@ import VisionHarnessCore
 enum LocalVoiceEngine: String, CaseIterable, Sendable, Identifiable {
     case neutts
     case kitten
+    case pocket
     case tinyasr
 
     var id: String { rawValue }
@@ -20,6 +21,7 @@ enum LocalVoiceEngine: String, CaseIterable, Sendable, Identifiable {
         switch self {
         case .neutts: "NeuTTS Mini 1"
         case .kitten: "KittenTTS Nano"
+        case .pocket: "Pocket TTS"
         case .tinyasr: "tinyASR"
         }
     }
@@ -27,6 +29,7 @@ enum LocalVoiceEngine: String, CaseIterable, Sendable, Identifiable {
         switch self {
         case .neutts: "Local multilingual speech. Setup installs Python and two CPU model files (~80 MB). Hugging Face terms and a read token are required for the initial gated download."
         case .kitten: "Local English ONNX speech with eight voices. Setup installs Python packages and a ~25 MB model; no account or GPU is needed."
+        case .pocket: "Local streaming English neural speech with a roughly 200 ms first-audio target on Apple Silicon. Includes Vision's original Butler preset; setup needs no account or GPU."
         case .tinyasr: "Local streaming dictation with partial and final text. Setup downloads a ~32–38 MiB language model and builds the pinned Rust C library. No Apple Speech permission or network recognition is used."
         }
     }
@@ -72,7 +75,7 @@ struct LocalSpeechVoice: Equatable, Sendable, Identifiable {
         switch engine {
         case .neutts: neuTTS
         case .kitten: kitten
-        case .tinyasr: []
+        case .pocket, .tinyasr: []
         }
     }
 }
@@ -208,6 +211,14 @@ enum LocalVoiceCommands {
                                  environment: offlineEnvironment(root: root))
     }
 
+    static func ttsService(root: URL, engine: LocalVoiceEngine, language: String,
+                           helper: URL? = nil) -> LocalVoiceCommand {
+        LocalVoiceCommand(executable: venvPython(root: root, engine: engine),
+                          arguments: [(helper ?? helperURL()).path, "tts-service", "--root", root.path,
+                                      "--engine", engine.rawValue, "--language", language],
+                          environment: offlineEnvironment(root: root))
+    }
+
     static func asr(root: URL, language: String, helper: URL? = nil) throws -> LocalVoiceCommand {
         try bootstrap("asr", root: root, engine: nil, language: language, helper: helper, offline: true)
     }
@@ -300,6 +311,7 @@ final class LocalVoiceProcess: @unchecked Sendable {
     private let output = Pipe()
     private let errors = Pipe()
     private let lock = NSLock()
+    private let writeLock = NSLock()
     private var started = false
     private var finished: LocalVoiceOutput?
     private var waiters: [CheckedContinuation<LocalVoiceOutput, Never>] = []
@@ -354,8 +366,10 @@ final class LocalVoiceProcess: @unchecked Sendable {
 
     private func received(_ data: Data, error: Bool) {
         let lines: [String] = lock.withLock {
-            var bytes = error ? stderrText : stdoutText
             if error { stderrText.append(data); stderr.append(data) } else { stdoutText.append(data); stdout.append(data) }
+            // Copy after appending. Taking the local buffer first used to parse only the previous chunk, leaving every
+            // ready/checkpoint line stranded in stdoutText while the model and UI appeared to hang.
+            var bytes = error ? stderrText : stdoutText
             var result: [String] = []
             while let newline = bytes.firstIndex(of: 0x0a) {
                 let line = bytes.prefix(upTo: newline)
@@ -414,9 +428,11 @@ final class LocalVoiceProcess: @unchecked Sendable {
     }
 
     func sendLine(_ data: Data) throws {
-        var line = data
-        line.append(0x0a)
-        try input.fileHandleForWriting.write(contentsOf: line)
+        try writeLock.withLock {
+            var line = data
+            line.append(0x0a)
+            try input.fileHandleForWriting.write(contentsOf: line)
+        }
     }
 
     func closeInput() { try? input.fileHandleForWriting.close() }
@@ -455,10 +471,146 @@ final class LocalVoiceProcess: @unchecked Sendable {
     }
 }
 
+// MARK: - Warm local TTS service
+
+struct LocalTTSMessage: Equatable, Sendable {
+    enum Kind: Equatable, Sendable { case ready, audio(id: String, output: String), error(id: String?, message: String), other }
+    let kind: Kind
+
+    static func parse(_ line: String) throws -> LocalTTSMessage {
+        guard let data = line.data(using: .utf8),
+              let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = object["type"] as? String else { throw LocalVoiceError("Local speech returned an invalid message.") }
+        switch type {
+        case "ready": return .init(kind: .ready)
+        case "audio":
+            guard let id = object["id"] as? String, let output = object["output"] as? String else {
+                throw LocalVoiceError("Local speech returned audio without a request id or file.")
+            }
+            return .init(kind: .audio(id: id, output: output))
+        case "error":
+            return .init(kind: .error(id: object["id"] as? String,
+                                      message: object["message"] as? String ?? "Unknown local speech error"))
+        default: return .init(kind: .other)
+        }
+    }
+}
+
+/// One persistent helper per selected voice engine. Requests are short chunks; playback of chunk one overlaps synthesis
+/// of later chunks. Stopping a reading cancels its pending requests and the helper, while a completed reading leaves the
+/// model warm for the next reply.
+@MainActor
+final class LocalTTSClient {
+    private let command: LocalVoiceCommand
+    private var process: LocalVoiceProcess?
+    private var ready = false
+    private var starting: Task<Void, Error>?
+    private var readyContinuation: CheckedContinuation<Void, Error>?
+    private var pending: [String: CheckedContinuation<URL, Error>] = [:]
+
+    init(command: LocalVoiceCommand) { self.command = command }
+
+    func synthesize(id: String = UUID().uuidString, text: String, voice: String, language: String,
+                    speed: Double) async throws -> URL {
+        if let problem = LocalVoiceCommands.validateTTS(engine: .kitten, text: text, voice: voice, speed: speed) {
+            throw LocalVoiceError(problem)
+        }
+        try await startIfNeeded()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                pending[id] = continuation
+                do {
+                    try process?.send(["op": "synthesize", "id": id, "text": text,
+                                       "voice": voice, "language": language, "speed": speed])
+                } catch {
+                    pending.removeValue(forKey: id)
+                    continuation.resume(throwing: error)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelRequest(id) }
+        }
+    }
+
+    private func startIfNeeded() async throws {
+        if ready, process != nil { return }
+        if let starting { return try await starting.value }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { throw CancellationError() }
+            let process = LocalVoiceProcess(command: self.command)
+            self.process = process
+            try process.start(onLine: { [weak self] line in
+                Task { @MainActor in self?.received(line) }
+            })
+            Task { @MainActor [weak self] in
+                let output = await process.wait()
+                guard let self, self.process === process else { return }
+                let detail = output.standardError.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.fail(LocalVoiceError(detail.isEmpty ? "Local speech stopped (status \(output.status))." : detail))
+            }
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                self.readyContinuation = continuation
+            }
+        }
+        starting = task
+        do {
+            try await task.value
+            starting = nil
+        } catch {
+            starting = nil
+            throw error
+        }
+    }
+
+    private func received(_ line: String) {
+        do {
+            switch try LocalTTSMessage.parse(line).kind {
+            case .ready:
+                ready = true
+                readyContinuation?.resume()
+                readyContinuation = nil
+            case .audio(let id, let output):
+                pending.removeValue(forKey: id)?.resume(returning: URL(fileURLWithPath: output))
+            case .error(let id, let message):
+                if let id, let waiter = pending.removeValue(forKey: id) { waiter.resume(throwing: LocalVoiceError(message)) }
+                else if id == nil { fail(LocalVoiceError(message)) }
+            case .other: break
+            }
+        } catch { fail(error) }
+    }
+
+    private func cancelRequest(_ id: String) {
+        pending.removeValue(forKey: id)?.resume(throwing: CancellationError())
+    }
+
+    func cancel() {
+        readyContinuation?.resume(throwing: CancellationError())
+        readyContinuation = nil
+        let waiters = pending
+        pending.removeAll()
+        for (_, waiter) in waiters { waiter.resume(throwing: CancellationError()) }
+        process?.cancel()
+        process = nil
+        ready = false
+        starting?.cancel()
+        starting = nil
+    }
+
+    private func fail(_ error: Error) {
+        readyContinuation?.resume(throwing: error)
+        readyContinuation = nil
+        let waiters = pending
+        pending.removeAll()
+        for (_, waiter) in waiters { waiter.resume(throwing: error) }
+        process = nil
+        ready = false
+    }
+}
+
 // MARK: - tinyASR live client
 
 struct LocalASRMessage: Equatable, Sendable {
-    enum Kind: Equatable, Sendable { case ready, text(String, final: Bool), done(String), error(String), other }
+    enum Kind: Equatable, Sendable { case ready, text(String, final: Bool), endOfTurn(String), checkpoint(String), done(String), error(String), other }
     let kind: Kind
 
     static func parse(_ line: String) throws -> LocalASRMessage {
@@ -470,6 +622,12 @@ struct LocalASRMessage: Equatable, Sendable {
         case "text":
             guard let text = object["text"] as? String else { throw LocalVoiceError("tinyASR returned text without a transcript.") }
             return LocalASRMessage(kind: .text(text, final: object["final"] as? Bool ?? false))
+        case "eou":
+            guard let text = object["text"] as? String else { throw LocalVoiceError("tinyASR end-of-turn returned no transcript.") }
+            return LocalASRMessage(kind: .endOfTurn(text))
+        case "checkpoint":
+            guard let text = object["text"] as? String else { throw LocalVoiceError("tinyASR checkpoint returned no transcript.") }
+            return LocalASRMessage(kind: .checkpoint(text))
         case "done":
             guard let text = object["text"] as? String else { throw LocalVoiceError("tinyASR finished without a transcript.") }
             return LocalASRMessage(kind: .done(text))
@@ -489,6 +647,8 @@ final class LocalASRClient: @unchecked Sendable {
     private let process: LocalVoiceProcess
     private let lock = NSLock()
     private let onText: @Sendable (String, Bool) -> Void
+    private let onCheckpoint: @Sendable (String) -> Void
+    private let onEndOfTurn: @Sendable (String) -> Void
     private let onError: @Sendable (String) -> Void
     private var readyContinuation: CheckedContinuation<Void, Error>?
     private var finishContinuation: CheckedContinuation<String, Error>?
@@ -498,9 +658,13 @@ final class LocalASRClient: @unchecked Sendable {
     private var failure: Error?
 
     init(command: LocalVoiceCommand, onText: @escaping @Sendable (String, Bool) -> Void,
+         onCheckpoint: @escaping @Sendable (String) -> Void = { _ in },
+         onEndOfTurn: @escaping @Sendable (String) -> Void = { _ in },
          onError: @escaping @Sendable (String) -> Void = { _ in }) {
         process = LocalVoiceProcess(command: command)
         self.onText = onText
+        self.onCheckpoint = onCheckpoint
+        self.onEndOfTurn = onEndOfTurn
         self.onError = onError
     }
 
@@ -533,6 +697,14 @@ final class LocalASRClient: @unchecked Sendable {
         } catch {
             failed(error)
         }
+    }
+
+    /// Commit the current utterance but keep both the acoustic session and process alive for the next one.
+    func checkpoint() {
+        do {
+            guard lock.withLock({ ready && !done && failure == nil }) else { return }
+            try process.send(["op": "checkpoint"])
+        } catch { failed(error) }
     }
 
     func finish() async throws -> String {
@@ -569,6 +741,10 @@ final class LocalASRClient: @unchecked Sendable {
             case .text(let text, _):
                 lock.withLock { latest = text }
                 onText(text, false)
+            case .endOfTurn(let text): onEndOfTurn(text)
+            case .checkpoint(let text):
+                lock.withLock { latest = "" }
+                onCheckpoint(text)
             case .done(let text):
                 let continuation: CheckedContinuation<String, Error>? = lock.withLock {
                     latest = text
@@ -644,6 +820,13 @@ final class LocalVoiceManager {
         state.checking = true
         states[engine] = state
         do {
+            if engine == .pocket {
+                let output = try await LocalVoiceProcess.run(try PocketVoiceCommands.status(root: root))
+                let status = try PocketVoiceCommands.status(from: output.standardOutput)
+                states[engine] = LocalVoiceUIState(ready: status.ready, checking: false, installing: false,
+                                                   detail: status.detail, log: state.log)
+                return
+            }
             let output = try await LocalVoiceProcess.run(try LocalVoiceCommands.status(root: root, engine: engine, language: language))
             if let status = try Self.status(from: output.standardOutput)[engine.rawValue] {
                 states[engine] = LocalVoiceUIState(ready: status.ready, checking: false, installing: false,
@@ -670,11 +853,15 @@ final class LocalVoiceManager {
                 let token = engine == .neutts ? LocalVoiceSecrets.token(store: self.secrets) : nil
                 let command: LocalVoiceCommand
                 do {
-                    command = try LocalVoiceCommands.setup(root: self.root, engine: engine, language: language, token: token)
+                    command = engine == .pocket
+                        ? try PocketVoiceCommands.setup(root: self.root)
+                        : try LocalVoiceCommands.setup(root: self.root, engine: engine, language: language, token: token)
                 } catch {
                     // No Python and no uv: bootstrap uv with curl/tar, then uv installs Python.
                     try await self.installUV()
-                    command = try LocalVoiceCommands.setup(root: self.root, engine: engine, language: language, token: token)
+                    command = engine == .pocket
+                        ? try PocketVoiceCommands.setup(root: self.root)
+                        : try LocalVoiceCommands.setup(root: self.root, engine: engine, language: language, token: token)
                 }
                 let process = LocalVoiceProcess(command: command)
                 self.setupProcess = process
@@ -716,6 +903,13 @@ final class LocalVoiceManager {
     private func refreshAfterSetup(_ engine: LocalVoiceEngine, language: String) async {
         // setupTask is non-nil, so refresh's normal guard would skip it.
         do {
+            if engine == .pocket {
+                let output = try await LocalVoiceProcess.run(try PocketVoiceCommands.status(root: root))
+                let status = try PocketVoiceCommands.status(from: output.standardOutput)
+                states[engine] = LocalVoiceUIState(ready: status.ready, checking: false, installing: false,
+                                                   detail: status.detail, log: state(for: engine).log)
+                return
+            }
             let output = try await LocalVoiceProcess.run(try LocalVoiceCommands.status(root: root, engine: engine, language: language))
             if let status = try Self.status(from: output.standardOutput)[engine.rawValue] {
                 states[engine] = LocalVoiceUIState(ready: status.ready, checking: false, installing: false,

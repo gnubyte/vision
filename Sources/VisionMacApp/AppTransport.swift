@@ -6222,6 +6222,35 @@ public final class AppTransport {
         return learned
     }
 
+    /// Wanda owns a route independently of any chat. Measure its context against that exact stored route, not whichever
+    /// chat or global primary model happens to be selected.
+    @MainActor
+    public func contextLimit(forRouteID routeID: String?) -> Int {
+        guard let routeID, let provider = config.providers.first(where: { $0.routeID == routeID }) else {
+            return contextLimit(for: Optional<String>.none)
+        }
+        if let override = provider.contextWindow, override > 0 { return override }
+        let learned: Int
+        if let probed = probedContext[provider.routeID] {
+            learned = probed
+        } else {
+            learned = FallbackContextWindow.limit(for: effective(provider).model) ?? FallbackContextWindow.defaultLimit
+        }
+        if let ceiling = overflowCeiling[provider.routeID] { return min(learned, ceiling) }
+        return learned
+    }
+
+    @MainActor
+    public func contextSource(forRouteID routeID: String?) -> String {
+        guard let routeID, let provider = config.providers.first(where: { $0.routeID == routeID }) else {
+            return contextSource()
+        }
+        if let override = provider.contextWindow, override > 0 { return "set manually in Settings" }
+        if probedContext[provider.routeID] != nil { return "detected from the server" }
+        if FallbackContextWindow.limit(for: effective(provider).model) != nil { return "from the built-in model table (server did not report one)" }
+        return "a conservative default (server did not report one — set it in Settings)"
+    }
+
     /// Where the current window figure came from, for `/context` and the gauge tooltip.
     @MainActor
     public func contextSource(for sessionID: String? = nil) -> String {

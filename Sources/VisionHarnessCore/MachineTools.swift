@@ -1,6 +1,9 @@
 import Foundation
 import CoreGraphics
 import ImageIO
+#if canImport(AppKit)
+import AppKit
+#endif
 
 // MARK: - Machine tools (see and steer what's on screen)
 //
@@ -919,17 +922,52 @@ public struct FocusAppTool: ToolExecutor {
         guard let app = Self.string(args, "app"), !app.isEmpty else {
             return .init(output: "Error: app is required.")
         }
-        let quoted = app.replacingOccurrences(of: "\"", with: "\\\"")
-        let result = await runBinary("/usr/bin/osascript", [
-            "-e", "tell application \"System Events\" to set frontmost of process \"\(quoted)\" to true",
-        ], timeout: 10)
-        guard result.status == 0 else {
-            let why = String(decoding: result.err, as: UTF8.self).prefix(160)
-            return .init(output: "Error: '\(app)' is not running or not focusable (\(why)). process_list/inspect_process to check; process_start or `open -a \"\(app)\"` to launch it.")
+        #if canImport(AppKit)
+        // AppleScript asks for a second, separate Automation permission and can leave an invisible System Events
+        // prompt hanging. Activation through NSRunningApplication needs no AppleEvents grant; CGEvent control still
+        // uses the Accessibility grant checked by the input tools themselves.
+        let outcome = await Self.activate(app)
+        if let error = outcome.error {
+            return .init(output: "Error: \(error) process_list/inspect_process to check; process_start or `open -a \"\(app)\"` to launch it.")
         }
+        guard let pid = outcome.pid else { return .init(output: "Error: '\(app)' is not running or not focusable.") }
         try? await Task.sleep(nanoseconds: 300_000_000)
+        guard await Self.isActive(pid) else {
+            return .init(output: "Error: macOS did not bring '\(app)' to the foreground. No input was sent.")
+        }
         return .init(output: "Focused \(app).")
+        #else
+        return .init(output: "Error: focusing applications is available only on macOS.")
+        #endif
     }
+
+    #if canImport(AppKit)
+    @MainActor
+    private static func activate(_ name: String) -> (pid: pid_t?, error: String?) {
+        let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
+        let matches = running.filter { candidate in
+            [candidate.localizedName, candidate.bundleIdentifier].compactMap { $0 }.contains {
+                $0.caseInsensitiveCompare(name) == .orderedSame
+            }
+        }
+        // "Safari" must never mean Safari Technology Preview, and two copies named Vision need a bundle id. A wrong
+        // focus target is worse than a clear refusal because the next click/keystroke would land in the wrong app.
+        guard matches.count <= 1 else {
+            return (nil, "More than one running application is named '\(name)'; use its exact bundle identifier.")
+        }
+        guard let target = matches.first else { return (nil, "'\(name)' is not running or not focusable.") }
+        if target.isHidden { target.unhide() }
+        guard target.activate(options: [.activateAllWindows, .activateIgnoringOtherApps]) else {
+            return (nil, "macOS refused to focus '\(target.localizedName ?? name)'.")
+        }
+        return (target.processIdentifier, nil)
+    }
+
+    @MainActor
+    private static func isActive(_ pid: pid_t) -> Bool {
+        NSRunningApplication(processIdentifier: pid)?.isActive == true
+    }
+    #endif
 }
 
 // MARK: - view_image

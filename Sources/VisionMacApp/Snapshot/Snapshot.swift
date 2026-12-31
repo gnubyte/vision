@@ -32,7 +32,7 @@ import VisionHarnessCore
 @MainActor
 enum Snapshot {
     enum Scene: String, CaseIterable, Sendable {
-        case chat, wanda, code, setup
+        case chat, wanda, wandaControl = "wanda-control", code, setup
         case models = "settings-models"
         /// The same page when only the primary allows subagents: they run on its own provider, with another model.
         case modelsSubagents = "settings-models-subagents"
@@ -89,6 +89,7 @@ enum Snapshot {
 
     /// The model list as it was before a scene changed it (put back after).
     private static var routesBefore: [ProviderProfile]?
+    private static var wandaRouteBefore: String?
 
     /// The small window the `code-narrow` scene uses.
     static let narrowWindowSize = NSSize(width: 980, height: 640)
@@ -296,6 +297,22 @@ enum Snapshot {
             } catch {
                 note("\(scene.rawValue): FAILED — \(error.localizedDescription)")
             }
+            if scene == .wandaControl {
+                if let panel = NSApp.windows.first(where: {
+                    $0 is NSPanel && $0.title == "Wanda Status" && $0.isVisible
+                }) {
+                    do {
+                        let image = try await capture(panel)
+                        let overlayFile = options.output.appendingPathComponent("wanda-overlay.png")
+                        try png(image, points: panel.frame.size).write(to: overlayFile, options: .atomic)
+                        note("wanda-overlay: \(image.width)x\(image.height) at \(panel.frame.origin) → \(overlayFile.path)")
+                    } catch {
+                        note("wanda-overlay: FAILED — \(error.localizedDescription)")
+                    }
+                } else {
+                    note("wanda-overlay: FAILED — the real panel is not visible")
+                }
+            }
             await unstage(scene, model, window: window)
             await pause(0.8)
         }
@@ -328,9 +345,26 @@ enum Snapshot {
             model.config.planPanelOpen = false
             // The all-local voice state in the picture; no microphone or speech is started by snapshot mode.
             UserDefaults.standard.set(DictationEngine.tinyASR.rawValue, forKey: DictationSettings.engineKey)
-            UserDefaults.standard.set(SpeechVoiceEngine.kittenTTS.rawValue, forKey: ReadAloudSettings.engineKey)
+            UserDefaults.standard.set(SpeechVoiceEngine.pocketTTS.rawValue, forKey: ReadAloudSettings.engineKey)
             model.config.wandaReadReplies = true
+            let local = ProviderProfile(kind: .openAICompat, name: "Atomic Qwen4", baseURL: "http://127.0.0.1:3829/v1",
+                                        model: "atomic/qwen4-unsloth-text", isPrivate: true)
+            routesBefore = model.config.providers
+            wandaRouteBefore = model.config.wandaRoute
+            if !model.config.providers.contains(where: { $0.routeID == local.routeID }) {
+                model.config.providers.append(local)
+            }
+            model.config.wandaRoute = local.routeID
             model.mode = .wanda
+        case .wandaControl:
+            model.config.planPanelOpen = false
+            model.mode = .chat
+            showMainChat(chatID, model)
+            // Drive the real nonactivating NSPanel over another workspace. Snapshot mode never starts a microphone,
+            // a model turn, or a click; Wanda's own controller is hidden and cannot overwrite this staged state.
+            WandaOverlayController.shared.setActions(stop: {}, interrupt: {}, open: {})
+            WandaOverlayController.shared.update(.working(toolName: "mouse",
+                                                          action: "Clicking New chat · keeping Stop available"))
         case .code:
             model.config.planPanelOpen = false
             // The picture of every pane at work: the tree and the editor on (code mode opens without them).
@@ -433,7 +467,7 @@ enum Snapshot {
             window.center()
             model.mode = .chat
             UserDefaults.standard.set(DictationEngine.tinyASR.rawValue, forKey: DictationSettings.engineKey)
-            UserDefaults.standard.set(SpeechVoiceEngine.kittenTTS.rawValue, forKey: ReadAloudSettings.engineKey)
+            UserDefaults.standard.set(SpeechVoiceEngine.pocketTTS.rawValue, forKey: ReadAloudSettings.engineKey)
             model.settingsTab = .general
             model.showSettings = true
             await pause(0.8)
@@ -729,7 +763,16 @@ enum Snapshot {
             model.previewThemeID = nil
         case .newChat: break
         case .modeHop: model.mode = .chat
-        case .wanda: model.mode = .chat
+        case .wanda:
+            if let routes = routesBefore { model.config.providers = routes }
+            model.config.wandaRoute = wandaRouteBefore
+            routesBefore = nil
+            wandaRouteBefore = nil
+            model.mode = .chat
+        case .wandaControl:
+            WandaOverlayController.shared.hide()
+            WandaOverlayController.shared.setActions()
+            model.mode = .chat
         case .codeNarrow:
             model.mode = .chat
             window.setContentSize(windowSize)

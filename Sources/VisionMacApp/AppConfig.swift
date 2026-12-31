@@ -72,6 +72,7 @@ public final class AppConfig {
         static let knowledgeFromAccepts = "knowledge.fromAccepts.v1"
         static let wandaControlMode = "wanda.controlMode.v1"
         static let wandaReadReplies = "wanda.readReplies.v1"
+        static let wandaRoute = "wanda.route.v1"
     }
 
     private let defaults: UserDefaults
@@ -160,6 +161,8 @@ public final class AppConfig {
     public var wandaControlMode: WandaControlMode = .autoRun { didSet { save(wandaControlMode.rawValue, Keys.wandaControlMode) } }
     /// Speak the closing reply, then resume listening. Starting voice input always stops playback first.
     public var wandaReadReplies: Bool = true { didSet { save(wandaReadReplies, Keys.wandaReadReplies) } }
+    /// Wanda's own route; nil means recommend a ready private local/LAN model without changing ordinary chats.
+    public var wandaRoute: String? { didSet { save(wandaRoute, Keys.wandaRoute) } }
 
     // Power.
     /// "Keep computer awake": while on, the Mac doesn't idle-sleep at all, whether or not an agent is working (on top
@@ -810,6 +813,7 @@ public final class AppConfig {
         knowledgeFromAccepts = defaults.object(forKey: Keys.knowledgeFromAccepts) as? Bool ?? true
         wandaControlMode = WandaControlMode(rawValue: defaults.string(forKey: Keys.wandaControlMode) ?? "") ?? .autoRun
         wandaReadReplies = defaults.object(forKey: Keys.wandaReadReplies) as? Bool ?? true
+        wandaRoute = defaults.string(forKey: Keys.wandaRoute)
     }
 
     // Each setting writes only its own key when it changes. Rewriting the whole configuration on every set (all

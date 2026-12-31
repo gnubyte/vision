@@ -428,44 +428,84 @@ def setup_tinyasr(root, language):
     log(f"tinyASR is ready for {code}.")
 
 
+class SpeechSynthesizer:
+    """A warm local model. The service keeps this alive across short conversational chunks."""
+    def __init__(self, root, engine):
+        self.root = str(Path(root).expanduser().resolve())
+        self.engine = engine
+        os.environ.update(offline_environment(self.root))
+        import numpy as np
+        import soundfile as sf
+        self.np, self.sf = np, sf
+        if engine == "kitten":
+            models = model_dir(self.root, "kitten")
+            config = json.loads((models / "config.json").read_text())
+            from kittentts.onnx_model import KittenTTS_1_Onnx
+            self.model = KittenTTS_1_Onnx(model_path=str(models / config["model_file"]),
+                                          voices_path=str(models / config["voices"]),
+                                          speed_priors=config.get("speed_priors", {}),
+                                          voice_aliases=config.get("voice_aliases", {}))
+            self.sample_rate = 24_000
+        elif engine == "neutts":
+            from neutts import NeuTTSMini
+            self.model = NeuTTSMini(str(model_dir(self.root, "neutts")), language="en", seed=0,
+                                    neural_engine="off", watermark=False, telemetry=False)
+            self.sample_rate = self.model.sample_rate
+        else:
+            raise ValueError(f"{engine} is not a speech engine.")
+
+    def generate(self, text, voice, language, speed, output):
+        text = str(text).strip()
+        if not text: raise ValueError("There is no text to speak.")
+        if len(text) > 200_000: raise ValueError("Read Aloud text is too long (200,000 character limit).")
+        speed = float(speed)
+        if not 0.5 <= speed <= 2.0: raise ValueError("Speech speed must be between 0.5 and 2.0.")
+        output = Path(output)
+        if output.suffix.lower() != ".wav": raise ValueError("Local speech output must be a .wav file.")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if self.engine == "kitten":
+            audio = self.model.generate(text, voice=voice or "Leo", speed=speed, clean_text=True)
+        else:
+            language = language or "en"
+            chunks = list(self.model.infer_stream(text, speaker=voice or "arthur", language=language,
+                                                  sentences=True))
+            if not chunks: raise RuntimeError("NeuTTS produced no audio.")
+            audio = self.np.concatenate(chunks)
+        if not isinstance(audio, self.np.ndarray) or audio.size == 0 or not self.np.isfinite(audio).all():
+            raise RuntimeError("The local speech engine produced invalid audio.")
+        self.sf.write(str(output), audio, self.sample_rate, subtype="PCM_16")
+        return output, self.sample_rate
+
+
 def synthesize(args):
-    root = str(Path(args.root).expanduser().resolve())
-    os.environ.update(offline_environment(root))
-    text = Path(args.text_file).read_text(encoding="utf-8").strip()
-    if not text: raise ValueError("There is no text to speak.")
-    if len(text) > 200_000: raise ValueError("Read Aloud text is too long (200,000 character limit).")
-    speed = float(args.speed)
-    if not 0.5 <= speed <= 2.0: raise ValueError("Speech speed must be between 0.5 and 2.0.")
-    output = Path(args.output)
-    if output.suffix.lower() != ".wav": raise ValueError("Local speech output must be a .wav file.")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    import numpy as np
-    import soundfile as sf
-    if args.engine == "kitten":
-        models = model_dir(root, "kitten")
-        config = json.loads((models / "config.json").read_text())
-        from kittentts.onnx_model import KittenTTS_1_Onnx
-        model = KittenTTS_1_Onnx(model_path=str(models / config["model_file"]),
-                                 voices_path=str(models / config["voices"]),
-                                 speed_priors=config.get("speed_priors", {}),
-                                 voice_aliases=config.get("voice_aliases", {}))
-        audio = model.generate(text, voice=args.voice or "Leo", speed=speed, clean_text=True)
-        sample_rate = 24_000
-    elif args.engine == "neutts":
-        from neutts import NeuTTSMini
-        tts = NeuTTSMini(str(model_dir(root, "neutts")), language=args.language or "en", seed=0,
-                         neural_engine="off", watermark=False, telemetry=False)
-        chunks = list(tts.infer_stream(text, speaker=args.voice or "arthur", language=args.language or "en",
-                                       sentences=True))
-        if not chunks: raise RuntimeError("NeuTTS produced no audio.")
-        audio = np.concatenate(chunks)
-        sample_rate = tts.sample_rate
-    else:
-        raise ValueError(f"{args.engine} is not a speech engine.")
-    if not isinstance(audio, np.ndarray) or audio.size == 0 or not np.isfinite(audio).all():
-        raise RuntimeError("The local speech engine produced invalid audio.")
-    sf.write(str(output), audio, sample_rate, subtype="PCM_16")
-    emit({"type": "done", "output": str(output), "bytes": output.stat().st_size, "sampleRate": sample_rate})
+    text = Path(args.text_file).read_text(encoding="utf-8")
+    engine = SpeechSynthesizer(args.root, args.engine)
+    output, rate = engine.generate(text, args.voice, args.language, args.speed, args.output)
+    emit({"type": "done", "output": str(output), "bytes": output.stat().st_size, "sampleRate": rate})
+
+
+def tts_service(args):
+    """JSONL requests, one warm model. Text is never put in argv or the service log."""
+    engine = SpeechSynthesizer(args.root, args.engine)
+    requests = Path(args.root).expanduser().resolve() / "requests"
+    requests.mkdir(parents=True, exist_ok=True)
+    emit({"type": "ready", "engine": args.engine})
+    for line in sys.stdin:
+        request_id = ""
+        try:
+            request = json.loads(line)
+            request_id = str(request.get("id", ""))
+            if request.get("op") == "stop": return
+            if request.get("op") != "synthesize": raise ValueError("Expected op 'synthesize' or 'stop'.")
+            if not request_id or len(request_id) > 64 or not all(c.isalnum() or c in "-_" for c in request_id):
+                raise ValueError("A speech request needs a short alphanumeric id.")
+            output = requests / (request_id + ".wav")
+            output, rate = engine.generate(request.get("text", ""), request.get("voice", ""),
+                                           request.get("language", "en"), request.get("speed", 1), output)
+            emit({"type": "audio", "id": request_id, "output": str(output),
+                  "bytes": output.stat().st_size, "sampleRate": rate})
+        except Exception as error:
+            emit({"type": "error", "id": request_id, "message": str(error)})
 
 
 class TinyASR:
@@ -486,10 +526,8 @@ class TinyASR:
         self.lib.tinyasr_session_new.argtypes = [C.c_void_p, C.c_char_p, C.c_void_p, C.c_uint32, C.c_int,
                                                   C.c_char_p, C.c_size_t]
         self.lib.tinyasr_session_new.restype = C.c_void_p
-        self.session = self.lib.tinyasr_session_new(self.model, code.encode(), None, 4, 0, err, len(err))
-        if not self.session:
-            self.lib.tinyasr_free(self.model)
-            raise RuntimeError("tinyASR couldn't start: " + err.value.decode(errors="replace"))
+        self.session = None
+        self.open_session()
         self.lib.tinyasr_session_push.argtypes = [C.c_void_p, C.POINTER(C.c_float), C.c_size_t]
         self.lib.tinyasr_session_push.restype = C.c_char_p
         self.lib.tinyasr_session_finish.argtypes = [C.c_void_p]
@@ -497,6 +535,23 @@ class TinyASR:
         self.lib.tinyasr_session_free.argtypes = [C.c_void_p]
         self.lib.tinyasr_free.argtypes = [C.c_void_p]
         self.committed, self.partial = "", ""
+        self.eou_pending_at = None
+        self.turn_ready = False
+
+    def open_session(self):
+        err = C.create_string_buffer(4096)
+        self.session = self.lib.tinyasr_session_new(self.model, self.code.encode(), None, 4, 0, err, len(err))
+        if not self.session:
+            self.lib.tinyasr_free(self.model)
+            self.model = None
+            raise RuntimeError("tinyASR couldn't start: " + err.value.decode(errors="replace"))
+
+    def reset_session(self):
+        # A transcript-only clear is insufficient: the native session can still commit buffered words from the previous
+        # utterance. Re-create only the lightweight acoustic session; the much larger language model stays loaded.
+        if self.session: self.lib.tinyasr_session_free(self.session)
+        self.session = None
+        self.open_session()
 
     @staticmethod
     def join(left, words):
@@ -518,11 +573,26 @@ class TinyASR:
         events = json.loads(raw.decode()) if raw else []
         for event in events:
             kind = event.get("type")
-            if kind == "commit": self.committed = self.join(self.committed, event.get("words"))
+            if kind == "commit":
+                self.committed = self.join(self.committed, event.get("words"))
+                # The English head proposes an ending at 0.24 s and tinyASR commits it at 0.48 s. Emitting only after
+                # that commit lets Vision checkpoint safely without the native session repeating words next turn.
+                if self.eou_pending_at is not None and time.monotonic() - self.eou_pending_at < 1.0:
+                    self.turn_ready = True
+                    self.eou_pending_at = None
+            elif kind == "eou":
+                if float(event.get("p", 0)) > 0.5: self.eou_pending_at = time.monotonic()
             elif kind == "replace":
                 self.committed, self.partial = self.words(event.get("words")), ""
             elif kind == "partial": self.partial = self.words((event.get("open") or []) + (event.get("tail") or []))
+        if self.eou_pending_at is not None and time.monotonic() - self.eou_pending_at >= 1.0:
+            self.eou_pending_at = None
         return self.committed + ((" " if self.committed and self.partial else "") + self.partial)
+
+    def take_turn_ready(self):
+        ready = self.turn_ready
+        self.turn_ready = False
+        return ready
 
     def push(self, raw):
         if len(raw) % 4: raise ValueError("Audio data must contain little-endian float32 samples.")
@@ -554,12 +624,22 @@ def asr_session(args):
                     if len(raw) > 4 * 16000 * 30: raise ValueError("An audio chunk exceeds 30 seconds.")
                     text = recognizer.push(raw)
                     emit({"type": "text", "text": text, "final": False})
+                    if recognizer.take_turn_ready():
+                        emit({"type": "eou", "text": text, "final": True})
+                elif operation == "checkpoint":
+                    # Commit one utterance without closing the microphone or losing the acoustic session. The next
+                    # partial starts from empty text; Vision keeps the audio engine and model warm throughout.
+                    text = recognizer.committed + ((" " if recognizer.committed and recognizer.partial else "") + recognizer.partial)
+                    recognizer.committed, recognizer.partial = "", ""
+                    recognizer.eou_pending_at, recognizer.turn_ready = None, False
+                    recognizer.reset_session()
+                    emit({"type": "checkpoint", "text": text, "final": True})
                 elif operation == "finish":
                     text = recognizer.finish()
                     emit({"type": "done", "text": text, "final": True})
                     return
                 else:
-                    raise ValueError("Expected op 'push' or 'finish'.")
+                    raise ValueError("Expected op 'push', 'checkpoint' or 'finish'.")
             except Exception as error:
                 emit({"type": "error", "message": str(error)})
                 return
@@ -608,7 +688,7 @@ def transcribe_file(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("status", "setup", "tts", "asr", "transcribe"))
+    parser.add_argument("command", choices=("status", "setup", "tts", "tts-service", "asr", "transcribe"))
     parser.add_argument("--root", required=True)
     parser.add_argument("--engine", choices=("neutts", "kitten", "tinyasr"))
     parser.add_argument("--language", default="en")
@@ -631,6 +711,9 @@ def main():
         elif args.command == "tts":
             if not args.engine or not args.text_file or not args.output: raise ValueError("tts needs --engine, --text-file and --output.")
             synthesize(args)
+        elif args.command == "tts-service":
+            if not args.engine: raise ValueError("tts-service needs --engine.")
+            tts_service(args)
         elif args.command == "asr":
             asr_session(args)
         elif args.command == "transcribe":

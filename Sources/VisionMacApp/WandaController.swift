@@ -50,6 +50,7 @@ final class WandaController {
     private let rootURL: URL
     private let storeURL: URL
     private let persistenceQueue = DispatchQueue(label: "vision.wanda.store", qos: .utility)
+    let localSetup: WandaLocalSetup
 
     private(set) var entries: [WandaEntry] = []
     private(set) var running = false
@@ -69,43 +70,71 @@ final class WandaController {
     @ObservationIgnored private var stopRequested = false
     @ObservationIgnored private var waitingForSpeech = false
     @ObservationIgnored private var currentPrompt = ""
+    @ObservationIgnored private var recentSpoken: (text: String, endedAt: Date)?
     @ObservationIgnored private var currentRoute: ProviderProfile?
     @ObservationIgnored private var listenTask: Task<Void, Never>?
     @ObservationIgnored private let grants = WandaGrants()
     /// The current run's thread-safe transcript snapshot, also readable by stopAll before it invalidates the run.
     @ObservationIgnored private var liveProgress: RunProgress?
+    @ObservationIgnored private var localPreparation: Task<Void, Never>?
+    @ObservationIgnored private var overlayMonitor: Task<Void, Never>?
+    @ObservationIgnored private var currentToolName: String?
+    @ObservationIgnored private var openAction: (() -> Void)?
 
-    init(config: AppConfig, transport: AppTransport, rootURL: URL? = nil, storeURL: URL? = nil) {
+    init(config: AppConfig, transport: AppTransport, spark: SparkController? = nil,
+         rootURL: URL? = nil, storeURL: URL? = nil) {
         self.config = config
         self.transport = transport
+        self.localSetup = WandaLocalSetup(config: config, spark: spark)
         let root = rootURL ?? AppPaths.support.appendingPathComponent("wanda", isDirectory: true)
         self.rootURL = root
         self.storeURL = storeURL ?? root.appendingPathComponent("conversation.json")
         load()
+        DictationController.shared.onContinuousEscape = { [weak self] in self?.interrupt() }
     }
 
     private var storedRoute: ProviderProfile? {
-        config.providers.first { $0.routeID == config.activeRoute }
+        if let id = config.wandaRoute, let route = config.providers.first(where: { $0.routeID == id }) { return route }
+        if let route = localSetup.appliedRecommendation?.route ?? localSetup.currentRecommendation?.route { return route }
+        return config.providers.first { $0.routeID == config.activeRoute }
     }
     var controlMode: WandaControlMode { config.wandaControlMode }
-    var contextLimit: Int { transport.contextLimit(for: Optional<String>.none) }
-    var contextSource: String { transport.contextSource() }
-    var modelName: String { storedRoute.map { _ in transport.routeLabel(for: Optional<String>.none) } ?? "No model configured" }
+    var contextLimit: Int { transport.contextLimit(forRouteID: storedRoute?.routeID) }
+    var contextSource: String { transport.contextSource(forRouteID: storedRoute?.routeID) }
+    var modelName: String {
+        guard let route = storedRoute else { return "No model configured" }
+        return route.displayLabel(resolvedModel: currentRoute?.model ?? route.model).title
+    }
     var routeName: String { storedRoute?.name ?? "No model" }
     var routeIsPrivate: Bool { storedRoute?.isPrivateRoute ?? true }
     var modelSupportsImages: Bool { transport.visionOn(for: storedRoute) }
     var imageLimit: Int { transport.imageLimit(for: storedRoute) }
     var isDictating: Bool { DictationController.shared.isActive }
+    /// Full duplex needs a persistent local recognizer and independent neural playback while raw ASR stays open.
+    /// Apple/System voices retain the safe half-duplex fallback; local full duplex rejects current/recent speech echo in text.
+    var fullDuplex: Bool {
+        DictationSettings.engine == .tinyASR && ReadAloudSettings.engine.isLocalNeural
+    }
     var canClear: Bool { !running && (!messages.isEmpty || !entries.isEmpty) }
 
     private func stopOwnedDictation() {
         if DictationController.shared.isConversationActive { DictationController.shared.stop() }
     }
 
+    private var echoReference: String? {
+        WandaConversation.echoReference(current: SpeechReader.shared.spokenText,
+                                        recent: recentSpoken?.text, endedAt: recentSpoken?.endedAt)
+    }
+
     var statusLine: String {
         if let pendingGate { return "Waiting for approval · \(Theme.toolLabel(pendingGate.name))" }
-        if running { return activity ?? "Working…" }
-        if SpeechReader.shared.isSpeaking { return "Speaking · tap the microphone to interrupt" }
+        if running {
+            let work = activity ?? "Working…"
+            return fullDuplex && DictationController.shared.isContinuousConversationActive ? work + " · listening" : work
+        }
+        if SpeechReader.shared.isSpeaking {
+            return fullDuplex ? "Speaking · just start talking to interrupt" : "Speaking · tap the microphone to interrupt"
+        }
         switch DictationController.shared.phase {
         case .starting: return "Starting the microphone…"
         case .listening: return DictationController.shared.onDevice ? "Listening on this Mac · pause to send" : "Listening with Apple's speech service · pause to send"
@@ -116,6 +145,80 @@ final class WandaController {
         }
     }
 
+    // MARK: - Local setup and the persistent control indicator
+
+    func setOpenAction(_ action: @escaping () -> Void) {
+        openAction = action
+        installOverlayActions()
+    }
+
+    private func installOverlayActions() {
+        WandaOverlayController.shared.setActions(
+            stop: { [weak self] in self?.stopAll() },
+            interrupt: { [weak self] in self?.interrupt() },
+            open: openAction)
+    }
+
+    private func ensureOverlayMonitor() {
+        installOverlayActions()
+        guard overlayMonitor == nil, visible, handsFree || running || SpeechReader.shared.isSpeaking else {
+            updateOverlay()
+            return
+        }
+        overlayMonitor = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled, self.visible,
+                    self.handsFree || self.running || SpeechReader.shared.isSpeaking {
+                self.updateOverlay()
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+            guard let self else { return }
+            self.overlayMonitor = nil
+            self.updateOverlay()
+        }
+    }
+
+    private func updateOverlay() {
+        if running {
+            WandaOverlayController.shared.update(.working(toolName: currentToolName, action: activity))
+        } else if SpeechReader.shared.isSpeaking {
+            WandaOverlayController.shared.update(.speaking(fullDuplex ? "Start talking to interrupt" : "Tap Interrupt to take back control"))
+        } else if visible, handsFree, DictationController.shared.isConversationActive {
+            WandaOverlayController.shared.update(.listening(fullDuplex ? "Listening continuously · just talk" : "Listening · pause to send"))
+        } else {
+            WandaOverlayController.shared.hide()
+        }
+    }
+
+    /// Probe only existing private routes. The recommendation is applied to Wanda, never to the ordinary chat fleet.
+    func prepareLocalAI() {
+        guard localPreparation == nil else { return }
+        localPreparation = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.localSetup.refresh()
+            if self.config.wandaRoute == nil, let choice = await self.localSetup.applyRecommendedModel() {
+                self.config.wandaRoute = choice.routeID
+                self.currentRoute = choice.resolvedRoute
+                self.activity = "Using \(choice.nickname) locally"
+            }
+            self.localPreparation = nil
+        }
+    }
+
+    func useRecommendedLocalModel() async {
+        await localSetup.refresh()
+        guard let choice = await localSetup.applyRecommendedModel() else { return }
+        config.wandaRoute = choice.routeID
+        currentRoute = choice.resolvedRoute
+        activity = "Wanda will use \(choice.nickname)"
+    }
+
+    func prepareLocalVoices() async {
+        let wasListening = DictationController.shared.isConversationActive
+        if wasListening { stopOwnedDictation() }
+        _ = await localSetup.prepareRecommendedVoices()
+        if wasListening, handsFree, visible { scheduleListen(after: 0.1) }
+    }
+
     // MARK: - Visibility and the hands-free loop
 
     func setVisible(_ now: Bool) {
@@ -123,11 +226,16 @@ final class WandaController {
         visible = now
         if now {
             transport.ensureContextProbe()
+            prepareLocalAI()
+            ensureOverlayMonitor()
             if handsFree { scheduleListen() }
         } else {
             // Open Skydive's zero-background-capture rule: a hidden Wanda owns neither microphone nor playback, and
             // its agent is cancelled too so a queued screenshot or click cannot run after the mode disappears.
             listenTask?.cancel()
+            overlayMonitor?.cancel()
+            overlayMonitor = nil
+            WandaOverlayController.shared.hide()
             waitingForSpeech = false
             queuedPrompt = nil
             stopRequested = true
@@ -148,45 +256,94 @@ final class WandaController {
             SpeechReader.shared.stop()
             heard = ""
             activity = "Voice is off"
+            ensureOverlayMonitor()
             return
         }
         handsFree = true
         activity = nil
         if running {
             interrupt()
+            if fullDuplex { listen() }
         } else {
             listen()
         }
+        ensureOverlayMonitor()
     }
 
     /// Start listening now, interrupting a spoken reply. DictationController itself stops SpeechReader before opening
     /// the microphone, which prevents Wanda from recognizing its own voice.
     func listen() {
         listenTask?.cancel()
-        guard visible, handsFree, !running, pendingGate == nil, !DictationController.shared.isActive else { return }
+        guard visible, handsFree, !DictationController.shared.isActive else { return }
+        if !fullDuplex {
+            guard !running, pendingGate == nil, !SpeechReader.shared.isSpeaking else { return }
+        }
         waitingForSpeech = false
-        activity = nil
+        if !running { activity = nil }
         heard = ""
-        DictationController.shared.start(target: .conversation(
-            { [weak self] text, final in
+        let update: @MainActor (String, Bool) -> Void = { [weak self] text, final in
+            self?.heardSpeech(text, final: final)
+        }
+        if fullDuplex {
+            DictationController.shared.start(target: .continuousConversation(update, submit: { [weak self] text in
+                self?.receiveUtterance(text)
+            }))
+        } else {
+            DictationController.shared.start(target: .conversation(update, submit: { [weak self] in
                 guard let self else { return }
-                // A Stop/Hide finishes recognition asynchronously; its late final words must not resurrect the
-                // transcript or leak into the next hands-free session.
-                self.heard = self.handsFree && self.visible ? text : ""
-                if final, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { self.heard = "" }
-            },
-            submit: { [weak self] in
-                guard let self else { return }
-                let text = self.heard.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.heard = ""
-                if !text.isEmpty { self.submit(text) }
+                let text = self.heard
+                self.receiveUtterance(text)
+            }))
+        }
+    }
+
+    private func heardSpeech(_ text: String, final: Bool) {
+        guard handsFree, visible else { return }
+        let spoken = echoReference
+        if SpeechReader.shared.isSpeaking, WandaConversation.isEcho(text, spoken: spoken) {
+            if final { heard = "" }
+            return
+        }
+        heard = text
+        // Open Skydive freezes dispatch on speech onset, not only after the final transcript. Do the same here: a new
+        // two-word partial stops further clicks/model work, then the checkpoint supplies the replacement instruction.
+        if !final, WandaConversation.shouldInterrupt(partial: text, spoken: spoken,
+                                                      busy: running || SpeechReader.shared.isSpeaking) {
+            // The newest speech supersedes both the active run and any older queued replacement. An explicit stop
+            // must never allow that older request to start again during cancellation.
+            queuedPrompt = nil
+            if running {
+                interrupt()
+            } else {
+                SpeechReader.shared.stop()
+                waitingForSpeech = false
+                activity = "Interrupted · listening"
             }
-        ))
+        }
+    }
+
+    private func receiveUtterance(_ raw: String) {
+        // A checkpoint callback may already have been queued when Stop/Hide removed ownership of the microphone.
+        // It is not permission to start a fresh model run afterward.
+        guard handsFree, visible else { return }
+        heard = ""
+        switch WandaConversation.utterance(raw, spoken: echoReference) {
+        case .ignore: return
+        case .stop:
+            recentSpoken = nil
+            interrupt()
+        case .submit(let text):
+            recentSpoken = nil
+            submit(text)
+        }
     }
 
     func scheduleListen(after seconds: TimeInterval = 0.2) {
         listenTask?.cancel()
-        guard visible, handsFree, !running, pendingGate == nil, !SpeechReader.shared.isSpeaking else { return }
+        guard visible, handsFree, !DictationController.shared.isActive else { return }
+        if !fullDuplex {
+            guard !running, pendingGate == nil, !SpeechReader.shared.isSpeaking else { return }
+        }
         listenTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled else { return }
@@ -195,6 +352,7 @@ final class WandaController {
     }
 
     func speechDidStop() {
+        if let recent = recentSpoken { recentSpoken = (recent.text, .now) }
         guard waitingForSpeech || handsFree else { return }
         waitingForSpeech = false
         scheduleListen()
@@ -207,15 +365,15 @@ final class WandaController {
         guard !text.isEmpty else { return }
         SpeechReader.shared.stop()
         waitingForSpeech = false
-        stopOwnedDictation()
+        if !DictationController.shared.isContinuousConversationActive { stopOwnedDictation() }
         if running {
             // Barge-in: stop at the next cancellation point, then run only the newest spoken request.
             queuedPrompt = text
-            interrupt()
+            interrupt(preservingQueuedPrompt: true)
             return
         }
         guard pendingGate == nil else { return }
-        guard config.activeProvider != nil else {
+        guard config.activeProvider != nil || !config.providers.isEmpty else {
             entries.append(.init(role: .error, text: "Choose a model in Settings ▸ AI Models before talking to Wanda."))
             return
         }
@@ -225,6 +383,7 @@ final class WandaController {
         stopRequested = false
         running = true
         activity = "Connecting to \(modelName)…"
+        ensureOverlayMonitor()
         entries.append(.init(role: .user, text: text))
         streamingID = nil
         runTask = Task { @MainActor [weak self] in
@@ -234,8 +393,12 @@ final class WandaController {
 
     /// Stop the current action or spoken reply but leave hands-free mode on. The run's defer resumes listening, or
     /// picks up the utterance that barged in. This is Wanda's single-Esc behavior.
-    func interrupt() {
-        queuedPrompt = queuedPrompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true ? nil : queuedPrompt
+    func interrupt(preservingQueuedPrompt: Bool = false) {
+        if preservingQueuedPrompt {
+            queuedPrompt = queuedPrompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true ? nil : queuedPrompt
+        } else {
+            queuedPrompt = nil
+        }
         stopRequested = true
         waitingForSpeech = false
         SpeechReader.shared.stop()
@@ -266,6 +429,9 @@ final class WandaController {
         streamingID = nil
         heard = ""
         activity = "Stopped · microphone off"
+        currentToolName = nil
+        recentSpoken = nil
+        WandaOverlayController.shared.hide()
         stopOwnedDictation()
         SpeechReader.shared.stop()
         denyPendingGate()
@@ -321,7 +487,15 @@ final class WandaController {
         let progress = RunProgress()
         if generation == self.generation { liveProgress = progress }
         do {
-            guard let profile = await transport.resolveRoute() else { throw LLMError.noModel }
+            if config.wandaRoute == nil {
+                if localSetup.lastRefresh == nil { await localSetup.refresh() }
+                if let choice = await localSetup.applyRecommendedModel() {
+                    config.wandaRoute = choice.routeID
+                    currentRoute = choice.resolvedRoute
+                }
+            }
+            guard let profile = await transport.resolveRoute(sessionID: Optional<String>.none,
+                                                             pinnedRouteID: config.wandaRoute) else { throw LLMError.noModel }
             guard generation == self.generation else { return }
             guard !profile.isGuardianChatOnly else {
                 entries.append(.init(role: .error,
@@ -331,7 +505,7 @@ final class WandaController {
                 return
             }
             currentRoute = profile
-            let window = transport.contextLimit()
+            let window = transport.contextLimit(forRouteID: profile.routeID)
             let sees = transport.visionOn(for: profile)
             let mode = controlMode
             currentPrompt = WandaPrompt.system(mode: mode, modelSupportsImages: sees)
@@ -408,6 +582,8 @@ final class WandaController {
         runTask = nil
         liveProgress = nil
         streamingID = nil
+        currentToolName = nil
+        ensureOverlayMonitor()
         for index in entries.indices where entries[index].running { entries[index].running = false }
 
         if let next = queuedPrompt {
@@ -421,6 +597,7 @@ final class WandaController {
         if handsFree, config.wandaReadReplies, !interrupted,
            !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             waitingForSpeech = true
+            recentSpoken = (reply, .now)
             SpeechReader.shared.speak(reply)
             if SpeechReader.shared.isSpeaking { return }
             waitingForSpeech = false
@@ -440,7 +617,7 @@ final class WandaController {
     }
 
     private func makeClient(_ profile: ProviderProfile) -> any ProviderClient {
-        ProviderClients.make(profile, backups: transport.backupProfiles(), events: ClientEvents(
+        ProviderClients.make(profile, backups: transport.backupProfiles(excluding: profile.routeID).filter { $0.isPrivateRoute }, events: ClientEvents(
             failover: { [weak self] notice in
                 Task { @MainActor [weak self] in
                     self?.activity = notice.text
@@ -518,7 +695,8 @@ final class WandaController {
                       },
                       computerGrants: computerGrants,
                       reroute: { [weak self] in
-                          guard let self, let fresh = await self.transport.resolveRoute(force: true) else { return nil }
+                          guard let self, let fresh = await self.transport.resolveRoute(force: true, sessionID: Optional<String>.none,
+                                                                               pinnedRouteID: self.config.wandaRoute) else { return nil }
                           let client = await self.makeClient(fresh)
                           return (client, fresh.model)
                       })
@@ -585,7 +763,9 @@ final class WandaController {
             if streamingID == nil, !text.isEmpty { entries.append(.init(role: .assistant, text: text)) }
             streamingID = nil
         case .toolStarted(let id, let name, let preview):
-            activity = "\(Theme.toolLabel(name))…"
+            currentToolName = name
+            activity = preview.isEmpty ? "\(Theme.toolLabel(name))…" : preview
+            updateOverlay()
             var entry = WandaEntry(id: id, role: .tool, text: preview.isEmpty ? Theme.toolLabel(name) : preview, name: name)
             entry.running = true
             entries.append(entry)
@@ -595,7 +775,9 @@ final class WandaController {
             entries[index].ok = ok
             entries[index].detail = output
             if !summary.isEmpty { entries[index].text = summary }
+            currentToolName = nil
             activity = nil
+            updateOverlay()
         case .toolImages(let id, let images):
             guard let index = entries.lastIndex(where: { $0.id == id }) else { return }
             entries[index].images = images.map(\.data)

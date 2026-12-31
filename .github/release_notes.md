@@ -18,6 +18,14 @@ The Mac app is ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.28.0 — Wanda talks naturally and works locally
+
+- **Have a real conversation with Wanda.** Choose **Wanda** (⌘5) and **Start Talking**. tinyASR keeps listening while your model works and Wanda speaks, so you can ask follow-ups and interrupt naturally. Audio-activity checkpoints submit your request after you stop talking, while current and recent-speech echo guards stop Wanda answering itself. Esc interrupts the active run and Stop clears anything queued.
+- **Hear answers quickly with local neural voices.** **Settings ▸ General ▸ Voice** adds **Pocket TTS** with the original **Butler** assistant preset (not a Paul Bettany or Jarvis imitation), plus KittenTTS and NeuTTS options. Pocket and tinyASR run locally and offline, with short warm-speech requests and independent, immediately interruptible playback. The previous automatic Kitten/tinyASR selection upgrades to Pocket once it is ready; later voice choices are respected.
+- **Use your best ready local model automatically.** Wanda probes only configured private local/LAN routes and pins its own preferred route, with Qwen4 35B-A3B and local Atomic Chat Qwen routes preferred. Loopback wins over LAN for the same model. This does not change your ordinary chats, install or switch models, or fall back to cloud through the local recommender; failover stays private.
+- **See and stop computer control from any app.** The floating **Wanda Status** panel distinguishes listening, speaking, model work, and actual control, names the current tool/action, and offers **Open Vision**, **Interrupt**, and **Stop Listening**. App activation no longer depends on AppleScript Automation permission, requires an exact app/bundle match, and verifies the target really came to the foreground before input is sent.
+- **Voice and playback reliability is substantially improved.** Fixed lost JSONL readiness messages, microphone conversion that delivered only silence or the first fraction of a second, transcript revisions that prevented submission, disconnected-player crashes, stale speech after interruption, and microphone starts that could survive Stop. Two-turn local Atomic Qwen conversations, real guarded clicks, and the complete 3,192-test suite are verified.
+
 ## What's new in 0.27.0 — Wanda, local voices, and work that keeps going
 
 - **Talk to your Mac in Wanda.** Choose **Wanda** (⌘5), then **Start Talking** or
