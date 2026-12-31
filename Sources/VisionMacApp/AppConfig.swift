@@ -73,6 +73,11 @@ public final class AppConfig {
         static let wandaControlMode = "wanda.controlMode.v1"
         static let wandaReadReplies = "wanda.readReplies.v1"
         static let wandaRoute = "wanda.route.v1"
+        static let wandaWakePhrases = "wanda.wakePhrases.v1"
+        static let wandaWakeRequired = "wanda.wakeRequired.v1"
+        static let wandaSpeakProgress = "wanda.speakProgress.v1"
+        static let wandaHoldToTalk = "wanda.holdToTalk.shortcut.v1"
+        static let wandaMuteShortcut = "wanda.mute.shortcut.v1"
     }
 
     private let defaults: UserDefaults
@@ -156,13 +161,20 @@ public final class AppConfig {
     /// The browser_* tools offered to the agent, through the user's own browser (Ludworks Browser).
     public var browserToolsEnabled: Bool = true { didSet { save(browserToolsEnabled, Keys.browserTools) } }
 
-    // Wanda: conversational computer control. These choices are independent of the ordinary chat permission preset:
-    // Wanda's tool guard always keeps its own confirmation floor, including for terminal and sensitive actions.
+    // Wanda: conversational computer control. Auto-run is full access; Confirm Each Step and Guide Only retain restrictions.
     public var wandaControlMode: WandaControlMode = .autoRun { didSet { save(wandaControlMode.rawValue, Keys.wandaControlMode) } }
-    /// Speak the closing reply, then resume listening. Starting voice input always stops playback first.
+    /// Speak a concise part of the full text reply, then resume listening. Starting voice input stops playback first.
     public var wandaReadReplies: Bool = true { didSet { save(wandaReadReplies, Keys.wandaReadReplies) } }
     /// Wanda's own route; nil means recommend a ready private local/LAN model without changing ordinary chats.
     public var wandaRoute: String? { didSet { save(wandaRoute, Keys.wandaRoute) } }
+    /// Comma/newline-separated phrases recognized at the start of an utterance.
+    public var wandaWakePhrases: String = WandaInput.defaultWakePhrases.joined(separator: ", ") { didSet { save(wandaWakePhrases, Keys.wandaWakePhrases) } }
+    /// If false, ordinary speech is accepted too and a phrase is simply stripped when present.
+    public var wandaWakeRequired: Bool = false { didSet { save(wandaWakeRequired, Keys.wandaWakeRequired) } }
+    /// Occasional short spoken updates while Wanda performs computer work.
+    public var wandaSpeakProgress: Bool = true { didSet { save(wandaSpeakProgress, Keys.wandaSpeakProgress) } }
+    public var wandaHoldToTalk: WandaInput.Shortcut = .defaultHoldToTalk { didSet { saveJSON(wandaHoldToTalk, Keys.wandaHoldToTalk) } }
+    public var wandaMuteShortcut: WandaInput.Shortcut = .defaultMute { didSet { saveJSON(wandaMuteShortcut, Keys.wandaMuteShortcut) } }
 
     // Power.
     /// "Keep computer awake": while on, the Mac doesn't idle-sleep at all, whether or not an agent is working (on top
@@ -814,6 +826,17 @@ public final class AppConfig {
         wandaControlMode = WandaControlMode(rawValue: defaults.string(forKey: Keys.wandaControlMode) ?? "") ?? .autoRun
         wandaReadReplies = defaults.object(forKey: Keys.wandaReadReplies) as? Bool ?? true
         wandaRoute = defaults.string(forKey: Keys.wandaRoute)
+        wandaWakePhrases = defaults.string(forKey: Keys.wandaWakePhrases) ?? WandaInput.defaultWakePhrases.joined(separator: ", ")
+        wandaWakeRequired = defaults.object(forKey: Keys.wandaWakeRequired) as? Bool ?? false
+        wandaSpeakProgress = defaults.object(forKey: Keys.wandaSpeakProgress) as? Bool ?? true
+        if let data = defaults.data(forKey: Keys.wandaHoldToTalk),
+           let shortcut = try? JSONDecoder().decode(WandaInput.Shortcut.self, from: data), shortcut.isValid {
+            wandaHoldToTalk = shortcut
+        }
+        if let data = defaults.data(forKey: Keys.wandaMuteShortcut),
+           let shortcut = try? JSONDecoder().decode(WandaInput.Shortcut.self, from: data), shortcut.isValid {
+            wandaMuteShortcut = shortcut
+        }
     }
 
     // Each setting writes only its own key when it changes. Rewriting the whole configuration on every set (all

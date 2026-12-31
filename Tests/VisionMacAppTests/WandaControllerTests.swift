@@ -79,6 +79,7 @@ final class WandaControllerTests: XCTestCase {
     }
 
     func testShellCommandWaitsForDirectApprovalAndDenialNeverRunsIt() async throws {
+        wanda.setControlMode(.confirmEachStep)
         let marker = dir.appendingPathComponent("must-not-exist")
         FakeModelServer.reset { seen, _ in
             seen.fresh
@@ -99,6 +100,20 @@ final class WandaControllerTests: XCTestCase {
         XCTAssertNil(wanda.pendingGate)
     }
 
+    func testFullAccessAutoRunNeverShowsAnApprovalCard() async throws {
+        let marker = dir.appendingPathComponent("full-access-ran")
+        FakeModelServer.reset { seen, _ in
+            seen.fresh
+                ? .toolCall("run_shell_command", #"{"command":"touch \#(marker.path)"}"#)
+                : .text("Done.")
+        }
+        wanda.submit("Run the command")
+        try await finishTurn()
+        XCTAssertNil(wanda.pendingGate)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertTrue(wanda.entries.contains { $0.role == .assistant && $0.text == "Done." })
+    }
+
     func testSmallWindowAutomaticallyCompactsOlderTurns() async throws {
         var route = try XCTUnwrap(config.activeProvider)
         route.contextWindow = 1_024
@@ -117,6 +132,7 @@ final class WandaControllerTests: XCTestCase {
     }
 
     func testStricterModeCancelsTheActiveRunAndItsPendingApproval() async throws {
+        wanda.setControlMode(.confirmEachStep)
         let marker = dir.appendingPathComponent("mode-change-must-not-exist")
         FakeModelServer.reset { seen, _ in
             seen.fresh

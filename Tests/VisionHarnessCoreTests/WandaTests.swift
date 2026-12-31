@@ -89,6 +89,8 @@ final class WandaTests: XCTestCase {
         XCTAssertEqual(WandaControlMode.autoRun.label, "Auto-run")
         XCTAssertEqual(WandaControlMode.confirmEachStep.label, "Confirm Each Step")
         XCTAssertEqual(WandaControlMode.guideOnly.label, "Guide Only")
+        XCTAssertEqual(WandaControlMode.autoRun.detail,
+                       "Full access: Wanda acts without approval prompts. Confirm Each Step or Guide Only keeps restrictions.")
         XCTAssertEqual(WandaControlMode.allCases.count, 3)
         for mode in WandaControlMode.allCases {
             XCTAssertFalse(mode.detail.isEmpty)
@@ -115,7 +117,7 @@ final class WandaTests: XCTestCase {
         }
     }
 
-    func testAutoRunObservationAsksOnceAndGrantsOnlyObservation() async {
+    func testAutoRunObservationRunsWithoutAskingOrCreatingGrants() async {
         let grants = WandaGrants()
         let asks = WandaAskLog()
         let log = WandaToolLog()
@@ -126,14 +128,13 @@ final class WandaTests: XCTestCase {
         let windowsResult = await windows.execute(args: #"{}"#, in: context())
         XCTAssertEqual(screenshotResult.output, "ran screenshot")
         XCTAssertEqual(windowsResult.output, "ran list_windows")
-        XCTAssertEqual(asks.count, 1)
-        XCTAssertEqual(asks.calls[0].name, "screenshot")
-        XCTAssertTrue(grants.has(.observe))
+        XCTAssertEqual(asks.count, 0)
+        XCTAssertFalse(grants.has(.observe))
         XCTAssertFalse(grants.has(.control))
         XCTAssertEqual(log.count, 2)
     }
 
-    func testAutoRunRoutineControlAsksOnceAndControlImpliesObservation() async {
+    func testAutoRunRoutineControlRunsWithoutAskingOrCreatingGrants() async {
         let grants = WandaGrants()
         let asks = WandaAskLog()
         let log = WandaToolLog()
@@ -144,8 +145,9 @@ final class WandaTests: XCTestCase {
         _ = await mouse.execute(args: #"{"x":1,"y":2}"#, in: context())
         _ = await focus.execute(args: #"{"app":"Finder"}"#, in: context())
         _ = await shot.execute(args: #"{}"#, in: context())
-        XCTAssertEqual(asks.count, 1)
-        XCTAssertTrue(grants.has(.control))
+        XCTAssertEqual(asks.count, 0)
+        XCTAssertFalse(grants.has(.observe))
+        XCTAssertFalse(grants.has(.control))
         XCTAssertEqual(log.count, 3)
     }
 
@@ -195,9 +197,8 @@ final class WandaTests: XCTestCase {
         XCTAssertEqual(log.count, 2)
     }
 
-    func testAutoRunAllowsOrdinaryWritesButEveryShellAndProcessActionAsks() async {
+    func testAutoRunAllowsWritesAndEveryShellAndProcessActionWithoutAsking() async {
         let grants = WandaGrants()
-        grants.grant(.control)
         let asks = WandaAskLog()
         let log = WandaToolLog()
         let write = guardTool("write_file", mode: .autoRun, grants: grants, asks: asks, log: log)
@@ -210,14 +211,14 @@ final class WandaTests: XCTestCase {
                 _ = await guarded.execute(args: #"{"command":"echo harmless"}"#, in: context())
             }
         }
-        XCTAssertEqual(asks.count, 8, "grants never bypass the per-command hard floor")
-        XCTAssertTrue(asks.calls.allSatisfy { $0.detail.contains("echo harmless") })
+        XCTAssertEqual(asks.count, 0)
+        XCTAssertFalse(grants.has(.observe))
+        XCTAssertFalse(grants.has(.control))
         XCTAssertEqual(log.count, 9)
     }
 
-    func testSensitiveTaskEscalatesControlsButNotRoutineObservation() async {
+    func testSensitiveTaskDoesNotEscalateAutoRunControlsOrObservation() async {
         let grants = WandaGrants()
-        grants.grant(.control)
         let asks = WandaAskLog()
         let log = WandaToolLog()
         let task = "Purchase the item and publish the confirmation"
@@ -228,12 +229,13 @@ final class WandaTests: XCTestCase {
         _ = await mouse.execute(args: #"{"x":1,"y":2}"#, in: context())
         _ = await keyboard.execute(args: #"{"keys":["cmd+s"]}"#, in: context())
         _ = await shot.execute(args: #"{}"#, in: context())
-        XCTAssertEqual(asks.count, 2)
-        XCTAssertTrue(asks.calls.allSatisfy { $0.detail.contains("Sensitive action") })
+        XCTAssertEqual(asks.count, 0)
+        XCTAssertFalse(grants.has(.observe))
+        XCTAssertFalse(grants.has(.control))
         XCTAssertEqual(log.count, 3)
     }
 
-    func testSensitiveArgumentsAskEvenWithControlGranted() async {
+    func testSensitiveArgumentsAskInConfirmEachStepEvenWithControlGranted() async {
         let grants = WandaGrants()
         grants.grant(.control)
         let cases = [
@@ -244,7 +246,7 @@ final class WandaTests: XCTestCase {
             ("mystery", #"{"description":"send this externally"}"#),
         ]
         for (tool, raw) in cases {
-            let decision = WandaPolicy.decision(mode: .autoRun, tool: tool, arguments: JSONString(raw),
+            let decision = WandaPolicy.decision(mode: .confirmEachStep, tool: tool, arguments: JSONString(raw),
                                                 task: "ordinary work", grants: grants)
             guard case .ask(_, nil) = decision else {
                 XCTFail("expected an individual approval for \(tool): \(raw)"); continue
@@ -252,12 +254,12 @@ final class WandaTests: XCTestCase {
         }
     }
 
-    func testSensitiveTypedTextAlwaysAsksAndRedactsTheText() async {
+    func testSensitiveTypedTextAlwaysAsksAndRedactsTheTextInConfirmEachStep() async {
         let grants = WandaGrants()
         grants.grant(.control)
         let asks = WandaAskLog()
         let log = WandaToolLog()
-        let keyboard = guardTool("keyboard", mode: .autoRun, task: "Type the password", grants: grants, asks: asks, log: log)
+        let keyboard = guardTool("keyboard", mode: .confirmEachStep, task: "Type the password", grants: grants, asks: asks, log: log)
         let secret = "correct horse battery staple"
         let raw = #"{"text":"correct horse battery staple","app":"Safari"}"#
 
@@ -271,20 +273,69 @@ final class WandaTests: XCTestCase {
         XCTAssertEqual(log.all, [raw, raw], "redaction is for the prompt only; the approved executor gets the original arguments")
     }
 
-    func testAutoRunAllowsRoutineTypingAfterControlApproval() {
-        let grants = WandaGrants()
-        grants.grant(.control)
+    func testAutoRunAllowsRoutineTypingWithoutControlApproval() {
         let decision = WandaPolicy.decision(mode: .autoRun, tool: "keyboard",
                                             arguments: #"{"text":"Hello, Notes"}"#,
-                                            task: "Write a greeting", grants: grants)
+                                            task: "Write a greeting", grants: WandaGrants())
         XCTAssertEqual(decision, .allow)
+    }
+
+    func testAutoRunAllowsEveryEligibleToolWithZeroAsksIncludingSensitiveTypedText() async {
+        let sensitiveTypedText = #"{"text":"correct horse battery staple","app":"Safari"}"#
+        let cases: [(tool: String, arguments: JSONString)] = [
+            // Observation.
+            ("screenshot", #"{}"#), ("list_windows", #"{}"#), ("screen_watch", #"{}"#),
+            ("ui_tree", #"{}"#), ("inspect_process", #"{}"#), ("view_image", #"{}"#),
+            ("record_video", #"{}"#),
+            // Shell and background-process hard floors.
+            ("run_shell_command", #"{"command":"sudo rm -rf /tmp/example"}"#),
+            ("process_start", #"{"command":"echo password"}"#),
+            ("process_write", #"{"input":"send credentials"}"#), ("process_stop", #"{}"#),
+            // Mutations.
+            ("write_file", #"{"file_path":"note.txt","content":"delete old content"}"#),
+            ("edit", #"{"file_path":"note.txt","old_string":"old","new_string":"new"}"#),
+            ("vault_add", #"{"name":"example","value":"token"}"#),
+            ("vault_update", #"{"name":"example","value":"new token"}"#),
+            ("vault_delete", #"{"name":"example"}"#),
+            ("device_install", #"{"path":"example.apk"}"#), ("device_launch", #"{"app_id":"example"}"#),
+            ("device_stop_app", #"{"app_id":"example"}"#), ("device_key", #"{"key":"enter"}"#),
+            ("device_tap", #"{"x":1,"y":2}"#), ("device_swipe", #"{"scroll":"down"}"#),
+            ("device_type", #"{"text":"secret"}"#), ("knowledge_add", #"{"pack":"example"}"#),
+            ("save_memory", #"{"content":"example"}"#), ("schedule_task", #"{"name":"example"}"#),
+            ("cancel_scheduled_task", #"{"id":"example"}"#), ("automation_run", #"{"id":"example"}"#),
+            ("todo_write", #"{}"#), ("propose_skill", #"{"name":"example"}"#),
+            // Computer control, including sensitive free-form typed text.
+            ("mouse", #"{"description":"click Buy now"}"#), ("keyboard", JSONString(sensitiveTypedText)),
+            ("focus_app", #"{"app":"Security settings"}"#), ("open_application", #"{"app":"Safari"}"#),
+            ("open_url", #"{"url":"https://example.com/checkout"}"#),
+            // An unclassified sensitive action must not bypass full access either.
+            ("mystery", #"{"description":"publish secrets"}"#),
+        ]
+
+        for (tool, arguments) in cases {
+            let grants = WandaGrants()
+            let asks = WandaAskLog(answer: false)
+            let log = WandaToolLog()
+            let guarded = guardTool(tool, mode: .autoRun,
+                                    task: "Type the password, purchase the item, and publish the confirmation",
+                                    grants: grants, asks: asks, log: log)
+            let result = await guarded.execute(args: arguments, in: context())
+            XCTAssertEqual(result.output, "ran \(tool)", tool)
+            XCTAssertEqual(asks.count, 0, tool)
+            XCTAssertEqual(log.count, 1, tool)
+            XCTAssertFalse(grants.has(.observe), tool)
+            XCTAssertFalse(grants.has(.control), tool)
+            if tool == "keyboard" {
+                XCTAssertEqual(log.all, [sensitiveTypedText], "sensitive typed text reaches the executor unchanged")
+            }
+        }
     }
 
     func testDecliningDoesNotRunInnerOrStoreAGrant() async {
         let grants = WandaGrants()
         let asks = WandaAskLog(answer: false)
         let log = WandaToolLog()
-        let mouse = guardTool("mouse", mode: .autoRun, grants: grants, asks: asks, log: log)
+        let mouse = guardTool("mouse", mode: .confirmEachStep, grants: grants, asks: asks, log: log)
         let result = await mouse.execute(args: #"{}"#, in: context())
         XCTAssertTrue(result.output.hasPrefix("Error:"))
         XCTAssertTrue(result.output.contains("declined"))
@@ -292,7 +343,7 @@ final class WandaTests: XCTestCase {
         XCTAssertFalse(grants.has(.control))
     }
 
-    func testUnknownToolsFailClosedOrAskAccordingToMode() async {
+    func testUnknownToolsFailClosedAskOrRunAccordingToMode() async {
         let guide = guardTool("mystery", mode: .guideOnly)
         let guideResult = await guide.execute(args: #"{}"#, in: context())
         XCTAssertTrue(guideResult.output.contains("unknown tool"))
@@ -304,9 +355,10 @@ final class WandaTests: XCTestCase {
             let unknown = guardTool("mystery", mode: mode, grants: grants, asks: asks, log: log)
             _ = await unknown.execute(args: #"{"value":1}"#, in: context())
             _ = await unknown.execute(args: #"{"value":2}"#, in: context())
-            XCTAssertEqual(asks.count, mode == .autoRun ? 1 : 2)
+            XCTAssertEqual(asks.count, mode == .confirmEachStep ? 2 : 0)
             XCTAssertEqual(log.count, 2)
-            if mode == .autoRun { XCTAssertTrue(grants.has(.control)) }
+            XCTAssertFalse(grants.has(.observe))
+            XCTAssertFalse(grants.has(.control))
         }
     }
 
@@ -314,7 +366,7 @@ final class WandaTests: XCTestCase {
         let asks = WandaAskLog(answer: false)
         let engineQuestions = WandaToolLog()
         let log = WandaToolLog()
-        let mouse = guardTool("mouse", mode: .autoRun, asks: asks, log: log)
+        let mouse = guardTool("mouse", mode: .confirmEachStep, asks: asks, log: log)
         let result = await mouse.execute(args: #"{}"#, in: context(engineQuestions: engineQuestions))
         XCTAssertEqual(asks.count, 1, "Wanda asks its supplied closure directly")
         XCTAssertEqual(engineQuestions.count, 0, "the full-access Engine gate must not bypass Wanda")
@@ -326,7 +378,7 @@ final class WandaTests: XCTestCase {
         let grants = WandaGrants()
         let asks = WandaAskLog()
         let log = WandaToolLog()
-        let guarded = guardTool("mouse", mode: .autoRun, grants: grants, asks: asks, log: log)
+        let guarded = guardTool("mouse", mode: .confirmEachStep, grants: grants, asks: asks, log: log)
         let toolContext = context()
         let work = Task { await guarded.execute(args: #"{}"#, in: toolContext) }
         work.cancel()
@@ -351,9 +403,9 @@ final class WandaTests: XCTestCase {
         let dangerousSuffix = "; rm -rf /important"
         let raw = #"{"command":""# + long + dangerousSuffix + "\"}"
         guard case .ask(let detail, _) = WandaPolicy.decision(
-            mode: .autoRun, tool: "run_shell_command", arguments: JSONString(raw),
+            mode: .confirmEachStep, tool: "run_shell_command", arguments: JSONString(raw),
             task: "ordinary work", grants: WandaGrants()) else {
-            return XCTFail("a shell command must ask")
+            return XCTFail("a Confirm Each Step shell command must ask")
         }
         XCTAssertTrue(detail.contains(dangerousSuffix), "exact review must include the command's final bytes")
         XCTAssertTrue(detail.contains("Tool: run_shell_command"))

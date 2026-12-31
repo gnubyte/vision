@@ -18,6 +18,15 @@ The Mac app is ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.29.0 — Wanda controls the conversation your way
+
+- **Less noise, fewer cut-off requests.** Neural end-of-turn now requires sustained audio quiet, with conservative fallbacks for noisy microphones and ASR revisions. Tiny noises and uncertain first words are much less likely to submit or interrupt work early.
+- **Auto-run is genuinely full access.** Wanda no longer adds its own approval cards for observation, computer control, sensitive actions, writes, shell commands, processes, or unknown tools. **Confirm Each Step** and **Guide Only** retain their independent restrictions when you want them.
+- **Choose how Wanda hears you.** Configure comma-separated wake phrases—including “hey Wanda” and “Jarvis”—and optionally require one before every request. **Mute Mic** drops audio before Apple Speech or tinyASR without stopping work; stale pre-mute checkpoints cannot submit after unmute. **Hold to Talk** (default **⌥Space**) captures while held and sends on release, with an on-screen equivalent and cancellation on focus loss.
+- **Set your own microphone shortcuts.** Record hold-to-talk and mute bindings in **Settings ▸ General ▸ Voice ▸ Wanda conversation**. The default mute binding is **⌃⌥M**, and existing Vision menu shortcuts are protected from conflicts.
+- **Hear the useful part, not a wall of text.** Wanda keeps the full response in the conversation but speaks a bounded, coherent summary. Optional, rate-limited progress updates announce meaningful checks, builds, screen observations, and completions without reading JSON, commands, or secrets aloud.
+- **Choose a voice that fits.** Pocket TTS offers eight selectable local presets, with **Butler**, the original Jarvis-style assistant voice, as the automatic default—not an imitation of Paul Bettany. Voice and dictation choices remain yours after an explicit change.
+
 ## What's new in 0.28.0 — Wanda talks naturally and works locally
 
 - **Have a real conversation with Wanda.** Choose **Wanda** (⌘5) and **Start Talking**. tinyASR keeps listening while your model works and Wanda speaks, so you can ask follow-ups and interrupt naturally. Audio-activity checkpoints submit your request after you stop talking, while current and recent-speech echo guards stop Wanda answering itself. Esc interrupts the active run and Stop clears anything queued.

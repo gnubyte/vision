@@ -142,6 +142,10 @@ final class DictationController {
     @ObservationIgnored private var checkpointSerial = 0
     @ObservationIgnored private var checkpointTextOverride: String?
     @ObservationIgnored private var endOfTurnReady = false
+    /// Changes whenever a local recognizer session or mute boundary starts. Callbacks from older epochs are discarded.
+    @ObservationIgnored private var asrEpoch = 0
+    /// Mic mute drops PCM locally while keeping the warm recognizer and conversation alive.
+    @ObservationIgnored private(set) var isMuted = false
     /// Counts starts, so a start that is still asking for permission when it's stopped and started again gives up
     /// rather than running alongside the new one.
     @ObservationIgnored private var attempt = 0
@@ -186,10 +190,53 @@ final class DictationController {
         Task { await begin(target, attempt: attempt) }
     }
 
+    /// Silence microphone capture without unloading tinyASR or ending the conversation. Muted audio never reaches
+    /// the recognizer or any speech service. A muted utterance is discarded rather than submitted after unmute.
+    func setMuted(_ muted: Bool) {
+        guard isMuted != muted else { return }
+        isMuted = muted
+        asrEpoch += 1 // old tinyASR text/checkpoint callbacks must never cross this boundary
+        audio.setMuted(muted)
+        transcript = DictationTranscript()
+        heard = ""
+        target?.show("")
+        endOfTurnReady = false
+        checkpointInFlight = false
+        checkpointTextOverride = nil
+        checkpointSerial += 1
+        level = 0
+        if muted {
+            for task in tasks.values { task.cancel() }
+            tasks = [:]
+            requests = [:]
+        } else {
+            // Do not replay the pre-mute utterance. New speech starts a fresh recognition/checkpoint window.
+            lastAudioActivityAt = .now
+            lastHeardAt = .now
+            if recognizer != nil, phase == .listening { startTask() }
+        }
+    }
+
+    func toggleMuted() { setMuted(!isMuted) }
+
+    /// Release-to-talk sends immediately even if ambient noise kept the automatic quiet gate open.
+    func checkpointNow() {
+        guard phase == .listening, target?.continuous == true, !isMuted,
+              !transcript.isEmpty, !checkpointInFlight else { return }
+        checkpointInFlight = true
+        checkpointSerial += 1
+        let serial = checkpointSerial
+        endOfTurnReady = false
+        let client = localASR
+        localAudioQueue.async { client?.checkpoint() }
+        armCheckpointTimeout(serial: serial)
+    }
+
     /// Stop listening. With `send`, the prompt goes once the last words are in (a composer target only).
     func stop(send: Bool = false) {
         guard phase == .starting || phase == .listening else { return }
         phase = .finishing
+        setMuted(false)
         sendPending = send
         Task { await finish() }
     }
@@ -272,16 +319,18 @@ final class DictationController {
         var local: LocalASRClient?
         if engine == .tinyASR {
             do {
+                asrEpoch += 1
+                let epoch = asrEpoch
                 let language = DictationSettings.localeIdentifier.isEmpty ? DictationSettings.locale.identifier : DictationSettings.localeIdentifier
                 let command = try LocalVoiceCommands.asr(root: LocalVoiceCommands.defaultRoot, language: language)
                 let client = LocalASRClient(command: command, onText: { [weak self] text, final in
-                    Task { @MainActor in self?.receivedLocal(text, final: final) }
+                    Task { @MainActor in self?.receivedLocal(text, final: final, epoch: epoch) }
                 }, onCheckpoint: { [weak self] text in
-                    Task { @MainActor in self?.receivedCheckpoint(text) }
+                    Task { @MainActor in self?.receivedCheckpoint(text, epoch: epoch) }
                 }, onEndOfTurn: { [weak self] _ in
-                    Task { @MainActor in self?.receivedEndOfTurn() }
+                    Task { @MainActor in self?.receivedEndOfTurn(epoch: epoch) }
                 }, onError: { [weak self] message in
-                    Task { @MainActor in self?.localFailed(message) }
+                    Task { @MainActor in self?.localFailed(message, epoch: epoch) }
                 })
                 local = client
                 localASR = client
@@ -299,6 +348,8 @@ final class DictationController {
             var pcmHandler: (@Sendable (Data) -> Void)?
             if let local {
                 let queue = localAudioQueue
+                // DictationAudio drops muted samples at the tap. Keep live PCM on the same FIFO queue as checkpoint
+                // so a release/pause can never overtake the final microphone frames.
                 pcmHandler = { data in queue.async { local.push(data) } }
             }
             try await audio.start(onLevel: { [weak self] level in
@@ -372,6 +423,7 @@ final class DictationController {
         }
         target = nil
         requestedConversation = nil
+        isMuted = false
         let wantsSend = sendPending
         sendPending = false
         if let sink, sink.canSubmit, DictationSettings.voiceSend, let stripped = VoiceCommand.strippingSend(from: text) {
@@ -405,6 +457,7 @@ final class DictationController {
         target?.finish(transcript.text)
         target = nil
         requestedConversation = nil
+        isMuted = false
         level = 0
         startedAt = nil
         sendsByItself = false
@@ -414,8 +467,8 @@ final class DictationController {
 
     // MARK: Recognition tasks
 
-    private func receivedLocal(_ text: String, final: Bool) {
-        guard localASR != nil, phase == .listening || phase == .finishing else { return }
+    private func receivedLocal(_ text: String, final: Bool, epoch: Int) {
+        guard epoch == asrEpoch, !isMuted, localASR != nil, phase == .listening || phase == .finishing else { return }
         let before = transcript.text
         // tinyASR sends the whole session transcript on every update, not a sequence of independent tasks.
         transcript.apply(text, generation: max(1, generation), isFinal: final)
@@ -426,15 +479,16 @@ final class DictationController {
         }
     }
 
-    private func receivedEndOfTurn() {
-        guard phase == .listening, target?.continuous == true, !transcript.isEmpty else { return }
+    private func receivedEndOfTurn(epoch: Int) {
+        guard epoch == asrEpoch, !isMuted, phase == .listening, target?.continuous == true, !transcript.isEmpty else { return }
         endOfTurnReady = true
     }
 
-    private func receivedCheckpoint(_ text: String) {
+    private func receivedCheckpoint(_ text: String, epoch: Int) {
+        guard epoch == asrEpoch else { return }
         checkpointInFlight = false
         endOfTurnReady = false
-        guard phase == .listening, target?.continuous == true else { return }
+        guard !isMuted, phase == .listening, target?.continuous == true else { return }
         let final = (checkpointTextOverride ?? text).trimmingCharacters(in: .whitespacesAndNewlines)
         checkpointTextOverride = nil
         transcript = DictationTranscript()
@@ -446,8 +500,8 @@ final class DictationController {
         target?.submit()
     }
 
-    private func localFailed(_ message: String) {
-        guard phase == .listening else { return }
+    private func localFailed(_ message: String, epoch: Int? = nil) {
+        guard epoch == nil || epoch == asrEpoch, phase == .listening else { return }
         fail("tinyASR stopped: \(message). Your microphone is off; choose Apple dictation or run tinyASR setup again.")
     }
 
@@ -480,7 +534,7 @@ final class DictationController {
     }
 
     private func received(_ text: String?, final: Bool, failure: Int?, failureText: String?, generation number: Int) {
-        guard phase == .listening || phase == .finishing, tasks[number] != nil || text != nil else { return }
+        guard !isMuted, phase == .listening || phase == .finishing, tasks[number] != nil || text != nil else { return }
         if let text {
             let before = transcript.text
             transcript.apply(text, generation: number, isFinal: final)
@@ -516,7 +570,7 @@ final class DictationController {
     // MARK: The meter, the clock, pauses
 
     private func meter(_ value: Float) {
-        guard phase == .listening else { return }
+        guard phase == .listening, !isMuted else { return }
         // Rise quickly, fall gently, so the meter reads as a voice rather than flicker.
         let target = Double(value)
         if self.target?.continuous == true, target > 0.08 { lastAudioActivityAt = .now }
@@ -594,7 +648,7 @@ final class DictationController {
     }
 
     private func tick() {
-        guard phase == .listening else { return }
+        guard phase == .listening, !isMuted else { return }
         let quiet = Date().timeIntervalSince(lastHeardAt)
         let audioQuiet = Date().timeIntervalSince(lastAudioActivityAt)
         let canSubmit = target?.canSubmit ?? false
@@ -623,11 +677,7 @@ final class DictationController {
                 // Preserve audio order and keep a blocked pipe write off the main actor: every earlier PCM push is
                 // already on this serial queue, so the native session cannot reset before those samples arrive.
                 localAudioQueue.async { client?.checkpoint() }
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                    guard let self, self.checkpointInFlight, self.checkpointSerial == serial else { return }
-                    self.localFailed("the utterance checkpoint took too long")
-                }
+                self.armCheckpointTimeout(serial: serial)
             }
             return
         }
@@ -652,6 +702,14 @@ final class DictationController {
         if !onDevice {
             let age = Date().timeIntervalSince(generationStartedAt)
             if age > 57 || (age > 50 && quiet > 0.6) { startTask() }
+        }
+    }
+
+    private func armCheckpointTimeout(serial: Int) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, self.checkpointInFlight, self.checkpointSerial == serial else { return }
+            self.localFailed("the utterance checkpoint took too long")
         }
     }
 
@@ -912,12 +970,18 @@ final class DictationAudio: @unchecked Sendable {
     private var pcmFormat: AVAudioFormat?
     private var voiceProcessing = false
     private var conversationPlayback = false
+    private var muted = false
     private var player: AVAudioPlayerNode?
     private var playbackID: UUID?
     private var playbackCompletion: (@Sendable () -> Void)?
     private var pcmPending = 0
     private var pcmFinal = false
     private var lastLevel: CFAbsoluteTime = 0
+
+    /// Mute at the tap boundary: neither Apple Speech nor tinyASR receives any samples while muted.
+    func setMuted(_ muted: Bool) {
+        lock.withLock { self.muted = muted }
+    }
 
     /// From now on, buffers go to `request`.
     func feed(_ request: SFSpeechAudioBufferRecognitionRequest) {
@@ -940,6 +1004,7 @@ final class DictationAudio: @unchecked Sendable {
         lock.withLock {
             self.onLevel = onLevel
             self.onPCM = onPCM
+            self.muted = false // a new dictation session always begins unmuted
             self.voiceProcessing = voiceProcessing
             self.conversationPlayback = conversationPlayback
         }
@@ -1212,9 +1277,10 @@ final class DictationAudio: @unchecked Sendable {
 
     /// One buffer from the tap (the audio thread): into the request, and a level for the meter now and then.
     private func take(_ buffer: AVAudioPCMBuffer) {
-        let (request, onLevel, onPCM, pcmFormat) = lock.withLock {
-            (self.request, self.onLevel, self.onPCM, self.pcmFormat)
+        let (request, onLevel, onPCM, pcmFormat, muted) = lock.withLock {
+            (self.request, self.onLevel, self.onPCM, self.pcmFormat, self.muted)
         }
+        guard !muted else { return }
         request?.append(buffer)
         if let onPCM, let pcmFormat, buffer.frameLength > 0,
            let data = Self.convert(buffer, to: pcmFormat), !data.isEmpty {

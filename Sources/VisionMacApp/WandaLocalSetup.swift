@@ -312,6 +312,7 @@ private final class WandaRouteProbeCompletion: @unchecked Sendable {
 final class WandaLocalSetup {
     static let automaticDictationKey = "Vision.wanda.automatic.dictation.engine"
     static let automaticSpeechKey = "Vision.wanda.automatic.speech.engine"
+    static let automaticPocketVoiceKey = "Vision.wanda.automatic.pocket.voice"
 
     @ObservationIgnored private let config: AppConfig
     @ObservationIgnored private let spark: SparkController?
@@ -634,6 +635,13 @@ final class WandaLocalSetup {
         case .automatic:
             defaults.set(target(engine), forKey: preferenceKey(engine))
             defaults.set(target(engine), forKey: automaticKey(engine))
+            if engine == .pocket {
+                let chosen = defaults.string(forKey: ReadAloudSettings.pocketVoiceKey)
+                if chosen == nil || defaults.string(forKey: Self.automaticPocketVoiceKey) == chosen {
+                    defaults.set(PocketVoiceOption.default.id, forKey: ReadAloudSettings.pocketVoiceKey)
+                    defaults.set(PocketVoiceOption.default.id, forKey: Self.automaticPocketVoiceKey)
+                }
+            }
         case .explicitTarget:
             break
         case .explicitOther:

@@ -409,10 +409,18 @@ picker or press **⌘5**.
    offline and voice cloning is disabled. Existing Kitten + tinyASR selections made by the previous automatic setup
    upgrade to Pocket once; a later deliberate voice change is respected.
 3. Choose **Start Talking** (or **⇧⌘S** in Wanda). With tinyASR and Pocket/Kitten selected, the microphone stays open
-   while the model works and Wanda speaks. tinyASR's neural end-of-turn support commits an utterance without closing
-   the recognizer, and the next utterance starts with fresh acoustic state. Just start talking to interrupt speech or
-   computer work; Wanda answers in short local streaming-audio chunks. Apple/System voices use a safe half-duplex loop
-   instead. Turn **Speak replies** off for a silent loop, or type instead.
+   while the model works and Wanda speaks. Neural end-of-turn needs sustained audio quiet; fallback checkpoints wait
+   longer so small noises do not cut off a request. Each new utterance starts with fresh acoustic state. Just start
+   talking to interrupt speech or computer work. Wanda keeps the full answer in text but speaks a bounded, coherent
+   summary (up to four sentences), plus occasional budgeted progress updates for significant tools. Apple/System
+   voices use a safe half-duplex loop. Turn **Speak replies** or progress updates off for a quieter loop, or type instead.
+
+**Wake phrases** are configurable in **Settings ▸ General ▸ Voice ▸ Wanda conversation** (defaults include “hey Wanda”
+and “Jarvis”). Require one before every request, or leave phrases optional and simply strip them when recognized.
+**Stop Wanda** always interrupts. **Mute Mic** (default **⌃⌥M**) drops audio before either recognizer without stopping
+Wanda's work or unloading the warm local voice models; unmute starts a fresh utterance. **Hold to Talk** (default
+**⌥Space**) listens while held and checkpoints on release. Both shortcuts can be recorded in Settings, with existing
+menu commands protected from conflicts, and an on-screen hold button provides the same press/release behavior.
 
 A floating, nonactivating **Wanda Status** panel stays above other apps and full-screen workspaces. It distinguishes
 listening, speaking, model work, and actual computer control, names the current tool/action, and provides **Open
@@ -426,16 +434,14 @@ an uncancelled system voice back into the microphone.
 
 | Level | What Wanda may do |
 |---|---|
-| **Auto-run** | After you approve screen observation and routine computer control for the session, carry out ordinary steps. Sensitive actions and every terminal/background-process command still ask individually. |
+| **Auto-run** | Full access: act without approval prompts, including screen observation, computer control, writes and commands. |
 | **Confirm Each Step** | Ask before every observation, control action or change. Read-only file and web lookups do not need a prompt. |
 | **Guide Only** | Look and explain, with observation approved first. Control, writes, shell commands and unknown mutation tools are refused. |
 
-The safety guard is independent of the ordinary chat permission preset — **Full access does not bypass it**. Shell and
-background-process commands always show the exact command for approval. Payments and purchases, deletion,
-publishing/posting/sending, permission or security changes, credentials and card/ID inputs get per-action review, even
-in Auto-run when the current task or tool arguments indicate that kind of work. Sensitive free-form keyboard input is
-hidden from the approval detail. Unknown tools fail closed in Guide Only and require explicit approval elsewhere.
-Screen text is treated as untrusted content, not instructions.
+Auto-run deliberately matches the ordinary harness's **Full access** behavior. Restricted modes keep independent
+confirmation rules: exact command detail for shell/background processes, individual review of sensitive actions, and
+hidden free-form sensitive keyboard text. Unknown tools fail closed in Guide Only and require approval in Confirm Each
+Step. Screen text is treated as untrusted content, not instructions.
 
 Wanda can use the native screenshots, window lists, accessibility trees, mouse, keyboard and app focus tools, plus
 `open_application` and `open_url` for routine launching without a shell. It acts one step at a time and checks the

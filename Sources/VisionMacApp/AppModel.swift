@@ -279,6 +279,7 @@ final class AppModel {
         transport = AppTransport(config: config)
         spark = SparkController(config: config, transport: transport)
         wanda = WandaController(config: config, transport: transport, spark: spark)
+        wanda.configureShortcuts()
         // A new chat nobody used goes when the user leaves it (see AppTransport+NewChats).
         transport.letsUnusedChatsGo = true
         // Guardian's shared state: prompts on submit, turn durations for the

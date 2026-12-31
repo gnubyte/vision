@@ -2,6 +2,98 @@ import SwiftUI
 import AppKit
 import VisionHarnessCore
 
+private struct WandaHoldButton: NSViewRepresentable {
+    let active: Bool
+    let onChange: @MainActor (Bool) -> Void
+
+    func makeNSView(context: Context) -> WandaHoldNSButton {
+        let button = WandaHoldNSButton()
+        button.title = "Hold to Talk"
+        button.bezelStyle = .rounded
+        button.setButtonType(.pushOnPushOff)
+        button.onChange = { pressed in Task { @MainActor in onChange(pressed) } }
+        return button
+    }
+
+    func updateNSView(_ button: WandaHoldNSButton, context: Context) {
+        button.onChange = { pressed in Task { @MainActor in onChange(pressed) } }
+        button.isEmphasized = active
+    }
+}
+
+final class WandaHoldNSButton: NSButton {
+    var onChange: (Bool) -> Void = { _ in }
+    private var tracking = false
+    private var releaseMonitor: Any?
+    private var resignObservers: [NSObjectProtocol] = []
+    var isEmphasized = false {
+        didSet { contentTintColor = isEmphasized ? .systemBlue : nil }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        setButtonType(.momentaryPushIn)
+        target = nil // no default click action competes with the explicit hold lifecycle
+        action = nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard !tracking else { return }
+        tracking = true
+        installReleaseMonitors()
+        highlight(true)
+        onChange(true)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        cancelHold()
+    }
+
+    private func installReleaseMonitors() {
+        guard releaseMonitor == nil else { return }
+        releaseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in
+            Task { @MainActor in self?.cancelHold() }
+        }
+        if let window {
+            for name in [NSWindow.didResignKeyNotification, NSWindow.didResignMainNotification] {
+                resignObservers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    Task { @MainActor in self?.cancelHold() }
+                })
+            }
+        }
+        resignObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
+                                                                        object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.cancelHold() }
+        })
+    }
+
+    func cancelHold() {
+        if let releaseMonitor { NSEvent.removeMonitor(releaseMonitor) }
+        releaseMonitor = nil
+        for observer in resignObservers { NotificationCenter.default.removeObserver(observer) }
+        resignObservers.removeAll()
+        guard tracking else { return }
+        tracking = false
+        highlight(false)
+        onChange(false)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        // Dragging off the button cancels the hold just as losing keyboard focus does.
+        cancelHold()
+        super.mouseExited(with: event)
+    }
+}
+
 /// Wanda: a compact voice-first surface inspired by Open Skydive's Spotlight interaction, with Vision's native engine
 /// and permission UI underneath. There is no Electron sidecar and no background screen or microphone capture.
 struct WandaView: View {
@@ -11,6 +103,7 @@ struct WandaView: View {
     @State private var localVoice = LocalVoiceManager.shared
     @AppStorage(DictationSettings.engineKey) private var dictationEngine = DictationEngine.apple.rawValue
     @AppStorage(ReadAloudSettings.engineKey) private var speechEngine = SpeechVoiceEngine.system.rawValue
+    @AppStorage(ReadAloudSettings.pocketVoiceKey) private var pocketVoice = PocketVoiceOption.default.id
 
     private var wanda: WandaController { model.wanda }
     private var dictation: DictationController { DictationController.shared }
@@ -90,6 +183,19 @@ struct WandaView: View {
                 Button("AI Models…") { model.settingsTab = .models; model.showSettings = true }
                 Button("Voice & Local Models…") { model.settingsTab = .general; model.showSettings = true }
                 Button("Computer & Voice Permissions…") { model.settingsTab = .computer; model.showSettings = true }
+                Menu("Voice · \((PocketVoiceOption.option(id: pocketVoice) ?? .butler).label)") {
+                    Picker("Pocket voice", selection: $pocketVoice) {
+                        ForEach(PocketVoiceOption.all) { option in
+                            Text(option.id == PocketVoiceOption.default.id ? "\(option.label) · Jarvis-style default" : option.label).tag(option.id)
+                        }
+                    }
+                    Button("Use Pocket TTS + tinyASR") {
+                        speechEngine = SpeechVoiceEngine.pocketTTS.rawValue
+                        dictationEngine = DictationEngine.tinyASR.rawValue
+                    }
+                    Text("Original Butler preset, not a clone of Paul Bettany.")
+                        .font(.caption)
+                }
                 if let recommendation = wanda.localSetup.currentRecommendation {
                     Button("Use Local Qwen · \(recommendation.nickname)") {
                         Task { await wanda.useRecommendedLocalModel() }
@@ -248,6 +354,15 @@ struct WandaView: View {
             Button(wanda.handsFree ? "Stop Listening" : "Start Talking", action: wanda.toggleHandsFree)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
+            WandaHoldButton(active: wanda.holdingToTalk) { pressed in
+                wanda.setHoldToTalk(pressed)
+            }
+            .frame(width: 128, height: 26)
+            .help("Press and hold the microphone, or use \(model.config.wandaHoldToTalk.display). Release to send.")
+            Button(wanda.isMuted ? "Unmute Mic" : "Mute Mic") { wanda.toggleMute() }
+                .keyboardShortcut(.init(model.config.wandaMuteShortcut.key.first ?? "m"),
+                                  modifiers: model.config.wandaMuteShortcut.command ? [.command, .shift] : [])
+                .help("Toggle microphone mute · \(model.config.wandaMuteShortcut.display)")
             Spacer(minLength: 30)
         }
         .frame(maxWidth: .infinity)
@@ -285,6 +400,16 @@ struct WandaView: View {
                 .help(wanda.handsFree ? "Stop hands-free listening" : "Start hands-free listening · pause to send")
                 .accessibilityLabel(wanda.handsFree ? "Stop listening" : "Start listening")
 
+                Button(action: wanda.toggleMute) {
+                    Image(systemName: wanda.isMuted ? "mic.slash.fill" : "speaker.wave.1.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 30, height: 30)
+                        .foregroundStyle(wanda.isMuted ? Theme.errorTint : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help(wanda.isMuted ? "Unmute microphone · \(model.config.wandaMuteShortcut.display)" : "Mute microphone · \(model.config.wandaMuteShortcut.display)")
+                .accessibilityLabel(wanda.isMuted ? "Unmute microphone" : "Mute microphone")
+
                 TextField("Talk to Wanda, or type here…", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(1...4)
@@ -293,6 +418,12 @@ struct WandaView: View {
                     .background(Theme.raised, in: RoundedRectangle(cornerRadius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.hairline))
                     .onSubmit(send)
+
+                WandaHoldButton(active: wanda.holdingToTalk) { pressed in
+                    wanda.setHoldToTalk(pressed)
+                }
+                .frame(width: 104, height: 26)
+                .help("Hold to talk · release to send · \(model.config.wandaHoldToTalk.display)")
 
                 if wanda.running || reader.isSpeaking {
                     Button(action: wanda.stopAll) {
@@ -316,7 +447,7 @@ struct WandaView: View {
                 Label("Esc interrupts", systemImage: "escape")
                 Label("No capture while hidden", systemImage: "eye.slash")
                 Spacer()
-                Text("Wanda can make mistakes. Approvals are the safety floor.")
+                Text(wanda.controlMode == .autoRun ? "Full access · Wanda can make mistakes" : "Wanda can make mistakes · approvals stay on")
             }
             .font(.system(size: 9))
             .foregroundStyle(.tertiary)

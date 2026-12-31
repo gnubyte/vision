@@ -139,6 +139,7 @@ struct DictationMicButton: View {
 // MARK: - Settings ▸ General ▸ Voice
 
 struct VoiceSettingsSection: View {
+    @Environment(AppModel.self) private var model
     @AppStorage(DictationSettings.localeKey) private var locale = ""
     @AppStorage(DictationSettings.preferOnDeviceKey) private var preferOnDevice = true
     @AppStorage(DictationSettings.sendOnSilenceKey) private var sendOnSilence = false
@@ -236,6 +237,44 @@ struct VoiceSettingsSection: View {
                 NeuTTSTokenSettings()
                 LocalVoiceSetupView(engine: .neutts, language: neuLanguage)
             }
+            Section {
+                TextField("Wake phrases", text: Binding(get: { model.config.wandaWakePhrases }, set: { model.wanda.setWakePhrases($0) }), axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1...3)
+                Text("Separate phrases with commas, e.g. “hey wanda, jarvis, computer”. Matching ignores punctuation.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Require a wake phrase before every request", isOn: Binding(get: { model.config.wandaWakeRequired }, set: { model.config.wandaWakeRequired = $0 }))
+                Text("When off, ordinary speech works too; a recognized phrase is removed from the request. “Stop Wanda” always interrupts.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Speak occasional progress updates while Wanda works", isOn: Binding(get: { model.config.wandaSpeakProgress }, set: { model.config.wandaSpeakProgress = $0 }))
+                HStack {
+                    Text("Hold to talk")
+                    Spacer()
+                    WandaShortcutField(value: model.config.wandaHoldToTalk) { shortcut in
+                        guard shortcut != model.config.wandaMuteShortcut, shortcut.isValid else { return }
+                        model.config.wandaHoldToTalk = shortcut
+                        model.wanda.configureShortcuts()
+                    }
+                    .frame(width: 180, height: 25)
+                }
+                Text("Default \(WandaInput.Shortcut.defaultHoldToTalk.display): hold while speaking and release to send. The on-screen Hold to Talk button also works.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Text("Mute microphone")
+                    Spacer()
+                    WandaShortcutField(value: model.config.wandaMuteShortcut) { shortcut in
+                        guard shortcut != model.config.wandaHoldToTalk, shortcut.isValid else { return }
+                        model.config.wandaMuteShortcut = shortcut
+                        model.wanda.configureShortcuts()
+                    }
+                    .frame(width: 180, height: 25)
+                }
+                Text("Mute drops microphone audio without ending the conversation or stopping Wanda’s work. Unmute to keep talking.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: {
+                Text("Wanda conversation")
+            }
+            .id("wanda-conversation-settings")
         } header: {
             Text("Voice")
         } footer: {
@@ -419,6 +458,7 @@ struct VoiceMenuItems: View {
             if model.mode == .wanda { model.wanda.toggleHandsFree() } else { dictation.toggle() }
         }
             .keyboardShortcut("s", modifiers: [.command, .shift])
+        Button("Mute / Unmute Wanda Microphone") { model.wanda.toggleMute() }
         Button("Stop Speaking") { reader.stop() }
             .disabled(!reader.isSpeaking)
     }

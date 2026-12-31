@@ -37,23 +37,50 @@ final class WandaConversationTests: XCTestCase {
                        "Current reply")
     }
 
-    func testAudioSilenceCheckpointsEvenIfTranscriptKeepsRevising() {
-        XCTAssertTrue(WandaConversation.shouldCheckpoint(hasText: true, endOfTurnReady: false,
-                                                         audioQuiet: 1.7, transcriptQuiet: 0.1))
+    func testNeuralEndOfTurnAfterTinyPauseDoesNotSubmit() {
+        XCTAssertFalse(WandaConversation.shouldCheckpoint(hasText: true, endOfTurnReady: true,
+                                                          audioQuiet: 0.4, transcriptQuiet: 0.4))
+        XCTAssertFalse(WandaConversation.shouldCheckpoint(hasText: true, endOfTurnReady: true,
+                                                          audioQuiet: 0.89, transcriptQuiet: 2))
         XCTAssertFalse(WandaConversation.shouldCheckpoint(hasText: true, endOfTurnReady: false,
-                                                          audioQuiet: 0.4, transcriptQuiet: 2))
+                                                          audioQuiet: 0.9, transcriptQuiet: 2))
+    }
+
+    func testNeuralEndOfTurnSubmitsAfterSustainedAudioQuiet() {
+        XCTAssertTrue(WandaConversation.shouldCheckpoint(hasText: true, endOfTurnReady: true,
+                                                         audioQuiet: 0.9, transcriptQuiet: 0.1))
+        XCTAssertTrue(WandaConversation.shouldCheckpoint(hasText: true, endOfTurnReady: true,
+                                                         audioQuiet: 1.2, transcriptQuiet: 0.1))
+    }
+
+    func testAudioAndTranscriptQuietFallbacksSubmitIndependently() {
+        XCTAssertFalse(WandaConversation.shouldCheckpoint(hasText: true, endOfTurnReady: false,
+                                                          audioQuiet: 2.19, transcriptQuiet: 9.99))
         XCTAssertTrue(WandaConversation.shouldCheckpoint(hasText: true, endOfTurnReady: false,
-                                                         audioQuiet: 20, transcriptQuiet: 8.1))
+                                                         audioQuiet: 2.2, transcriptQuiet: 0.1))
+        XCTAssertTrue(WandaConversation.shouldCheckpoint(hasText: true, endOfTurnReady: false,
+                                                         audioQuiet: 0.1, transcriptQuiet: 10))
+    }
+
+    func testNoTextNeverSubmitsEvenWhenEveryQuietGateIsReady() {
         XCTAssertFalse(WandaConversation.shouldCheckpoint(hasText: false, endOfTurnReady: true,
+                                                          audioQuiet: 20, transcriptQuiet: 20))
+        XCTAssertFalse(WandaConversation.shouldCheckpoint(hasText: false, endOfTurnReady: false,
                                                           audioQuiet: 20, transcriptQuiet: 20))
     }
 
     func testPartialSpeechInterruptsBusyWorkOnlyWhenUseful() {
         XCTAssertFalse(WandaConversation.shouldInterrupt(partial: "I", spoken: nil, busy: true))
-        XCTAssertTrue(WandaConversation.shouldInterrupt(partial: "stop", spoken: nil, busy: true))
+        XCTAssertFalse(WandaConversation.shouldInterrupt(partial: "um", spoken: nil, busy: true))
         XCTAssertTrue(WandaConversation.shouldInterrupt(partial: "open Safari", spoken: nil, busy: true))
         XCTAssertFalse(WandaConversation.shouldInterrupt(partial: "open Safari", spoken: nil, busy: false))
         XCTAssertFalse(WandaConversation.shouldInterrupt(partial: "opened Notes", spoken: "I opened Notes for you", busy: true))
+    }
+
+    func testSingleWordStopCommandsAlwaysBypassBargeInWordStability() {
+        for command in ["stop", "pause", "cancel", "wait"] {
+            XCTAssertTrue(WandaConversation.shouldInterrupt(partial: command, spoken: nil, busy: true))
+        }
     }
 
     func testSpeechChunksStartEarlyAndPreserveTheirText() {

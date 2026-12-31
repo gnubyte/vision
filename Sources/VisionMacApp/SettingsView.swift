@@ -346,9 +346,10 @@ private struct GeneralSettings: View {
             }
         }
         .onAppear {
-            guard Snapshot.options?.scenes.contains(.voice) == true else { return }
+            let wanda = Snapshot.options?.scenes.contains(.settingsWanda) == true
+            guard wanda || Snapshot.options?.scenes.contains(.voice) == true else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                proxy.scrollTo("vision-voice-settings", anchor: .bottom)
+                proxy.scrollTo(wanda ? "wanda-conversation-settings" : "vision-voice-settings", anchor: wanda ? .top : .bottom)
             }
         }
         }

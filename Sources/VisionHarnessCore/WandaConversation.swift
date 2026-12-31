@@ -62,11 +62,21 @@ public enum WandaConversation {
         return recent
     }
 
-    /// ASR revisions can continue after the speaker stops. Checkpoint from actual audio quiet, with a bounded fallback,
-    /// rather than letting an endlessly revised partial transcript hold the user's request forever.
+    // A neural end-of-turn prediction can fire on a brief inter-word pause. Treat it as a hint and require 900 ms of
+    // actual audio quiet before committing, rather than letting that prediction or a single noise burst submit early.
+    private static let neuralEndOfTurnAudioQuiet: TimeInterval = 0.9
+    // Without a usable neural prediction, 2.2 s of audio quiet is long enough to commit even while ASR revises text.
+    private static let fallbackAudioQuiet: TimeInterval = 2.2
+    // Conversely, continuous background noise must not hold a request forever: commit after 10 s without text changes.
+    private static let fallbackTranscriptQuiet: TimeInterval = 10
+
+    /// Checkpoint only with text and sustained quiet. Neural EOT still needs `neuralEndOfTurnAudioQuiet`; the audio and
+    /// transcript fallbacks are independent so either ASR revisions or a noisy microphone cannot block submission.
     public static func shouldCheckpoint(hasText: Bool, endOfTurnReady: Bool,
                                         audioQuiet: TimeInterval, transcriptQuiet: TimeInterval) -> Bool {
-        hasText && (endOfTurnReady || audioQuiet > 1.6 || transcriptQuiet > 8)
+        guard hasText else { return false }
+        let neuralEndOfTurn = endOfTurnReady && audioQuiet >= neuralEndOfTurnAudioQuiet
+        return neuralEndOfTurn || audioQuiet >= fallbackAudioQuiet || transcriptQuiet >= fallbackTranscriptQuiet
     }
 
     /// Short chunks let a warm local TTS begin speaking before the rest of the answer has been synthesized. Split at

@@ -50,6 +50,8 @@ enum Snapshot {
         case general = "settings-general"
         /// Settings ▸ General ▸ Voice, with local dictation and speech selected.
         case voice = "settings-voice"
+        /// Wanda's wake phrases, spoken updates and configurable microphone shortcuts.
+        case settingsWanda = "settings-wanda"
         /// Further down in it: how the agent answers, with the turn cap switched on.
         case turnCap = "settings-turn-cap"
         /// Code mode as it opens by default: the conversation alone, the tree, editor and terminal a key away.
@@ -462,7 +464,7 @@ enum Snapshot {
             model.mode = .chat
             model.settingsTab = .general
             model.showSettings = true
-        case .voice:
+        case .voice, .settingsWanda:
             window.setContentSize(NSSize(width: 1440, height: 1_100))
             window.center()
             model.mode = .chat
@@ -750,7 +752,7 @@ enum Snapshot {
     private static func unstage(_ scene: Scene, _ model: AppModel, window: NSWindow) async {
         switch scene {
         case .setup: model.showWizard = false
-        case .models, .general, .voice, .themes: model.showSettings = false
+        case .models, .general, .voice, .settingsWanda, .themes: model.showSettings = false
         case .modelsSubagents, .modelsSingle:
             model.showSettings = false
             if let routes = routesBefore { model.config.providers = routes }

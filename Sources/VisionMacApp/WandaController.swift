@@ -25,7 +25,7 @@ struct WandaEntry: Identifiable, Sendable {
     }
 }
 
-/// A direct question from Wanda's safety guard. It never passes through PermissionPolicy.fullAccess.
+/// A direct question from Wanda's restricted-mode guard. Auto-run is full access and never shows this card.
 struct WandaGate: Identifiable {
     let id: String
     let name: String
@@ -40,8 +40,8 @@ private struct WandaStoredConversation: Codable {
 /// Wanda's hands-free conversation and computer-use runtime.
 ///
 /// The ordinary chat transport supplies live route discovery, context limits and learned image limits, but Wanda owns
-/// its engine and transcript. This separation matters: a chat's full-access preset auto-approves its permission gate,
-/// while Wanda's guard must still be able to confirm a payment, deletion, terminal command or sensitive input.
+/// its engine and transcript. Auto-run is full access. Confirm Each Step and Guide Only retain their own approval and
+/// restriction rules independently of ordinary chats.
 @MainActor
 @Observable
 final class WandaController {
@@ -58,6 +58,8 @@ final class WandaController {
     private(set) var visible = false
     private(set) var activity: String?
     private(set) var heard = ""
+    private(set) var holdingToTalk = false
+    private(set) var isMuted = false
     private(set) var contextUsed = 0
     private(set) var lastCompaction: String?
     var pendingGate: WandaGate?
@@ -79,6 +81,7 @@ final class WandaController {
     @ObservationIgnored private var localPreparation: Task<Void, Never>?
     @ObservationIgnored private var overlayMonitor: Task<Void, Never>?
     @ObservationIgnored private var currentToolName: String?
+    @ObservationIgnored private var progressBudget = WandaSpeech.ProgressBudget()
     @ObservationIgnored private var openAction: (() -> Void)?
 
     init(config: AppConfig, transport: AppTransport, spark: SparkController? = nil,
@@ -114,6 +117,10 @@ final class WandaController {
     /// Apple/System voices retain the safe half-duplex fallback; local full duplex rejects current/recent speech echo in text.
     var fullDuplex: Bool {
         DictationSettings.engine == .tinyASR && ReadAloudSettings.engine.isLocalNeural
+    }
+    var wakePhraseSummary: String {
+        let phrases = WandaInput.parseWakePhrases(config.wandaWakePhrases)
+        return phrases.isEmpty ? "No wake phrases configured" : phrases.map { "“\($0)”" }.joined(separator: ", ")
     }
     var canClear: Bool { !running && (!messages.isEmpty || !entries.isEmpty) }
 
@@ -226,6 +233,7 @@ final class WandaController {
         visible = now
         if now {
             transport.ensureContextProbe()
+            configureShortcuts()
             prepareLocalAI()
             ensureOverlayMonitor()
             if handsFree { scheduleListen() }
@@ -236,6 +244,9 @@ final class WandaController {
             overlayMonitor?.cancel()
             overlayMonitor = nil
             WandaOverlayController.shared.hide()
+            WandaShortcutController.shared.endHold()
+            holdingToTalk = false
+            isMuted = false
             waitingForSpeech = false
             queuedPrompt = nil
             stopRequested = true
@@ -245,6 +256,71 @@ final class WandaController {
             SpeechReader.shared.stop()
             heard = ""
         }
+    }
+
+    // MARK: - Wake phrases, mute, and hold-to-talk
+
+    func setWakePhrases(_ raw: String) {
+        // Keep separators and spaces while the user edits; matching normalizes a snapshot, never the field mid-keystroke.
+        config.wandaWakePhrases = raw
+    }
+
+    func setHoldToTalk(_ pressed: Bool) {
+        if pressed, !visible {
+            guard let openAction else { return }
+            openAction()
+            // The mode's onAppear owns visibility; retry once after it opens, not recursively if activation fails.
+            DispatchQueue.main.async { [weak self] in
+                guard self?.visible == true else { return }
+                self?.setHoldToTalk(true)
+            }
+            return
+        }
+        guard pressed != holdingToTalk else { return }
+        holdingToTalk = pressed
+        if pressed {
+            if isMuted { setMuted(false) }
+            if !handsFree { handsFree = true }
+            activity = "Hold to talk · release to send"
+            listen()
+        } else {
+            // Releasing is a deliberate checkpoint, even if the ambient-noise gate is still open. A real utterance
+            // goes through the continuous recognizer; half duplex finishes and sends through its existing sink.
+            if DictationController.shared.isContinuousConversationActive {
+                DictationController.shared.checkpointNow()
+            } else if DictationController.shared.isActive {
+                DictationController.shared.stop(send: true)
+            }
+            if !DictationController.shared.isActive { scheduleListen(after: 0.1) }
+        }
+    }
+
+    func toggleMute() {
+        setMuted(!isMuted)
+    }
+
+    func setMuted(_ muted: Bool) {
+        guard isMuted != muted else { return }
+        isMuted = muted
+        if muted {
+            // Explicit mute must not also submit a pending prompt or stop Wanda's model work. Playback is unaffected.
+            heard = ""
+            holdingToTalk = false
+            activity = "Microphone muted · work continues"
+        } else {
+            activity = "Microphone unmuted"
+        }
+        DictationController.shared.setMuted(muted)
+        updateOverlay()
+    }
+
+    func configureShortcuts() {
+        WandaShortcutController.shared.configure(hold: config.wandaHoldToTalk, mute: config.wandaMuteShortcut,
+            onHoldChanged: { [weak self] pressed in
+                guard let self, self.visible else { return }
+                self.setHoldToTalk(pressed)
+            },
+            onMute: { [weak self] in self?.toggleMute() })
     }
 
     func toggleHandsFree() {
@@ -305,6 +381,13 @@ final class WandaController {
             return
         }
         heard = text
+        if config.wandaWakeRequired {
+            let phrases = WandaInput.parseWakePhrases(config.wandaWakePhrases)
+            let wake = WandaInput.hasWakePhrase(text, phrases: phrases) != nil
+            let isStop: Bool
+            if case .stop = WandaConversation.utterance(text, spoken: spoken) { isStop = true } else { isStop = false }
+            guard wake || isStop else { return }
+        }
         // Open Skydive freezes dispatch on speech onset, not only after the final transcript. Do the same here: a new
         // two-word partial stops further clicks/model work, then the checkpoint supplies the replacement instruction.
         if !final, WandaConversation.shouldInterrupt(partial: text, spoken: spoken,
@@ -325,9 +408,18 @@ final class WandaController {
     private func receiveUtterance(_ raw: String) {
         // A checkpoint callback may already have been queued when Stop/Hide removed ownership of the microphone.
         // It is not permission to start a fresh model run afterward.
-        guard handsFree, visible else { return }
+        guard handsFree, visible, !isMuted else { return }
         heard = ""
-        switch WandaConversation.utterance(raw, spoken: echoReference) {
+        let phrases = WandaInput.parseWakePhrases(config.wandaWakePhrases)
+        let match = WandaInput.hasWakePhrase(raw, phrases: phrases)
+        if config.wandaWakeRequired, match == nil {
+            heard = ""
+            // Stop remains a safety command even when a phrase is required for normal requests.
+            if case .stop = WandaConversation.utterance(raw, spoken: echoReference) { interrupt() }
+            return
+        }
+        let request = match.map { WandaInput.removeWakePhrase(raw, phrase: $0) } ?? raw
+        switch WandaConversation.utterance(request, spoken: echoReference) {
         case .ignore: return
         case .stop:
             recentSpoken = nil
@@ -415,6 +507,8 @@ final class WandaController {
     /// Take back control completely: no microphone, no speech, no later queued prompt, no automatic restart.
     func stopAll() {
         handsFree = false
+        holdingToTalk = false
+        WandaShortcutController.shared.endHold()
         queuedPrompt = nil
         stopRequested = true
         waitingForSpeech = false
@@ -428,6 +522,7 @@ final class WandaController {
         running = false
         streamingID = nil
         heard = ""
+        isMuted = false
         activity = "Stopped · microphone off"
         currentToolName = nil
         recentSpoken = nil
@@ -596,9 +691,14 @@ final class WandaController {
         stopRequested = false
         if handsFree, config.wandaReadReplies, !interrupted,
            !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let summary = WandaSpeech.spokenSummary(reply)
+            guard !summary.isEmpty else {
+                if handsFree { scheduleListen(after: 0.35) }
+                return
+            }
             waitingForSpeech = true
-            recentSpoken = (reply, .now)
-            SpeechReader.shared.speak(reply)
+            recentSpoken = (summary, .now)
+            SpeechReader.shared.speak(summary)
             if SpeechReader.shared.isSpeaking { return }
             waitingForSpeech = false
         }
@@ -663,8 +763,8 @@ final class WandaController {
         }
         let registry = ToolRegistry(tools: guarded)
         let policy = PermissionPolicy(preset: .fullAccess, workspaceRoot: workspace)
-        // The guard above is Wanda's sole authority. Pre-granting the Engine's generic computer gate avoids a second,
-        // duplicate question before the guarded tool executes; fullAccess never auto-approves the guard's own `ask`.
+        // The guard above is Wanda's sole authority. Auto-run allows every tool; restricted modes use their own `ask`.
+        // Pre-granting the Engine's generic computer gate avoids a second, duplicate question in restricted modes.
         let computerGrants = ComputerGrants()
         computerGrants.grant(.observe)
         computerGrants.grant(.control)
@@ -738,6 +838,19 @@ final class WandaController {
 
     // MARK: - Engine events
 
+    private func speakProgress(toolName: String, preview: String = "", success: Bool? = nil, outcome: String? = nil) {
+        guard handsFree, visible, config.wandaSpeakProgress, fullDuplex,
+              let update = WandaSpeech.progressSummary(toolName: toolName, toolPreview: preview,
+                                                       success: success, outcomeSummary: outcome) else { return }
+        let now = Date()
+        guard progressBudget.shouldSpeak(milestone: update, at: now, significantChange: success == false) else { return }
+        progressBudget = progressBudget.recording(milestone: update, at: now)
+        // Keep every spoken update in the echo reference even after playback ends; its late ASR checkpoint is not a user.
+        recentSpoken = (update, now)
+        // Never enqueue a backlog: a new meaningful update replaces the previous progress sentence.
+        SpeechReader.shared.speak(update)
+    }
+
     private func drain(_ events: EventCoalescer<EngineEvent>, generation: Int) {
         guard generation == self.generation else {
             _ = events.drain()
@@ -769,12 +882,15 @@ final class WandaController {
             var entry = WandaEntry(id: id, role: .tool, text: preview.isEmpty ? Theme.toolLabel(name) : preview, name: name)
             entry.running = true
             entries.append(entry)
+            speakProgress(toolName: name, preview: preview)
         case .toolFinished(let id, _, let ok, let summary, let output):
             guard let index = entries.lastIndex(where: { $0.id == id }) else { return }
             entries[index].running = false
             entries[index].ok = ok
             entries[index].detail = output
             if !summary.isEmpty { entries[index].text = summary }
+            let finishedTool = entries[index].name ?? ""
+            speakProgress(toolName: finishedTool, preview: entries[index].text, success: ok, outcome: summary)
             currentToolName = nil
             activity = nil
             updateOverlay()
