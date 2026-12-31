@@ -361,6 +361,7 @@ protocol PocketVoiceProcessProtocol: AnyObject, Sendable {
     func start(onLine: (@Sendable (String) -> Void)?, onErrorLine: (@Sendable (String) -> Void)?) throws
     func wait() async -> LocalVoiceOutput
     func send(_ message: [String: Any]) throws
+    func sendLine(_ data: Data) throws
     func closeInput()
     func cancel()
 }
@@ -391,7 +392,15 @@ final class PocketVoiceClient: @unchecked Sendable {
     private let command: LocalVoiceCommand
     private let processFactory: ProcessFactory
     private let lock = NSLock()
-    private let sendLock = NSLock()
+    /// FileHandle writes can block forever when a helper stops reading. They belong on one ordered writer queue,
+    /// never on the main actor or another caller that is trying to cancel speech.
+    private let writeQueue = DispatchQueue(label: "Vision.PocketVoice.writes", qos: .userInitiated)
+    /// Covers request selection through FIFO submission only. Never held across a pipe write or continuation.
+    private let submissionLock = NSLock()
+    private var nextWriteSequence: UInt64 = 0
+    private var completedWriteSequence: UInt64 = 0
+    private var writeInProgressSequence: UInt64?
+    private let beforePumpSubmission: (@Sendable () -> Void)?
     private var process: (any PocketVoiceProcessProtocol)?
     private var ready = false
     private var closed = false
@@ -402,12 +411,15 @@ final class PocketVoiceClient: @unchecked Sendable {
          helper: URL? = nil) throws {
         self.command = try PocketVoiceCommands.service(root: root, voice: voice, helper: helper)
         self.processFactory = { LocalVoiceProcess(command: $0) }
+        self.beforePumpSubmission = nil
     }
 
     /// Testable construction retains all production queueing, parsing and cancellation behavior.
-    init(command: LocalVoiceCommand, processFactory: @escaping ProcessFactory) {
+    init(command: LocalVoiceCommand, processFactory: @escaping ProcessFactory,
+         beforePumpSubmission: (@Sendable () -> Void)? = nil) {
         self.command = command
         self.processFactory = processFactory
+        self.beforePumpSubmission = beforePumpSubmission
     }
 
     /// Starts the service lazily. Calls are queued and sent one at a time; the model and default
@@ -466,21 +478,25 @@ final class PocketVoiceClient: @unchecked Sendable {
     /// Cancels the active and all queued requests without unloading the service. Late audio/events
     /// for cancelled ids are ignored. New requests may be made immediately afterwards.
     func cancel() {
-        let (pending, activeID, service): ([PocketPendingRequest], String?, (any PocketVoiceProcessProtocol)?) = lock.withLock {
-            var all = queued
-            let activeID = active?.id
-            if let active { all.append(active) }
-            queued = []
-            active = nil
-            return (all, activeID, process)
-        }
-        if let service, let activeID {
-            // Only the former active request was sent; queued requests remain unknown to Python.
-            sendLock.withLock {
-                try? service.send(["op": "cancel", "id": activeID])
+        let outcome: (pending: [PocketPendingRequest], watchdog: (sequence: UInt64, service: any PocketVoiceProcessProtocol)?)
+            = submissionLock.withLock {
+            let (pending, activeID, service): ([PocketPendingRequest], String?, (any PocketVoiceProcessProtocol)?) = lock.withLock {
+                var all = queued
+                let activeID = active?.id
+                if let active { all.append(active) }
+                queued = []
+                active = nil
+                return (all, activeID, process)
             }
+            var watchdog: (sequence: UInt64, service: any PocketVoiceProcessProtocol)?
+            if let service, let activeID, let sequence = enqueue(["op": "cancel", "id": activeID], to: service) {
+                // Only the former active request was sent; queued requests remain unknown to Python.
+                watchdog = (sequence, service)
+            }
+            return (pending, watchdog)
         }
-        for request in pending { request.continuation.resume(throwing: CancellationError()) }
+        if let watchdog = outcome.watchdog { watchdogCancel(watchdog.sequence, on: watchdog.service) }
+        for request in outcome.pending { request.continuation.resume(throwing: CancellationError()) }
     }
 
     func close() {
@@ -523,8 +539,8 @@ final class PocketVoiceClient: @unchecked Sendable {
     }
 
     private func pump() {
-        // Serialize writes so cancellation can never overtake the speak request it is cancelling.
-        sendLock.withLock {
+        // Selection and FIFO submission are atomic: a concurrent cancel/replacement can never overtake this request.
+        submissionLock.withLock {
             let next: (request: PocketPendingRequest, service: any PocketVoiceProcessProtocol)? = lock.withLock {
                 guard ready, active == nil, !closed, !queued.isEmpty, let process else { return nil }
                 let request = queued.removeFirst()
@@ -535,8 +551,58 @@ final class PocketVoiceClient: @unchecked Sendable {
             var message: [String: Any] = ["op": "speak", "id": next.request.id, "text": next.request.text,
                                           "voice": next.request.voice.id]
             if let output = next.request.output { message["output"] = output.path }
-            do { try next.service.send(message) }
-            catch { fail(next.service, with: error, cancelProcess: true) }
+            beforePumpSubmission?()
+            _ = enqueue(message, to: next.service)
+        }
+    }
+
+    /// Serialize process writes without making the caller wait for a pipe. State changes and continuations stay prompt
+    /// even if the helper is wedged. The sequence lets a watchdog track its own cancellation, not a later write.
+    private func enqueue(_ message: [String: Any], to service: any PocketVoiceProcessProtocol) -> UInt64? {
+        let data: Data
+        do { data = try JSONSerialization.data(withJSONObject: message, options: [.withoutEscapingSlashes]) }
+        catch {
+            DispatchQueue.global().async { [self, service] in fail(service, with: error, cancelProcess: true) }
+            return nil
+        }
+        let sequence: UInt64? = lock.withLock {
+            guard process === service, !closed else { return nil }
+            nextWriteSequence += 1
+            return nextWriteSequence
+        }
+        guard let sequence else { return nil }
+        writeQueue.async { [self, service] in
+            let shouldWrite = lock.withLock {
+                guard process === service, !closed else { return false }
+                writeInProgressSequence = sequence
+                return true
+            }
+            guard shouldWrite else { return }
+            do {
+                try service.sendLine(data)
+                completeWrite(sequence)
+            } catch {
+                completeWrite(sequence)
+                fail(service, with: error, cancelProcess: true)
+            }
+        }
+        return sequence
+    }
+
+    private func completeWrite(_ sequence: UInt64) {
+        lock.withLock {
+            completedWriteSequence = max(completedWriteSequence, sequence)
+            if writeInProgressSequence == sequence { writeInProgressSequence = nil }
+        }
+    }
+
+    private func watchdogCancel(_ sequence: UInt64, on service: any PocketVoiceProcessProtocol) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self, service] in
+            guard let self else { return }
+            let stalled = lock.withLock { process === service && completedWriteSequence < sequence }
+            guard stalled else { return }
+            fail(service, with: LocalVoiceError("Pocket TTS stopped accepting a cancellation; the helper was restarted."),
+                 cancelProcess: true)
         }
     }
 
@@ -603,23 +669,27 @@ final class PocketVoiceClient: @unchecked Sendable {
     }
 
     private func cancelRequest(_ id: String) {
-        let outcome: (request: PocketPendingRequest?, wasActive: Bool, service: (any PocketVoiceProcessProtocol)?) = lock.withLock {
-            if let active, active.id == id {
-                self.active = nil
-                return (active, true, process)
+        let outcome: (request: PocketPendingRequest?, watchdog: (sequence: UInt64, service: any PocketVoiceProcessProtocol)?)
+            = submissionLock.withLock {
+            let result: (request: PocketPendingRequest?, wasActive: Bool, service: (any PocketVoiceProcessProtocol)?) = lock.withLock {
+                if let active, active.id == id {
+                    self.active = nil
+                    return (active, true, process)
+                }
+                if let index = queued.firstIndex(where: { $0.id == id }) {
+                    return (queued.remove(at: index), false, process)
+                }
+                return (nil, false, process)
             }
-            if let index = queued.firstIndex(where: { $0.id == id }) {
-                return (queued.remove(at: index), false, process)
+            var watchdog: (sequence: UInt64, service: any PocketVoiceProcessProtocol)?
+            if result.wasActive, let service = result.service,
+               let sequence = enqueue(["op": "cancel", "id": id], to: service) {
+                watchdog = (sequence, service)
             }
-            return (nil, false, process)
+            return (result.request, watchdog)
         }
+        if let watchdog = outcome.watchdog { watchdogCancel(watchdog.sequence, on: watchdog.service) }
         guard let request = outcome.request else { return }
-        if outcome.wasActive, let service = outcome.service {
-            sendLock.withLock {
-                do { try service.send(["op": "cancel", "id": id]) }
-                catch { fail(service, with: error, cancelProcess: true) }
-            }
-        }
         request.continuation.resume(throwing: CancellationError())
         pump()
     }
@@ -629,7 +699,7 @@ final class PocketVoiceClient: @unchecked Sendable {
             guard process === service else { return nil }
             var all = queued
             if let active { all.append(active) }
-            queued = []; active = nil; process = nil; ready = false
+            queued = []; active = nil; process = nil; ready = false; writeInProgressSequence = nil
             return all
         }
         guard let pending else { return }

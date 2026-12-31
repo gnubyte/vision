@@ -18,6 +18,12 @@ The Mac app is ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.29.1 — whole-app freeze hotfix
+
+- **Speech can no longer freeze Vision.** Pocket request writes and cancellation now use an ordered background writer, so spoken progress, replacement replies, and Stop remain responsive even if the helper's pipe stalls. A per-cancellation watchdog restarts a stuck helper without killing newer speech.
+- **Cancellation stays correctly ordered.** A paused request, its cancellation, and the next utterance cannot overtake one another. Regression tests cover stalled pipes, watchdog recovery, and paused submission races.
+- **Startup avoids AppKit event-tap work during model initialization.** Wanda's keyboard monitors now install after the root view launches, with no eager modifier-state read.
+
 ## What's new in 0.29.0 — Wanda controls the conversation your way
 
 - **Less noise, fewer cut-off requests.** Neural end-of-turn now requires sustained audio quiet, with conservative fallbacks for noisy microphones and ASR revisions. Tiny noises and uncertain first words are much less likely to submit or interrupt work early.

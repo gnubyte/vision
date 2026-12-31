@@ -144,6 +144,7 @@ final class PocketVoiceTests: XCTestCase {
         } catch is CancellationError {
             // Expected.
         }
+        try await eventually { fake.messages.last?["op"] as? String == "cancel" }
         XCTAssertEqual(fake.messages.last?["op"] as? String, "cancel")
         XCTAssertEqual(fake.messages.last?["id"] as? String, id)
 
@@ -173,6 +174,72 @@ final class PocketVoiceTests: XCTestCase {
         XCTAssertTrue(fake.speakMessages.isEmpty)
     }
 
+    func testCancellationNeverWaitsForAStalledProcessWrite() async throws {
+        let fake = PocketFakeProcess()
+        fake.blockNextWrite()
+        let client = PocketVoiceClient(command: Self.command, processFactory: { _ in fake })
+        defer { fake.releaseBlockedWrite(); client.close() }
+        let first = Task { try await client.speak("A reply whose helper pipe is stuck.") }
+        // Let the MainActor-inheriting task start before the test waits on a semaphore.
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(fake.waitForBlockedWrite(), .success)
+
+        let returned = expectation(description: "cancel returns without waiting for the pipe")
+        DispatchQueue.global().async {
+            client.cancel()
+            returned.fulfill()
+        }
+        await fulfillment(of: [returned], timeout: 0.5)
+
+        fake.releaseBlockedWrite()
+        do { _ = try await value(of: first); XCTFail("expected cancellation") } catch is CancellationError {}
+
+        // Once the original write resumes, cancellation must reach the helper before the replacement utterance.
+        let second = Task { try await client.speak("A replacement reply.") }
+        try await eventually { fake.speakMessages.count == 2 }
+        let operations = fake.messages.compactMap { $0["op"] as? String }
+        XCTAssertEqual(Array(operations.suffix(2)), ["cancel", "speak"])
+        fake.succeed(fake.speakMessages[1])
+        _ = try await value(of: second)
+    }
+
+    func testCancellationAndReplacementCannotOvertakePausedSubmission() async throws {
+        let fake = PocketFakeProcess()
+        let gate = PocketSubmissionGate()
+        let client = PocketVoiceClient(command: Self.command, processFactory: { _ in fake },
+                                       beforePumpSubmission: gate.pauseOnce)
+        defer { client.close() }
+        let first = Task.detached { try await client.speak("First utterance.") }
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 2), .success)
+
+        let returned = expectation(description: "cancellation finishes after the paused submission")
+        DispatchQueue.global().async { client.cancel(); returned.fulfill() }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        gate.release.signal()
+        await fulfillment(of: [returned], timeout: 1)
+        do { _ = try await value(of: first); XCTFail("expected cancellation") } catch is CancellationError {}
+
+        let second = Task { try await client.speak("Replacement utterance.") }
+        try await eventually { fake.speakMessages.count == 2 }
+        XCTAssertEqual(Array(fake.messages.compactMap { $0["op"] as? String }.prefix(3)), ["speak", "cancel", "speak"])
+        fake.succeed(fake.speakMessages[1])
+        _ = try await value(of: second)
+    }
+
+    func testAStalledCancellationTerminatesTheHelperWithoutBlocking() async throws {
+        let fake = PocketFakeProcess()
+        fake.blockNextWrite()
+        let client = PocketVoiceClient(command: Self.command, processFactory: { _ in fake })
+        defer { fake.releaseBlockedWrite(); client.close() }
+        let first = Task { try await client.speak("A reply whose helper never reads another byte.") }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(fake.waitForBlockedWrite(), .success)
+        client.cancel()
+        try await eventually(timeout: 4) { fake.cancelCount == 1 }
+        XCTAssertEqual(fake.cancelCount, 1)
+        do { _ = try await value(of: first); XCTFail("expected cancellation") } catch is CancellationError {}
+    }
+
     func testOutOfOrderAudioFailsInsteadOfHanging() async throws {
         let fake = PocketFakeProcess()
         let client = PocketVoiceClient(command: Self.command, processFactory: { _ in fake })
@@ -193,8 +260,8 @@ final class PocketVoiceTests: XCTestCase {
 
     private static let command = LocalVoiceCommand(executable: "/bin/echo", arguments: [], environment: [:])
 
-    private func eventually(_ condition: @escaping () -> Bool) async throws {
-        for _ in 0..<200 {
+    private func eventually(timeout: TimeInterval = 2, _ condition: @escaping () -> Bool) async throws {
+        for _ in 0..<Int(timeout * 100) {
             if condition() { return }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -215,6 +282,24 @@ final class PocketVoiceTests: XCTestCase {
     }
 }
 
+private final class PocketSubmissionGate: @unchecked Sendable {
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var paused = false
+
+    func pauseOnce() {
+        let shouldPause = lock.withLock {
+            if paused { return false }
+            paused = true
+            return true
+        }
+        guard shouldPause else { return }
+        entered.signal()
+        _ = release.wait(timeout: .now() + 2)
+    }
+}
+
 /// Scriptable JSONL transport. It runs callbacks outside its lock, like LocalVoiceProcess.
 private final class PocketFakeProcess: PocketVoiceProcessProtocol, @unchecked Sendable {
     private let lock = NSLock()
@@ -225,6 +310,9 @@ private final class PocketFakeProcess: PocketVoiceProcessProtocol, @unchecked Se
     private var starts = 0
     private var cancels = 0
     private var ended = false
+    private var shouldBlockWrite = false
+    private let blockedWriteEntered = DispatchSemaphore(value: 0)
+    private let blockedWriteRelease = DispatchSemaphore(value: 0)
 
     init(autoReady: Bool = true) { self.autoReady = autoReady }
     var messages: [[String: Any]] { lock.withLock { recorded } }
@@ -249,11 +337,28 @@ private final class PocketFakeProcess: PocketVoiceProcessProtocol, @unchecked Se
     }
 
     func send(_ message: [String: Any]) throws {
-        try lock.withLock {
+        let blocked = try lock.withLock { () throws -> Bool in
             if ended { throw LocalVoiceError("fake process ended") }
             recorded.append(message)
+            let blocked = shouldBlockWrite
+            shouldBlockWrite = false
+            return blocked
+        }
+        if blocked {
+            blockedWriteEntered.signal()
+            _ = blockedWriteRelease.wait(timeout: .now() + 10)
         }
     }
+
+    func sendLine(_ data: Data) throws {
+        let object = try JSONSerialization.jsonObject(with: data)
+        guard let message = object as? [String: Any] else { throw LocalVoiceError("fake process expected an object") }
+        try send(message)
+    }
+
+    func blockNextWrite() { lock.withLock { shouldBlockWrite = true } }
+    func waitForBlockedWrite() -> DispatchTimeoutResult { blockedWriteEntered.wait(timeout: .now() + 2) }
+    func releaseBlockedWrite() { blockedWriteRelease.signal() }
 
     func closeInput() {}
     func cancel() {

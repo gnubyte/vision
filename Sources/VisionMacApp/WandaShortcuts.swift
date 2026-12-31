@@ -18,7 +18,6 @@ final class WandaShortcutController {
     @ObservationIgnored private var global: Any?
     @ObservationIgnored private var held = false
     var isHoldingForTesting: Bool { held }
-    @ObservationIgnored private var lastFlags = NSEvent.modifierFlags
 
     func configure(hold: WandaInput.Shortcut, mute: WandaInput.Shortcut,
                    onHoldChanged: @escaping @MainActor (Bool) -> Void,
@@ -68,7 +67,6 @@ final class WandaShortcutController {
                 held = true
                 onHoldChanged?(true)
             }
-            lastFlags = event.modifierFlags
             return false
         }
         let key = Self.keyName(event)

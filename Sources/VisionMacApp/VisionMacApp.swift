@@ -43,6 +43,9 @@ struct VisionMacApp: App {
                 .tint(Theme.accent)
                 .frame(minWidth: 900, minHeight: 560)
                 .task {
+                    // Register event taps only after NSApplication has finished launching. Installing them from
+                    // AppModel.init put WindowServer/TCC work on the app's critical startup path.
+                    model.wanda.configureShortcuts()
                     // Voice input's `.newChat` target (the menu bar, Siri) opens chats through the model.
                     DictationController.shared.openNewChat = { [model] in
                         if model.mode == .automations { model.mode = .chat }
