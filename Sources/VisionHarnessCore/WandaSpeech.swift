@@ -37,17 +37,12 @@ public enum WandaSpeech {
                                        outcomeSummary: String? = nil) -> String? {
         let name = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let milestone = Milestone(toolName: name, toolPreview: toolPreview) else { return nil }
-        switch success {
-        case nil:
-            return milestone.start
-        case false:
-            return milestone.failure
-        case true:
-            if let outcome = outcomeSummary.flatMap(safeOutcome) {
-                return outcome + " " + milestone.continuation
-            }
-            return milestone.success
+        guard let success else { return milestone.start }
+        guard success else { return milestone.failure }
+        if let outcome = outcomeSummary.flatMap(safeOutcome) {
+            return outcome + " " + milestone.continuation
         }
+        return milestone.success
     }
 
     /// Value-based pacing for spoken progress. A caller keeps the budget, asks `shouldSpeak`, and replaces it with
