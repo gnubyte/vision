@@ -151,6 +151,12 @@ final class NewChatTests: XCTestCase {
         return vm
     }
 
+    private func newAgent(_ project: String? = nil) -> SessionVM {
+        let vm = transport.newAgentSession(cwd: project)
+        composer.follow()
+        return vm
+    }
+
     private func goTo(_ vm: SessionVM) {
         transport.selectedID = vm.id
         composer.follow()
@@ -437,6 +443,47 @@ final class NewChatTests: XCTestCase {
         XCTAssertEqual(composer.shown.text, "half an idea")
         newChat(b, .code)
         XCTAssertEqual(composer.shown.text, "for b")
+    }
+
+    func testAgentChatAndCodeDraftsDoNotLeakIntoOneAnother() {
+        let a = project("a")
+        newChat(a, .code)
+        composer.type("code draft")
+
+        let agent = newAgent()
+        XCTAssertNil(agent.cwd)
+        XCTAssertTrue(agent.isAgent)
+        XCTAssertEqual(composer.shown.text, "", "no Code draft in Agent")
+        composer.type("agent draft")
+
+        newChat(nil, .chat)
+        XCTAssertEqual(composer.shown.text, "", "no Agent draft in Chat")
+        composer.type("chat draft")
+
+        newChat(a, .code)
+        XCTAssertEqual(composer.shown.text, "code draft")
+        newAgent()
+        XCTAssertEqual(composer.shown.text, "agent draft")
+        newChat(nil, .chat)
+        XCTAssertEqual(composer.shown.text, "chat draft")
+    }
+
+    func testFolderedAndFolderlessAgentDraftsStayApartFromEachOtherAndOrdinaryChats() {
+        let a = project("a")
+        newAgent()
+        composer.type("folderless agent")
+        newAgent(a)
+        XCTAssertEqual(composer.shown.text, "")
+        composer.type("agent in a")
+
+        newAgent()
+        XCTAssertEqual(composer.shown.text, "folderless agent")
+        newChat(a, .chat)
+        XCTAssertEqual(composer.shown.text, "", "Agent text never becomes Chat text for the same folder")
+        newChat(a, .code)
+        XCTAssertEqual(composer.shown.text, "", "nor Code text")
+        newAgent(a)
+        XCTAssertEqual(composer.shown.text, "agent in a")
     }
 
     func testItSurvivesARelaunch() throws {
@@ -726,8 +773,14 @@ final class NewChatTests: XCTestCase {
         XCTAssertNotEqual(a, NewChatBox.key(isAgent: false, inCode: true, project: nil))
         XCTAssertEqual(NewChatBox.key(isAgent: false, inCode: false, project: nil),
                        NewChatBox.key(isAgent: false, inCode: false, project: ""))
-        XCTAssertEqual(NewChatBox.key(isAgent: true, inCode: false, project: "/x"),
-                       NewChatBox.key(isAgent: true, inCode: true, project: nil), "agent threads share one")
+        let folderlessAgent = NewChatBox.key(isAgent: true, inCode: false, project: nil)
+        let agentA = NewChatBox.key(isAgent: true, inCode: false, project: "/Users/pat/a/app")
+        XCTAssertEqual(folderlessAgent, "new.agent", "existing folderless Agent drafts keep their key")
+        XCTAssertEqual(folderlessAgent, NewChatBox.key(isAgent: true, inCode: true, project: nil))
+        XCTAssertEqual(agentA, NewChatBox.key(isAgent: true, inCode: true, project: "/Users/pat/a/app/"))
+        XCTAssertNotEqual(agentA, folderlessAgent)
+        XCTAssertNotEqual(agentA, a, "Agent and Code never share a draft box")
+        XCTAssertNotEqual(agentA, NewChatBox.key(isAgent: false, inCode: false, project: "/Users/pat/a/app"))
         XCTAssertFalse(a.contains("/"), "it names a file")
     }
 
@@ -746,6 +799,7 @@ final class NewChatTests: XCTestCase {
         XCTAssertEqual(both.fileLinks, ["/c.txt"])
     }
 
+    @MainActor
     private final class UndoKeeper: NSObject, NSTextViewDelegate {
         let undo = UndoManager()
         func undoManager(for view: NSTextView) -> UndoManager? { undo }

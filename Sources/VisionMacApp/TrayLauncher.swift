@@ -48,11 +48,11 @@ struct TrayIcon: View {
 
 // MARK: - The launcher
 
-/// What the launcher starts with when it opens: the window's mode (Automations means code) and its project.
+/// What the launcher starts with when it opens: the window's mode (Automations means code; Wanda, a plain chat) and its project.
 enum TrayDefaults {
     static func mode(for workspace: WorkspaceMode) -> AgentLaunchMode {
         switch workspace {
-        case .chat: .chat
+        case .chat, .wanda: .chat
         case .agent: .agent
         case .code, .automations: .code
         }
@@ -72,7 +72,7 @@ enum TrayDefaults {
     static func request(prompt: String, project: String?, mode: AgentLaunchMode, goal: Bool,
                         projects: [String]) throws(LaunchInputError) -> AgentLaunchRequest {
         let effective: AgentLaunchMode = mode == .code && project == nil ? .chat : mode
-        return try AgentLaunchRequest.validated(prompt: prompt, project: effective == .agent ? nil : project,
+        return try AgentLaunchRequest.validated(prompt: prompt, project: project,
                                                 mode: effective.rawValue, goal: goal, recentProjects: projects)
     }
 }
@@ -188,8 +188,7 @@ struct TrayLauncherView: View {
                 }
                 .labelsHidden()
                 .controlSize(.small)
-                .disabled(mode == .agent)
-                .help(mode == .agent ? "Agent threads work in their own folder" : (projectPath ?? "A chat without a project"))
+                .help(mode == .agent ? "Optional for Agent: choose a project folder, or No project" : (projectPath ?? "A chat without a project"))
             }
 
             HStack(spacing: 8) {

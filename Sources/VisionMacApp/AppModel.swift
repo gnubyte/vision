@@ -4,12 +4,13 @@ import VisionHarnessCore
 
 /// Which half of the app the window is showing.
 enum WorkspaceMode: String, CaseIterable, Identifiable {
-    case chat, code, agent, automations
+    case chat, wanda, code, agent, automations
     var id: String { rawValue }
 
     var label: String {
         switch self {
         case .chat: "Chat"
+        case .wanda: "Wanda"
         case .code: "Code"
         case .agent: "Agent"
         case .automations: "Automations"
@@ -22,7 +23,7 @@ enum WorkspaceMode: String, CaseIterable, Identifiable {
         switch self {
         case .agent: isAgent ? nil : (inCode ? .code : .chat)
         case .chat, .code: isAgent ? .agent : nil
-        case .automations: isAgent ? .agent : (inCode ? .code : .chat)
+        case .wanda, .automations: isAgent ? .agent : (inCode ? .code : .chat)
         }
     }
 
@@ -32,7 +33,7 @@ enum WorkspaceMode: String, CaseIterable, Identifiable {
         switch self {
         case .agent: !isAgent
         case .chat: isAgent
-        case .code, .automations: false
+        case .code, .wanda, .automations: false
         }
     }
 
@@ -42,12 +43,12 @@ enum WorkspaceMode: String, CaseIterable, Identifiable {
     /// project, although one was open.
     func opens(from old: WorkspaceMode, left: SideLeft?, chatsLeftAt: SideLeft?, plainInChat: Bool = false) -> ModeOpens {
         // Coming from a side with chats of its own (or none), what the chats were left at counts.
-        let fromElsewhere = old == .agent || old == .automations
+        let fromElsewhere = old == .agent || old == .wanda || old == .automations
         let chats = fromElsewhere ? chatsLeftAt : left
         switch self {
         case .agent:
             return .agentThread
-        case .automations:
+        case .wanda, .automations:
             // Its own screen: nothing new waits behind it.
             if chats == .newChat { return .nothing }
         case .chat:
@@ -72,6 +73,7 @@ enum WorkspaceMode: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .chat: "bubble.left.and.bubble.right"
+        case .wanda: "waveform.circle"
         case .code: "chevron.left.forwardslash.chevron.right"
         case .agent: "brain.head.profile"
         case .automations: "clock.badge.checkmark"
@@ -84,6 +86,45 @@ enum SideLeft: Equatable, Sendable {
     case chat(String)
     /// A new chat nobody had used.
     case newChat
+}
+
+/// The selections remembered while moving between workspace screens. Chat and Code still keep the chat on screen for a
+/// direct switch between them. When coming back from Agent, however, each has its own restore point: the most recently
+/// selected Code chat must not become Chat's selection (or vice versa), and Agent itself has only Agent threads.
+struct WorkspaceSelectionMemory: Equatable, Sendable {
+    /// The last ordinary chat in either Chat or Code, for screens that keep the chats' side behind them.
+    private(set) var ordinary: SideLeft?
+    private(set) var chat: SideLeft?
+    private(set) var code: SideLeft?
+    private(set) var agent: SideLeft?
+
+    mutating func record(_ left: SideLeft, isAgent: Bool, from old: WorkspaceMode) {
+        if isAgent {
+            agent = left
+            return
+        }
+        ordinary = left
+        switch old {
+        case .chat: chat = left
+        case .code: code = left
+        case .wanda, .agent, .automations: break
+        }
+    }
+
+    /// What Chat or Code should restore. A direct Chat↔Code switch uses `left` through `ordinary`; returning from Agent
+    /// uses only that target's own history, with nil meaning its newest matching chat or a new one.
+    func ordinaryChats(for target: WorkspaceMode, from old: WorkspaceMode) -> SideLeft? {
+        guard Self.usesOwnChatHistory(target, returningFrom: old) else { return ordinary }
+        switch target {
+        case .chat: return chat
+        case .code: return code
+        case .wanda, .agent, .automations: return ordinary
+        }
+    }
+
+    static func usesOwnChatHistory(_ target: WorkspaceMode, returningFrom old: WorkspaceMode) -> Bool {
+        (target == .chat || target == .code) && old == .agent
+    }
 }
 
 /// What a mode shows when it comes up.
@@ -131,6 +172,8 @@ final class RoutesBox: @unchecked Sendable {
 final class AppModel {
     let config = AppConfig.shared
     let transport: AppTransport
+    /// Wanda's independent voice and computer-control runtime (its safety policy is not the chats' permission preset).
+    let wanda: WandaController
     /// The DGX Spark's model switcher.
     let spark: SparkController
     /// File tree, open editors, and terminals for the current project.
@@ -142,10 +185,8 @@ final class AppModel {
             modeChanged(from: oldValue)
         }
     }
-    /// Where each side left off, so moving between Agent mode and the chats
-    /// comes back to the same conversation (or to a new one).
-    @ObservationIgnored private var chatsLeftAt: SideLeft?
-    @ObservationIgnored private var agentLeftAt: SideLeft?
+    /// Where each workspace left off, without sharing Chat and Code restore points through Agent or another screen.
+    @ObservationIgnored private var selectionMemory = WorkspaceSelectionMemory()
     /// Chat mode was last left on a new chat without a project, although one was open.
     @ObservationIgnored private var plainInChat = false
     /// Set while the mode changes on the way to a particular chat: the mode change then picks no chat of its own
@@ -236,6 +277,7 @@ final class AppModel {
         // Bedrock routes sign their requests with credentials the AWS CLI exports for their profile.
         AWSAccounts.install()
         transport = AppTransport(config: config)
+        wanda = WandaController(config: config, transport: transport)
         // A new chat nobody used goes when the user leaves it (see AppTransport+NewChats).
         transport.letsUnusedChatsGo = true
         spark = SparkController(config: config, transport: transport)
@@ -808,25 +850,18 @@ final class AppModel {
     }
 
     func startWorktreeChat(project: URL, title: String) async throws {
-        if mode == .agent || mode == .automations { mode = .code }
+        if mode == .agent || mode == .wanda || mode == .automations { mode = .code }
         let session = try await transport.newWorktreeSession(project: project, title: title)
         select(session.id)
     }
 
     // MARK: - Agent mode
 
-    /// The agent's own scratch folder. Not a project.
-    private var agentFolder: URL {
-        let folder = AppPaths.support.appendingPathComponent("agent", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        return folder
-    }
-
     private func modeChanged(from old: WorkspaceMode) {
         guard old != mode else { return }
         let left = whereLeft
-        if let open = transport.selected {
-            if open.isAgent { agentLeftAt = left } else { chatsLeftAt = left }
+        if let left, let open = transport.selected {
+            selectionMemory.record(left, isAgent: open.isAgent, from: old)
         }
         if old == .chat {
             plainInChat = left == .newChat && project != nil && transport.selected?.workspaceURL == nil
@@ -838,16 +873,22 @@ final class AppModel {
         guard !openingChosenChat else { return }
         // Code mode shows the project's files: catch up with a project opened while it wasn't on screen.
         if mode == .code, let project, code.root != project { code.open(root: project) }
-        switch mode.opens(from: old, left: left, chatsLeftAt: chatsLeftAt, plainInChat: plainInChat) {
+        let remembered = selectionMemory.ordinaryChats(for: mode, from: old)
+        switch mode.opens(from: old, left: left, chatsLeftAt: remembered, plainInChat: plainInChat) {
         case .whatIsOpen:
             break
         case .agentThread:
             enterAgentMode()
         case .chat(let id):
-            let chats = transport.sessions.filter { !$0.isAgent }
+            let ownHistory = WorkspaceSelectionMemory.usesOwnChatHistory(mode, returningFrom: old)
+            let bucket: SessionVM.HistoryBucket = mode == .code ? .code : .chat
+            let chats = transport.sessions.filter { !$0.isAgent && (!ownHistory || $0.historyBucket == bucket) }
             let back = chats.first { $0.id == id } ?? chats.first
-            if mode == .automations {
-                // Behind the Automations screen, ready for the way back. (`select` would leave for the chat's mode.)
+            if back == nil, ownHistory {
+                // No prior chat in this mode: give it a new one rather than borrowing the other mode's selection.
+                newChat()
+            } else if mode == .automations || mode == .wanda {
+                // Behind the mode's own screen, ready for the way back. (`select` would leave for the chat's mode.)
                 transport.selectedID = back?.id
                 if let back {
                     transport.hydrateAsync(back)
@@ -873,7 +914,7 @@ final class AppModel {
     private func enterAgentMode() {
         let threads = transport.sessions.filter(\.isAgent)
         var back = threads.first { $0.person == nil }
-        switch agentLeftAt {
+        switch selectionMemory.agent {
         case .chat(let id):
             if let last = threads.first(where: { $0.id == id }) { back = last }
         case .newChat:
@@ -911,20 +952,18 @@ final class AppModel {
     }
 
     @discardableResult
-    func newAgentThread(person: GuardianPerson? = nil, emptyBox: Bool = false) -> SessionVM {
+    func newAgentThread(person: GuardianPerson? = nil, emptyBox: Bool = false, cwd: String? = nil) -> SessionVM {
         // A new thread is on screen already: that is it.
-        if person == nil, !emptyBox, let open = newChatOnScreen, open.isAgent { return open }
-        let session = transport.newSession(cwd: agentFolder.path)
-        session.isAgent = true
+        if person == nil, !emptyBox, cwd == nil, let open = newChatOnScreen, open.isAgent { return open }
+        // No folder is implicit here: only a caller that explicitly chose one passes `cwd`.
+        let session = transport.newAgentSession(cwd: cwd, select: false)
         session.person = person
         let title = person?.displayName ?? "Agent"
         // A person's thread is named after them; "Agent" is a placeholder the model may rename.
         transport.renameSession(session.id, to: title, source: person != nil ? .fixed : .auto)
-        transport.log.updateMeta(session.id) {
-            $0.kind = "agent"
-            $0.person = person
-        }
+        transport.log.updateMeta(session.id) { $0.person = person }
         if emptyBox { transport.startWithEmptyBox(session) }
+        select(session.id)
         transport.ensureContextProbe()
         return session
     }

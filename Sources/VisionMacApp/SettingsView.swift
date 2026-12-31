@@ -102,6 +102,7 @@ private struct GeneralSettings: View {
     @State private var exportStatus: String?
 
     var body: some View {
+        ScrollViewReader { proxy in
         Form {
             Section("Permissions (every chat, open ones included)") {
                 ForEach(PermissionPreset.allCases, id: \.self) { preset in
@@ -130,6 +131,7 @@ private struct GeneralSettings: View {
             }
 
             VoiceSettingsSection()
+                .id("vision-voice-settings")
 
             Section("Power") {
                 Toggle(isOn: Binding(get: { model.config.keepComputerAwake },
@@ -342,6 +344,13 @@ private struct GeneralSettings: View {
             if let importing {
                 BackupImportSheet(contents: importing).environment(model)
             }
+        }
+        .onAppear {
+            guard Snapshot.options?.scenes.contains(.voice) == true else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                proxy.scrollTo("vision-voice-settings", anchor: .bottom)
+            }
+        }
         }
     }
 

@@ -18,7 +18,7 @@ import VisionHarnessCore
 // permission, and fall back to drawing the window's views (`cacheDisplay`).
 //
 //   --snapshot <folder>         where the PNGs go (or VISION_SNAPSHOT_DIR)
-//   --snapshot-scenes a,b       only these scenes (chat, code, code-agent, code-narrow, chat-new, prompt-history,
+//   --snapshot-scenes a,b       only these scenes (chat, wanda, code, code-agent, code-narrow, chat-new, prompt-history,
 //                               setup, settings-models, settings-models-subagents, settings-models-single,
 //                               settings-general, settings-turn-cap, code-focus, code-vscode, chat-steering,
 //                               composer-history, settings-themes, theme-picker, mode-hop, goal-screenshot,
@@ -32,7 +32,7 @@ import VisionHarnessCore
 @MainActor
 enum Snapshot {
     enum Scene: String, CaseIterable, Sendable {
-        case chat, code, setup
+        case chat, wanda, code, setup
         case models = "settings-models"
         /// The same page when only the primary allows subagents: they run on its own provider, with another model.
         case modelsSubagents = "settings-models-subagents"
@@ -48,6 +48,8 @@ enum Snapshot {
         case codeNarrow = "code-narrow"
         /// Settings ▸ General.
         case general = "settings-general"
+        /// Settings ▸ General ▸ Voice, with local dictation and speech selected.
+        case voice = "settings-voice"
         /// Further down in it: how the agent answers, with the turn cap switched on.
         case turnCap = "settings-turn-cap"
         /// Code mode as it opens by default: the conversation alone, the tree, editor and terminal a key away.
@@ -322,6 +324,13 @@ enum Snapshot {
             model.mode = .chat
             showMainChat(chatID, model)
             model.config.planPanelOpen = true
+        case .wanda:
+            model.config.planPanelOpen = false
+            // The all-local voice state in the picture; no microphone or speech is started by snapshot mode.
+            UserDefaults.standard.set(DictationEngine.tinyASR.rawValue, forKey: DictationSettings.engineKey)
+            UserDefaults.standard.set(SpeechVoiceEngine.kittenTTS.rawValue, forKey: ReadAloudSettings.engineKey)
+            model.config.wandaReadReplies = true
+            model.mode = .wanda
         case .code:
             model.config.planPanelOpen = false
             // The picture of every pane at work: the tree and the editor on (code mode opens without them).
@@ -419,6 +428,15 @@ enum Snapshot {
             model.mode = .chat
             model.settingsTab = .general
             model.showSettings = true
+        case .voice:
+            window.setContentSize(NSSize(width: 1440, height: 1_100))
+            window.center()
+            model.mode = .chat
+            UserDefaults.standard.set(DictationEngine.tinyASR.rawValue, forKey: DictationSettings.engineKey)
+            UserDefaults.standard.set(SpeechVoiceEngine.kittenTTS.rawValue, forKey: ReadAloudSettings.engineKey)
+            model.settingsTab = .general
+            model.showSettings = true
+            await pause(0.8)
         case .turnCap:
             model.mode = .chat
             model.config.turnStepCap = AppConfig.suggestedTurnStepCap
@@ -698,7 +716,7 @@ enum Snapshot {
     private static func unstage(_ scene: Scene, _ model: AppModel, window: NSWindow) async {
         switch scene {
         case .setup: model.showWizard = false
-        case .models, .general, .themes: model.showSettings = false
+        case .models, .general, .voice, .themes: model.showSettings = false
         case .modelsSubagents, .modelsSingle:
             model.showSettings = false
             if let routes = routesBefore { model.config.providers = routes }
@@ -711,6 +729,7 @@ enum Snapshot {
             model.previewThemeID = nil
         case .newChat: break
         case .modeHop: model.mode = .chat
+        case .wanda: model.mode = .chat
         case .codeNarrow:
             model.mode = .chat
             window.setContentSize(windowSize)

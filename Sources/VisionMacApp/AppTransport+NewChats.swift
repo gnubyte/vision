@@ -115,6 +115,19 @@ extension AppTransport {
 
     // MARK: Starting one
 
+    /// An Agent-mode session. Its working directory is nil unless the caller explicitly chose one; the engine gives a
+    /// folderless session its own per-chat scratch folder on first use, just as it does for an ordinary plain chat.
+    /// Mark it as an Agent before selecting it so selection-driven mode changes can never treat it as a Chat/Code chat.
+    @discardableResult
+    func newAgentSession(cwd: String? = nil, select: Bool = true) -> SessionVM {
+        let vm = newSession(cwd: cwd, select: false)
+        vm.isAgent = true
+        setBucket(.chat, of: vm)
+        log.updateMeta(vm.id) { $0.kind = "agent" }
+        if select { selectedID = vm.id }
+        return vm
+    }
+
     /// The new chat for New Chat: the one on screen when it is a new one here already (pressing it twice makes one
     /// chat), otherwise a fresh one, selected. `emptyBox` makes a fresh one with nothing in its prompt box.
     func openNewChat(cwd: String?, bucket: SessionVM.HistoryBucket, emptyBox: Bool = false) -> SessionVM {

@@ -18,6 +18,37 @@ The Mac app is ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.27.0 — Wanda, local voices, and work that keeps going
+
+- **Talk to your Mac in Wanda.** Choose **Wanda** (⌘5), then **Start Talking** or
+  ⇧⌘S. Wanda turns speech into text, uses your streaming chat model to see and
+  control the computer, speaks its reply, and listens again. Every action stays
+  visible; Esc interrupts, and Stop takes back control. Auto-run, Confirm Each
+  Step, and Guide Only provide separate safety levels, with sensitive actions
+  and terminal commands always subject to Wanda's own approval guard.
+- **Run the whole voice loop locally.** **Settings ▸ General ▸ Voice** adds
+  tinyASR streaming dictation, KittenTTS Nano's eight local English voices, and
+  NeuTTS Mini 1's native Apple-silicon speech. Runtimes and pinned models install
+  on demand under Vision's Application Support folder and inference is offline.
+  NeuTTS's account-gated model needs terms acceptance and a Hugging Face READ
+  token once. Apple dictation, System Voice, and ElevenLabs remain available.
+- **Give improvement work a real finish time.** `/loopuntil 45m improve the
+  tests` or `/loopuntil 6:30pm polish the app` keeps the agent reviewing,
+  improving, and verifying until the deadline. A model saying it is done does
+  not stop the loop; the deadline stops the active round, and ⌘. stops early.
+- **Choose a model for one chat, not every chat.** The toolbar, composer, and
+  Active Agents model pickers show your route nickname first and keep the server
+  model id as secondary detail. Choices persist per chat and apply to the next
+  turn without rerouting a running one after a failure. Settings ▸ AI Models
+  still chooses the default primary, and **Duplicate** makes another model on
+  the same provider easy to configure.
+- **Agent folders are optional.** A new Agent thread (⌘3) no longer inherits the
+  open Code project or requires a shared scratch folder. Add a project only when
+  wanted. Chat, Code, and Agent restore their own selections and prompt drafts.
+- **New Code chats use the project you actually selected.** Selecting a project
+  header focuses its folder and file tree, so **New Chat** no longer starts in
+  the previously focused project.
+
 ## What's new in 0.26.2 — text-only model servers no longer jam a goal run
 
 - **A model server that takes no pictures no longer fails the run.** A server

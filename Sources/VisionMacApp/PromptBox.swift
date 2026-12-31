@@ -84,10 +84,13 @@ enum NewChatBox {
     /// The key it is kept under, beside the chats' own (which are their ids). The project is its folder's path, hashed
     /// (the key is a file's name); two folders with the same name in different places stay apart.
     static func key(isAgent: Bool, inCode: Bool, project: String?) -> String {
-        // Agent threads work in the agent's own folder: there is one box for them.
-        guard !isAgent else { return "new.agent" }
-        let mode = inCode ? "code" : "chat"
-        guard let project, !project.isEmpty, let path = folder(home(of: project)) else { return "new.\(mode).none" }
+        let mode = isAgent ? "agent" : (inCode ? "code" : "chat")
+        guard let project, !project.isEmpty, let path = folder(home(of: project)) else {
+            // Keep the folderless Agent key stable so drafts written by earlier versions still open.
+            return isAgent ? "new.agent" : "new.\(mode).none"
+        }
+        // An explicitly foldered Agent thread shares neither the folderless Agent box nor Chat/Code's box for that
+        // folder. Used chats always have their own box; this separates only drafts of new, unused threads.
         return "new.\(mode).\(ChatBlobs.ref(for: path).prefix(16))"
     }
 

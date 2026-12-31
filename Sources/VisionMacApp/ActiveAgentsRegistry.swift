@@ -63,7 +63,7 @@ final class ActiveAgentsRegistry {
                          queueTask: { transport.queue.runningTask },
                          // A running chat's own model, not the app-wide main one: a model picked for another chat
                          // (which switches the main route) must not relabel an ongoing agent (see `runningModel`).
-                         model: { transport.runningModel(for: $0) },
+                         model: { transport.routeLabelInUse(for: $0) },
                          runningSince: trackRunning,
                          watchingSince: watchingSince,
                          slack: minimumInterval + 2,
@@ -135,7 +135,8 @@ final class ActiveAgentsRegistry {
                 source.startedAt = vm.goal?.started ?? phase?.startedAt ?? since
                 source.phase = ActiveAgents.phase(waitingForPermission: waiting, stopping: vm.stopping,
                                                   retryAttempt: vm.retry?.attempt, activity: vm.activity,
-                                                  goalRound: vm.goal?.round,
+                                                  goalRound: vm.goal?.deadline == nil ? vm.goal?.round : nil,
+                                                  loopRound: vm.goal?.deadline == nil ? nil : vm.goal?.round,
                                                   turnPhase: vm.turnPlanned ? phase?.phase : nil,
                                                   runningTool: vm.runningToolName,
                                                   thinking: vm.reasoningStarted != nil)

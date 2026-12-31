@@ -152,6 +152,17 @@ struct ActiveAgentRow: View {
                 }
             }
             Spacer(minLength: 4)
+            if [.chats, .code, .agentThreads].contains(agent.group) {
+                ModelPickerButton(sessionID: agent.sessionID) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help("Choose the model for this chat only; a running turn changes next turn")
+                .accessibilityLabel("Choose model for \(agent.title)")
+            }
             if let started = agent.startedAt {
                 // The app's one progress clock (it ticks while anything works), not a timer per row.
                 Text(max(0, now.timeIntervalSince(started)).formattedDuration)

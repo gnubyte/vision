@@ -68,6 +68,24 @@ final class RouteDuplicateTests: XCTestCase {
         XCTAssertFalse(copy.isPrivateRoute)
     }
 
+    func testCopiesCanKeepTheSameEndpointWhileTheirModelsStayDistinct() {
+        let original = full()
+        var other = original.duplicate(among: [original])
+        other.model = "accounts/fireworks/models/kimi-k3"
+
+        XCTAssertEqual(other.baseURL, original.baseURL)
+        XCTAssertNotEqual(other.routeID, original.routeID)
+        XCTAssertEqual(Set([original, other].map(\.routeID)).count, 2)
+
+        // A provider nickname can also be reused deliberately: model alone is not the route identity, and neither is
+        // name + endpoint. Both model entries remain addressable at the same endpoint.
+        var sameNickname = original
+        sameNickname.model = "accounts/fireworks/models/glm-5p3-flash"
+        XCTAssertEqual(sameNickname.name, original.name)
+        XCTAssertEqual(sameNickname.baseURL, original.baseURL)
+        XCTAssertNotEqual(sameNickname.routeID, original.routeID)
+    }
+
     func testNamesAreUniqueAndACopyOfACopyCountsOn() {
         let spark = ProviderProfile(kind: .openAICompat, name: "Spark", baseURL: "http://spark.local:8002/v1", model: "m")
         var routes = [spark]

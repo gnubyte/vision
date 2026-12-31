@@ -20,6 +20,7 @@ public final class AppConfig {
     private enum Keys {
         static let providers = "providers.v2"
         static let activeModel = "activeModel.v2"
+        static let sessionRoutes = "sessionRoutes.v1"
         static let preset = "permissionPreset.v1"
         static let recentProjects = "recentProjects.v1"
         static let wizardDone = "setupWizardCompleted.v1"
@@ -69,6 +70,8 @@ public final class AppConfig {
         static let knowledgeDefaultPack = "knowledge.defaultPack.v1"
         static let knowledgeInChats = "knowledge.inChats.v1"
         static let knowledgeFromAccepts = "knowledge.fromAccepts.v1"
+        static let wandaControlMode = "wanda.controlMode.v1"
+        static let wandaReadReplies = "wanda.readReplies.v1"
     }
 
     private let defaults: UserDefaults
@@ -90,6 +93,11 @@ public final class AppConfig {
     /// (see `allowsSubagents` and `AgentFleet`).
     public var activeRoute: String? {
         didSet { save(activeRoute, Keys.activeModel); routesChanged() }
+    }
+    /// A chat's explicit route, keyed by session id. Nil/absent means the app-wide primary. Running turns keep the
+    /// route they started with; this choice applies to that chat's next turn and never rewrites another chat's route.
+    public private(set) var sessionRoutes: [String: String] = [:] {
+        didSet { saveJSON(sessionRoutes, Keys.sessionRoutes) }
     }
     /// When every subagent server is busy, let subagents use the main model's
     /// server too. False keeps it free for the main agent. Means something only
@@ -146,6 +154,12 @@ public final class AppConfig {
     public var computerToolsEnabled: Bool = true { didSet { save(computerToolsEnabled, Keys.computerTools) } }
     /// The browser_* tools offered to the agent, through the user's own browser (Ludworks Browser).
     public var browserToolsEnabled: Bool = true { didSet { save(browserToolsEnabled, Keys.browserTools) } }
+
+    // Wanda: conversational computer control. These choices are independent of the ordinary chat permission preset:
+    // Wanda's tool guard always keeps its own confirmation floor, including for terminal and sensitive actions.
+    public var wandaControlMode: WandaControlMode = .autoRun { didSet { save(wandaControlMode.rawValue, Keys.wandaControlMode) } }
+    /// Speak the closing reply, then resume listening. Starting voice input always stops playback first.
+    public var wandaReadReplies: Bool = true { didSet { save(wandaReadReplies, Keys.wandaReadReplies) } }
 
     // Power.
     /// "Keep computer awake": while on, the Mac doesn't idle-sleep at all, whether or not an agent is working (on top
@@ -277,6 +291,42 @@ public final class AppConfig {
 
     public var isConfigured: Bool { activeProvider != nil }
 
+    /// The stored route a chat uses, without a Keychain read. Missing, deleted or disabled overrides fall back to the
+    /// primary so an old chat can never silently keep sending to a route the user switched off.
+    public func storedRoute(for sessionID: String?) -> ProviderProfile? {
+        if let sessionID, let id = sessionRoutes[sessionID],
+           let route = providers.first(where: { $0.routeID == id && $0.isEnabled }) {
+            return route
+        }
+        return mainRoute
+    }
+
+    /// The route a chat's next turn uses, with its key resolved only when a request is actually prepared.
+    public func provider(for sessionID: String?) -> ProviderProfile? {
+        guard let stored = storedRoute(for: sessionID) else { return nil }
+        var resolved = stored
+        let key = apiKey(for: stored)
+        resolved.apiKey = key.isEmpty ? nil : key
+        return resolved
+    }
+
+    /// Select a model for one chat only. Returns false for unknown/disabled routes; the UI can then leave its
+    /// selection unchanged. Passing nil explicitly restores this chat to follow the primary.
+    @discardableResult
+    public func selectRoute(_ routeID: String?, for sessionID: String) -> Bool {
+        if let routeID {
+            guard providers.contains(where: { $0.routeID == routeID && $0.isEnabled }) else { return false }
+            sessionRoutes[sessionID] = routeID
+        } else {
+            sessionRoutes.removeValue(forKey: sessionID)
+        }
+        return true
+    }
+
+    public func forgetSessionRoute(_ sessionID: String) {
+        sessionRoutes.removeValue(forKey: sessionID)
+    }
+
     /// Every route set up here, each with its key from the Keychain — what the local API server serves by name.
     public var keyedRoutes: [ProviderProfile] {
         providers.map { stored in
@@ -369,10 +419,14 @@ public final class AppConfig {
             providers[index] = new
         }
         if wasMain { activeRoute = new.routeID }
+        for (sessionID, routeID) in sessionRoutes where routeID == old.routeID {
+            sessionRoutes[sessionID] = new.routeID
+        }
     }
 
     public func removeProvider(_ provider: ProviderProfile) {
         providers.removeAll { $0.routeID == provider.routeID }
+        sessionRoutes = sessionRoutes.filter { $0.value != provider.routeID }
         if activeRoute == provider.routeID {
             // The lead goes to a route that is switched on — or, with none on, to the first one, switched on: the
             // main model is always on.
@@ -413,6 +467,7 @@ public final class AppConfig {
         if !on, routeID == activeRoute { return false }
         guard providers[index].isEnabled != on else { return true }
         providers[index].enabled = on ? nil : false
+        if !on { sessionRoutes = sessionRoutes.filter { $0.value != routeID } }
         return true
     }
 
@@ -446,6 +501,10 @@ public final class AppConfig {
     /// The main model's route when the plan behind it is for interactive use only; nil otherwise.
     public var interactiveOnlyMain: ProviderProfile? {
         mainRoute.flatMap { $0.isInteractiveOnly ? $0 : nil }
+    }
+
+    public func interactiveOnlyRoute(for sessionID: String?) -> ProviderProfile? {
+        storedRoute(for: sessionID).flatMap { $0.isInteractiveOnly ? $0 : nil }
     }
 
     // MARK: Subagents
@@ -600,6 +659,9 @@ public final class AppConfig {
                 secrets.write(key, service: Self.keychainService, account: move.to.routeID)
             }
             if activeRoute == move.from.routeID { activeRoute = move.to.routeID }
+            for (sessionID, routeID) in sessionRoutes where routeID == move.from.routeID {
+                sessionRoutes[sessionID] = move.to.routeID
+            }
         }
         retiredModelMoves = []
         if let data = try? JSONEncoder().encode(providers) { defaults.set(data, forKey: Keys.providers) }
@@ -675,6 +737,10 @@ public final class AppConfig {
             providers = ProviderProfile.presets
         }
         activeRoute = defaults.string(forKey: Keys.activeModel)
+        if let data = defaults.data(forKey: Keys.sessionRoutes),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            sessionRoutes = decoded
+        }
         followRetiredModelMoves()
         // The main model can't be switched off: a settings file that says otherwise has it on.
         if let main = providers.firstIndex(where: { $0.routeID == activeRoute }), !providers[main].isEnabled {
@@ -742,6 +808,8 @@ public final class AppConfig {
         knowledgeDefaultPack = defaults.string(forKey: Keys.knowledgeDefaultPack) ?? "My Knowledge"
         knowledgeInChats = defaults.object(forKey: Keys.knowledgeInChats) as? Bool ?? true
         knowledgeFromAccepts = defaults.object(forKey: Keys.knowledgeFromAccepts) as? Bool ?? true
+        wandaControlMode = WandaControlMode(rawValue: defaults.string(forKey: Keys.wandaControlMode) ?? "") ?? .autoRun
+        wandaReadReplies = defaults.object(forKey: Keys.wandaReadReplies) as? Bool ?? true
     }
 
     // Each setting writes only its own key when it changes. Rewriting the whole configuration on every set (all
@@ -893,6 +961,27 @@ public struct SessionSkillSelection: Codable, Hashable, Sendable {
     }
 }
 
+/// How a configured route is named in model controls: the user's nickname first, then the model only when it adds
+/// information. `resolvedModel` is the live id a server reported (a Swapper can change it without editing the route).
+public struct RouteDisplayLabel: Equatable, Sendable {
+    public let title: String
+    public let model: String?
+
+    public init(route: ProviderProfile, resolvedModel: String? = nil) {
+        var resolved = route
+        if let live = resolvedModel?.trimmingCharacters(in: .whitespacesAndNewlines), !live.isEmpty {
+            resolved.model = live
+        }
+        let model = resolved.friendlyModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nickname = route.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        title = nickname.isEmpty ? (model.isEmpty ? "No model" : model) : nickname
+        self.model = model.isEmpty || model == title ? nil : model
+    }
+
+    /// The compact form for a one-line status such as Active Agents: "Work box · qwen3.8".
+    public var combined: String { [title, model].compactMap { $0 }.joined(separator: " · ") }
+}
+
 public extension ProviderProfile {
     /// A local server needs no key and should not be nagged for one.
     var needsAPIKey: Bool {
@@ -919,5 +1008,11 @@ public extension ProviderProfile {
         return false
     }
 
-    var displayName: String { "\(name) · \(model)" }
+    /// The user's route nickname, with the model as the fallback only when no nickname was saved.
+    var displayName: String { RouteDisplayLabel(route: self).title }
+
+    /// A nickname-first label, optionally using the model id the server resolves this route to right now.
+    func displayLabel(resolvedModel: String? = nil) -> RouteDisplayLabel {
+        RouteDisplayLabel(route: self, resolvedModel: resolvedModel)
+    }
 }

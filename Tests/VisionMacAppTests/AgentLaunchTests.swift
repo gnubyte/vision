@@ -118,24 +118,63 @@ final class AgentLaunchTests: XCTestCase {
     }
 
     func testNoModeMeansCodeWhenThereIsAProject() {
-        XCTAssertEqual(AgentLaunchPlan.make(request(project: "/p"), currentProject: "/open", agentFolder: "/agent"),
+        XCTAssertEqual(AgentLaunchPlan.make(request(project: "/p"), currentProject: "/open"),
                        AgentLaunchPlan(cwd: "/p", bucket: .code, isAgentThread: false, text: "do it"))
-        XCTAssertEqual(AgentLaunchPlan.make(request(), currentProject: "/open", agentFolder: "/agent"),
+        XCTAssertEqual(AgentLaunchPlan.make(request(), currentProject: "/open"),
                        AgentLaunchPlan(cwd: "/open", bucket: .code, isAgentThread: false, text: "do it"))
-        XCTAssertEqual(AgentLaunchPlan.make(request(), currentProject: nil, agentFolder: "/agent"),
+        XCTAssertEqual(AgentLaunchPlan.make(request(), currentProject: nil),
                        AgentLaunchPlan(cwd: nil, bucket: .chat, isAgentThread: false, text: "do it"))
     }
 
     func testEachMode() {
-        XCTAssertEqual(AgentLaunchPlan.make(request(mode: .code), currentProject: nil, agentFolder: "/agent"),
+        XCTAssertEqual(AgentLaunchPlan.make(request(mode: .code), currentProject: nil),
                        AgentLaunchPlan(cwd: nil, bucket: .chat, isAgentThread: false, text: "do it"))
-        XCTAssertEqual(AgentLaunchPlan.make(request(mode: .chat), currentProject: "/open", agentFolder: "/agent"),
+        XCTAssertEqual(AgentLaunchPlan.make(request(mode: .chat), currentProject: "/open"),
                        AgentLaunchPlan(cwd: nil, bucket: .chat, isAgentThread: false, text: "do it"))
-        XCTAssertEqual(AgentLaunchPlan.make(request(project: "/p", mode: .chat), currentProject: nil, agentFolder: "/agent"),
+        XCTAssertEqual(AgentLaunchPlan.make(request(project: "/p", mode: .chat), currentProject: nil),
                        AgentLaunchPlan(cwd: "/p", bucket: .chat, isAgentThread: false, text: "do it"))
-        XCTAssertEqual(AgentLaunchPlan.make(request(project: "/p", mode: .agent, goal: true), currentProject: "/open",
-                                            agentFolder: "/agent"),
-                       AgentLaunchPlan(cwd: "/agent", bucket: .chat, isAgentThread: true, text: "/goal do it"))
+        XCTAssertEqual(AgentLaunchPlan.make(request(project: "/p", mode: .agent, goal: true), currentProject: "/open"),
+                       AgentLaunchPlan(cwd: "/p", bucket: .chat, isAgentThread: true, text: "/goal do it"),
+                       "an explicitly requested Agent folder remains valid")
+    }
+
+    func testAgentModeDoesNotInheritACodeFolderOrRequireTheLegacyAgentFolder() {
+        let plan = AgentLaunchPlan.make(request(mode: .agent), currentProject: "/open-code")
+        XCTAssertEqual(plan, AgentLaunchPlan(cwd: nil, bucket: .chat, isAgentThread: true, text: "do it"))
+        XCTAssertEqual(AgentLaunchPlan.make(request(mode: .agent), currentProject: "/open-code",
+                                            agentFolder: "/legacy-shared-agent").cwd,
+                       nil, "the URL confirmation's old call shape cannot reintroduce a shared folder")
+    }
+
+    // MARK: Returning from Agent mode
+
+    func testChatAndCodeRestoreTheirOwnSelectionsAfterAgent() {
+        var memory = WorkspaceSelectionMemory()
+        memory.record(.chat("chat-1"), isAgent: false, from: .chat)
+        memory.record(.chat("code-1"), isAgent: false, from: .code)
+        memory.record(.chat("agent-1"), isAgent: true, from: .agent)
+
+        XCTAssertEqual(memory.ordinaryChats(for: .chat, from: .agent), .chat("chat-1"))
+        XCTAssertEqual(memory.ordinaryChats(for: .code, from: .agent), .chat("code-1"))
+        XCTAssertEqual(memory.agent, .chat("agent-1"))
+        XCTAssertEqual(memory.ordinary, .chat("code-1"), "direct Chat/Code switches still share what is on screen")
+    }
+
+    func testChatDoesNotBorrowCodeWhenItHasNoPriorSelection() {
+        var memory = WorkspaceSelectionMemory()
+        memory.record(.chat("code-1"), isAgent: false, from: .code)
+        XCTAssertNil(memory.ordinaryChats(for: .chat, from: .agent))
+        XCTAssertEqual(memory.ordinaryChats(for: .code, from: .agent), .chat("code-1"))
+        XCTAssertTrue(WorkspaceSelectionMemory.usesOwnChatHistory(.chat, returningFrom: .agent))
+        XCTAssertFalse(WorkspaceSelectionMemory.usesOwnChatHistory(.chat, returningFrom: .code))
+    }
+
+    func testUnusedChatRestorePointsArePerModeToo() {
+        var memory = WorkspaceSelectionMemory()
+        memory.record(.newChat, isAgent: false, from: .chat)
+        memory.record(.chat("code-1"), isAgent: false, from: .code)
+        XCTAssertEqual(memory.ordinaryChats(for: .chat, from: .agent), .newChat)
+        XCTAssertEqual(memory.ordinaryChats(for: .code, from: .agent), .chat("code-1"))
     }
 
     // MARK: The menu-bar launcher
@@ -150,7 +189,9 @@ final class AgentLaunchTests: XCTestCase {
         XCTAssertEqual(try TrayDefaults.request(prompt: "x", project: nil, mode: .code, goal: false, projects: ["/a"]),
                        request("x", mode: .chat))
         XCTAssertEqual(try TrayDefaults.request(prompt: "x", project: "/a", mode: .agent, goal: true, projects: ["/a"]),
-                       request("x", mode: .agent, goal: true))
+                       request("x", project: "/a", mode: .agent, goal: true))
+        XCTAssertEqual(try TrayDefaults.request(prompt: "x", project: nil, mode: .agent, goal: false, projects: ["/a"]),
+                       request("x", mode: .agent))
         XCTAssertEqual(try TrayDefaults.request(prompt: "x", project: "/a", mode: .code, goal: false, projects: ["/a"]),
                        request("x", project: "/a", mode: .code))
     }

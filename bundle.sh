@@ -92,6 +92,8 @@ cp "$BIN" "$APP/Contents/MacOS/Vision"
 # Copy the logo assets into the bundle (app icon + in-app logo).
 cp "$ROOT/assets/logo/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/assets/logo/logo.png"     "$APP/Contents/Resources/Logo.png"
+# Built-in local TTS/ASR: the small helper only; runtimes and models are installed on demand under Application Support.
+cp "$ROOT/Sources/VisionMacApp/LocalVoiceRuntime.py" "$APP/Contents/Resources/LocalVoiceRuntime.py"
 # Siri and Shortcuts' actions, when the step above made them.
 [ -d "$AI_WORK/Resources/Metadata.appintents" ] && cp -R "$AI_WORK/Resources/Metadata.appintents" "$APP/Contents/Resources/"
 
@@ -105,8 +107,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <!-- The settings file is named after the identifier (AppIdentity.bundleIdentifier). The first launch brings
        over the settings, data folder and Keychain items of the build before the rename (LaunchMigration). -->
   <key>CFBundleIdentifier</key>      <string>com.503cm.vision.mac</string>
-  <key>CFBundleVersion</key>         <string>31</string>
-  <key>CFBundleShortVersionString</key> <string>0.26.2</string>
+  <key>CFBundleVersion</key>         <string>32</string>
+  <key>CFBundleShortVersionString</key> <string>0.27.0</string>
   <key>CFBundlePackageType</key>     <string>APPL</string>
   <key>CFBundleExecutable</key>      <string>Vision</string>
   <key>CFBundleIconFile</key>        <string>AppIcon</string>
@@ -147,12 +149,12 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
        macOS prompts; grants live in System Settings → Privacy & Security. -->
   <key>NSAppleEventsUsageDescription</key>
   <string>Vision lets the agent inspect and control apps you approve — window titles, accessibility trees, and keyboard input — to debug what you are building.</string>
-  <!-- Voice input (⇧⌘S): the microphone, and Apple's speech recognition to
-       turn it into text in the prompt. Without these keys macOS refuses both. -->
+  <!-- Voice input (⇧⌘S) and Wanda's explicitly started hands-free loop: the microphone, and Apple's speech
+       recognition to turn it into text. Without these keys macOS refuses both. -->
   <key>NSMicrophoneUsageDescription</key>
-  <string>Vision listens while voice input is on (⇧⌘S) and types what you say into the prompt.</string>
+  <string>Vision listens while voice input or Wanda is on (⇧⌘S), turning what you say into requests. Listening stops when you stop it or leave Wanda.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
-  <string>Vision turns what you say into text in the prompt — on this Mac when your language allows, otherwise with Apple's speech recognition.</string>
+  <string>Vision turns what you say into text for voice input and Wanda — on this Mac when your language allows, otherwise with Apple's speech recognition.</string>
 </dict>
 </plist>
 PLIST

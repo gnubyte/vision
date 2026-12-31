@@ -18,11 +18,23 @@ import VisionHarnessCore
 enum SpeechVoiceEngine: String, CaseIterable, Sendable {
     case system
     case elevenLabs = "elevenlabs"
+    case neuTTS = "neutts"
+    case kittenTTS = "kittentts"
 
     var label: String {
         switch self {
         case .system: "System"
         case .elevenLabs: "ElevenLabs"
+        case .neuTTS: "NeuTTS"
+        case .kittenTTS: "KittenTTS"
+        }
+    }
+
+    var localEngine: LocalVoiceEngine? {
+        switch self {
+        case .neuTTS: .neutts
+        case .kittenTTS: .kitten
+        case .system, .elevenLabs: nil
         }
     }
 }
@@ -34,11 +46,33 @@ enum ReadAloudSettings {
     static let elevenLabsVoiceKey = "Vision.speech.elevenlabs.voice"
     static let elevenLabsVoiceNameKey = "Vision.speech.elevenlabs.voiceName"
     static let elevenLabsModelKey = "Vision.speech.elevenlabs.model"
+    static let neuTTSVoiceKey = "Vision.speech.neutts.voice"
+    static let neuTTSLanguageKey = "Vision.speech.neutts.language"
+    static let kittenVoiceKey = "Vision.speech.kitten.voice"
     /// The account's voices as last listed (names and ids only, nothing secret), so the picker has them at once.
     static let elevenLabsVoicesKey = "Vision.speech.elevenlabs.voices"
 
-    static var engine: SpeechVoiceEngine {
-        SpeechVoiceEngine(rawValue: UserDefaults.standard.string(forKey: engineKey) ?? "") ?? .system
+    static var engine: SpeechVoiceEngine { engine(in: .standard) }
+
+    static func engine(in defaults: UserDefaults) -> SpeechVoiceEngine {
+        SpeechVoiceEngine(rawValue: defaults.string(forKey: engineKey) ?? "") ?? .system
+    }
+
+    static func localVoice(for engine: LocalVoiceEngine, in defaults: UserDefaults = .standard) -> String {
+        switch engine {
+        case .neutts:
+            let chosen = defaults.string(forKey: neuTTSVoiceKey) ?? "arthur"
+            return LocalSpeechVoice.neuTTS.contains(where: { $0.id == chosen }) ? chosen : "arthur"
+        case .kitten:
+            let chosen = defaults.string(forKey: kittenVoiceKey) ?? "Leo"
+            return LocalSpeechVoice.kitten.contains(where: { $0.id == chosen }) ? chosen : "Leo"
+        case .tinyasr: return ""
+        }
+    }
+
+    static func neuTTSLanguage(in defaults: UserDefaults = .standard) -> String {
+        let language = defaults.string(forKey: neuTTSLanguageKey) ?? "en"
+        return ["en", "de", "es", "fr", "it", "ko", "pt", "zh"].contains(language) ? language : "en"
     }
 
     /// The ElevenLabs voice and model chosen for Read Aloud; the speech tool uses them when a call names none.
@@ -120,10 +154,50 @@ final class SpeechReader {
         stop()
         guard !text.isEmpty, !DictationController.shared.isActive else { return }
         speaking = markdown
-        if ReadAloudSettings.engine == .elevenLabs {
-            speakWithElevenLabs(text)
-        } else {
-            speakWithSystemVoice(text)
+        switch ReadAloudSettings.engine {
+        case .elevenLabs: speakWithElevenLabs(text)
+        case .neuTTS, .kittenTTS: speakWithLocal(text)
+        case .system: speakWithSystemVoice(text)
+        }
+    }
+
+    /// Synthesize in Vision's app-managed local runtime. Text crosses a private temporary file, not argv or logs;
+    /// cancellation kills the process group. The resulting WAV plays through the same cancellable player as ElevenLabs.
+    private func speakWithLocal(_ text: String) {
+        guard let engine = ReadAloudSettings.engine.localEngine else { return }
+        let id = UUID()
+        reading = id
+        let root = LocalVoiceCommands.defaultRoot
+        let voice = ReadAloudSettings.localVoice(for: engine)
+        let language = ReadAloudSettings.neuTTSLanguage()
+        let speed = min(2, max(0.5, Double(ReadAloudSettings.rate) / 0.5))
+        let folder = root.appendingPathComponent("requests", isDirectory: true).appendingPathComponent(id.uuidString)
+        let work = Task.detached(priority: .userInitiated) { () throws -> Data in
+            if let problem = LocalVoiceCommands.validateTTS(engine: engine, text: text, voice: voice, speed: speed) {
+                throw LocalVoiceError(problem)
+            }
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let input = folder.appendingPathComponent("speech.txt")
+            let output = folder.appendingPathComponent("speech.wav")
+            try text.write(to: input, atomically: true, encoding: .utf8)
+            let command = LocalVoiceCommands.tts(root: root, engine: engine, textFile: input, output: output,
+                                                 voice: voice, language: language, speed: speed)
+            _ = try await LocalVoiceProcess.run(command)
+            return try Data(contentsOf: output, options: [.mappedIfSafe])
+        }
+        fetching = work
+        Task { [weak self] in
+            let outcome: Result<Data, any Error>
+            do { outcome = .success(try await work.value) } catch { outcome = .failure(error) }
+            guard let self, self.reading == id else { return }
+            self.fetching = nil
+            switch outcome {
+            case .success(let audio): self.play(audio, orRead: text, source: engine.label, applyRate: false)
+            case .failure(let error):
+                if error is CancellationError { return }
+                self.fallBack(text, because: "\(engine.label): \(error.localizedDescription). Run setup in Settings ▸ General ▸ Voice if needed.")
+            }
         }
     }
 
@@ -161,18 +235,19 @@ final class SpeechReader {
         }
     }
 
-    private func play(_ audio: Data, orRead text: String) {
+    private func play(_ audio: Data, orRead text: String, source: String = "ElevenLabs", applyRate: Bool = true) {
         do {
             let player = try AVAudioPlayer(data: audio)
             player.delegate = playerDelegate
             player.enableRate = true
             // The system voice's pace setting, as a playback speed around normal (0.5 is normal).
-            player.rate = Float(min(max(Double(ReadAloudSettings.rate) / 0.5, 0.7), 1.3))
+            // Local engines receive the pace during synthesis; applying it to the WAV too would square the speedup.
+            player.rate = applyRate ? Float(min(max(Double(ReadAloudSettings.rate) / 0.5, 0.7), 1.3)) : 1
             self.player = player
             guard player.play() else { throw IntegrationError("the audio wouldn't play") }
         } catch {
             player = nil
-            fallBack(text, because: "ElevenLabs' audio couldn't be played (\(error.localizedDescription))")
+            fallBack(text, because: "\(source) audio couldn't be played (\(error.localizedDescription))")
         }
     }
 

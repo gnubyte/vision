@@ -158,6 +158,8 @@ public final class AppTransport {
     /// Pause before re-running a goal round that failed on an error, by how
     /// many rounds in a row have failed (tests shorten it).
     @ObservationIgnored var goalErrorBackoff: @Sendable (Int) -> TimeInterval = { RequestRetry.backoff(attempt: $0 + 1) }
+    /// The clock for `/loopuntil` labels and deadline decisions. Tests can advance it without waiting minutes.
+    @ObservationIgnored var loopNow: @Sendable () -> Date = Date.init
 
     @ObservationIgnored private var engines: [String: Engine] = [:]
     /// What each session's engine was built with; a mismatch rebuilds it
@@ -281,6 +283,9 @@ public final class AppTransport {
     /// say which model a running chat is on. The generation makes a run a run that was let go of (Force Stop,
     /// replaced by a newer one) unable to plant its route into the newer run's slot. Cleared when the turn ends.
     @ObservationIgnored private var runRoute: [String: (generation: Int, profile: ProviderProfile)] = [:]
+    /// The configured route id captured at run start. A later per-chat "next turn" selection must not reroute retries
+    /// of the current transcript; the resolved profile may still follow a model swap on that same server.
+    @ObservationIgnored private var runRouteIDs: [String: (generation: Int, routeID: String)] = [:]
     /// Per chat, the adjacent-chat snapshot the peer tools read (refreshed
     /// each turn on the main actor; the tools run on a pool thread).
     @ObservationIgnored private var chatBoxes: [String: ChatDirectoryBox] = [:]
@@ -672,6 +677,7 @@ public final class AppTransport {
     }
 
     public func deleteSession(_ id: String) {
+        config.forgetSessionRoute(id)
         let wasAgent = sessions.first { $0.id == id }?.isAgent ?? false
         // A chat without a project takes its own scratch folder with it — unless tasks it queued still work there:
         // then the folder goes when the last of them is done (`releaseBorrowedFolder`).
@@ -743,6 +749,7 @@ public final class AppTransport {
         engines[id] = nil
         engineKeys[id] = nil
         runRoute[id] = nil
+        runRouteIDs[id] = nil
         transcripts[id] = nil
         systemPrompts[id] = nil
         chatBoxes[id] = nil
@@ -1529,7 +1536,7 @@ public final class AppTransport {
         do {
             let pack = try defaultKnowledgePack()
             var source: [String: Any] = ["kind": "chat", "ref": sessionID]
-            if let model = config.activeProvider?.model { source["model"] = model }
+            if let model = config.provider(for: vm.id)?.model { source["model"] = model }
             var record: [String: Any] = ["turns": turns, "accepted": answer, "source": source, "weight": 1.5]
             if let note, !note.isEmpty { record["feedback"] = note }
             let added = try pack.addBehaviours([record], by: "vision")
@@ -1561,7 +1568,7 @@ public final class AppTransport {
         do {
             let pack = try defaultKnowledgePack()
             var source: [String: Any] = ["kind": "chat", "ref": vm.id]
-            if let model = config.activeProvider?.model { source["model"] = model }
+            if let model = config.provider(for: vm.id)?.model { source["model"] = model }
             let stored = try pack.addFacts([["statement": text, "source": source]], by: "user")
             knowledgeRevision &+= 1
             vm.note("Taught: “\(stored.first?["statement"] as? String ?? text)” is now a confirmed fact in “\(pack.name)”. Chats use it from the next message; Periscope can train it into a model.")
@@ -1686,7 +1693,7 @@ public final class AppTransport {
         switch word {
         case "on", "true", "start":
             config.periscopeCapture = true
-            let open = periscopeRecords(vm, profile: config.activeProvider)
+            let open = periscopeRecords(vm, profile: config.provider(for: vm.id))
             vm.note("Periscope capture is on: chats with open models are recorded to \(periscopeFolder.path), with the point you accept or correct each answer. Open Periscope ▸ Strands to learn from them."
                     + (open ? "" : " (This chat's model isn't an open one, so this chat isn't recorded.)"))
         case "off", "false", "stop":
@@ -1718,7 +1725,8 @@ public final class AppTransport {
                 }
             }
         case "":
-            let open = periscopeRecords(vm, profile: config.activeProvider) || (!config.periscopeCapture && PeriscopeCapture.isOpenModel(model: config.activeProvider?.model ?? "", privateRoute: config.activeProvider?.isPrivateRoute ?? false))
+            let route = config.provider(for: vm.id)
+            let open = periscopeRecords(vm, profile: route) || (!config.periscopeCapture && PeriscopeCapture.isOpenModel(model: route?.model ?? "", privateRoute: route?.isPrivateRoute ?? false))
             vm.note(config.periscopeCapture
                     ? "Periscope capture is on (\(periscopeFolder.path))\(open ? "" : "; this chat's model isn't an open one, so it isn't recorded"). `/periscope accept` or `/periscope reject <why>` marks the last answer; `/periscope off` stops."
                     : "Periscope capture is off. `/periscope on` records chats with open models — each answer and whether you accepted it — for Periscope to learn weights from.")
@@ -1823,6 +1831,11 @@ public final class AppTransport {
         // A new run starts with no route of its own remembered: whatever an earlier run recorded is not this
         // run's (and a run that was let go of can't plant one — see `runRoute`).
         runRoute[vm.id] = nil
+        if let routeID = config.storedRoute(for: vm.id)?.routeID {
+            runRouteIDs[vm.id] = (vm.runGeneration, routeID)
+        } else {
+            runRouteIDs[vm.id] = nil
+        }
         cancelNaming(vm.id, onlyIfAsking: true)
         if turn { log.updateMeta(vm.id) { $0.turnStartedAt = .now } }
         reconcileKeepAwake()
@@ -1859,6 +1872,7 @@ public final class AppTransport {
         autoTurns.remove(vm.id)
         runTasks[vm.id] = nil
         runRoute[vm.id] = nil
+        runRouteIDs[vm.id] = nil
         retryRoute[vm.id] = nil
         if log.session(vm.id)?.turnStartedAt != nil { log.updateMeta(vm.id) { $0.turnStartedAt = nil } }
         reconcileKeepAwake()
@@ -2901,7 +2915,7 @@ public final class AppTransport {
         let usedUp = counts && used >= Self.maxAutoContinuations
         // A turn that stopped before its work was done waits for the user, and carrying on by itself is unattended
         // work, which an interactive-only plan doesn't allow. The reports go with the user's next message.
-        guard !usedUp, !pausedTurns.contains(vm.id), config.interactiveOnlyMain == nil else {
+        guard !usedUp, !pausedTurns.contains(vm.id), config.interactiveOnlyRoute(for: vm.id) == nil else {
             pausedTurns.insert(vm.id)
             // (Asked once: `/compact` comes by here as well.)
             let finished = Set(waiting.map(\.id))
@@ -3244,7 +3258,7 @@ public final class AppTransport {
             vm.note("Commands:\n" + lines.joined(separator: "\n"))
 
         case .think(let arg):
-            let fallback = config.activeProvider?.thinking
+            let fallback = config.storedRoute(for: vm.id)?.thinking
             guard let arg else {
                 let current = vm.thinking ?? fallback
                 vm.note("Thinking: **\(current?.label ?? "server default")**"
@@ -3264,11 +3278,11 @@ public final class AppTransport {
 
         case .context:
             runTasks[vm.id] = Task {
-                _ = await resolveRoute(force: true)
-                let limit = contextLimit()
+                _ = await resolveRoute(force: true, sessionID: vm.id)
+                let limit = contextLimit(for: vm.id)
                 let used = contextUsed(for: vm.id, draft: "")
-                let source = contextSource()
-                let model = config.activeProvider.map(effective)?.model ?? "?"
+                let source = contextSource(for: vm.id)
+                let model = config.storedRoute(for: vm.id).map(effective)?.model ?? "?"
                 vm.note("Context: \(used.formatted()) of \(limit.formatted()) tokens used "
                         + "(\(Int(Double(used) / Double(max(limit, 1)) * 100))%). Model `\(model)`; window \(source). "
                         + "Auto-compaction starts at \(Int(Compaction.triggerFraction * 100))%.")
@@ -3354,6 +3368,27 @@ public final class AppTransport {
         case .packs(let arg):
             packsCommand(arg, vm: vm)
 
+        case .loopUntil(let argument):
+            switch LoopUntilRequest.parse(argument, now: loopNow()) {
+            case .failure(let error):
+                vm.note(error.message, role: .error)
+            case .success(let request):
+                if let route = config.interactiveOnlyRoute(for: vm.id) {
+                    vm.note(Self.interactiveOnlyGoalMessage(route).replacingOccurrences(of: "/goal", with: "/loopuntil"), role: .error)
+                    return
+                }
+                if isServerSwitching?() == true {
+                    vm.note("The main model's server is switching models right now — send /loopuntil again once it says the model is ready.")
+                    return
+                }
+                if needsNewWorktree(vm) {
+                    sendInNewWorktree(vm, PendingWorktreeSend(text: request.command, attachments: [], prompt: request.command,
+                                                              loopUntil: request))
+                    return
+                }
+                runTasks[vm.id] = Task { await runTurn(vm, text: request.command, loopUntil: request) }
+            }
+
         case .goalResume:
             guard vm.goalCheckpoint != nil || vm.lastGoal != nil || Self.lastGoal(in: vm.entries) != nil else {
                 vm.note("There's no unfinished goal in this chat to resume. Start one with `/goal <what you want done>`.")
@@ -3362,7 +3397,7 @@ public final class AppTransport {
             runCommand(.goal(""), vm: vm)
 
         case .goal(let goal):
-            if let route = config.interactiveOnlyMain {
+            if let route = config.interactiveOnlyRoute(for: vm.id) {
                 vm.note(Self.interactiveOnlyGoalMessage(route), role: .error)
                 return
             }
@@ -3434,12 +3469,12 @@ public final class AppTransport {
         if transcripts[sessionID] == nil { await hydrateAwaited(vm) }
         let messages = transcripts[sessionID] ?? []
         guard messages.contains(where: { $0.role == .user }) else { return .nothingYet }
-        guard let profile = await resolveRoute() else { return .noModel }
+        guard let profile = await resolveRoute(sessionID: sessionID) else { return .noModel }
         // So the Active Agents list says which model the compaction is on, like a turn's (see `runRoute`).
         if let run { noteRunRoute(vm, run, profile) }
         let prompt = systemPrompts[sessionID] ?? basePrompt
         let before = TokenEstimate.request(systemPrompt: prompt, messages: messages)
-        guard let plan = Compaction.plan(usedTokens: before, limit: contextLimit(),
+        guard let plan = Compaction.plan(usedTokens: before, limit: contextLimit(for: sessionID),
                                          transcript: messages, force: true) else {
             return .alreadyCompact(before)
         }
@@ -3758,7 +3793,7 @@ public final class AppTransport {
                              outcome: PromptHistoryRecord.Outcome(outcome),
                              duration: duration,
                              changedFiles: vm.changedFiles.map { $0.url.lastPathComponent },
-                             model: config.activeProvider.map(effective)?.model)
+                             model: config.storedRoute(for: vm.id).map(effective)?.model)
     }
 
     /// Which surface of the app a chat's prompts belong to in the ledger.
@@ -3804,9 +3839,11 @@ public final class AppTransport {
 
     /// `automatic`: the chat carries on by itself (see `continueAfterBackgroundAgents`).
     func runTurn(_ vm: SessionVM, text: String, attachments: [MessageAttachment] = [],
-                         goal: String? = nil, modelText: String? = nil, resumingGoal: Bool = false,
-                         automatic: Bool = false) async {
+                 goal: String? = nil, loopUntil: LoopUntilRequest? = nil,
+                 modelText: String? = nil, resumingGoal: Bool = false,
+                 automatic: Bool = false) async {
         let sessionID = vm.id
+        let continuousTask = goal ?? loopUntil?.task
         // (A naming request already talking to the model stops: it never runs beside the chat's own turn.)
         let generation = beginRun(vm, automatic: automatic)
         // What the turn starts from, to tell afterwards whether it changed files or finished its step list.
@@ -3817,7 +3854,7 @@ public final class AppTransport {
         // over from before is none of its business (unless the agent takes it up again).
         let takesPicture = shotRuns[sessionID] != nil
         let planWasCurrent = vm.planIsCurrent
-        let plan = planPart(vm, text: text, isGoal: goal != nil, resumingGoal: resumingGoal, automatic: automatic)
+        let plan = planPart(vm, text: text, isGoal: continuousTask != nil, resumingGoal: resumingGoal, automatic: automatic)
         vm.beginPlan(plan)
         // While it runs, what the user sends goes into this turn (see `steer`).
         vm.acceptsSteering = true
@@ -3828,7 +3865,7 @@ public final class AppTransport {
         // A new prompt begins a new turn: fresh phases, a fresh prompt-history row. A resumed goal
         // (a blocked queue task picked back up) keeps its row and continues the same turn.
         if !resumingGoal {
-            await phasesBegin(vm, prompt: modelText ?? goal ?? text)
+            await phasesBegin(vm, prompt: modelText ?? continuousTask ?? text)
             let record = SessionVM.PromptRecord(text: text, turnID: vm.turnPhase?.turnID)
             vm.promptHistory.append(record)
             // Signed into Guardian: the prompt goes to the account's history.
@@ -3840,8 +3877,8 @@ public final class AppTransport {
                                     turnID: vm.turnPhase?.turnID,
                                     attachments: attachments.map { $0.name },
                                     attachmentFiles: kept))
-            // A goal is planned work from its first round.
-            if goal != nil { markPlanned(vm, longRunning: true) }
+            // A goal or timed improvement loop is planned work from its first round.
+            if continuousTask != nil { markPlanned(vm, longRunning: true) }
         }
         defer {
             // Force Stop already let this run go and reset the chat, which may be working on something new by now.
@@ -3869,12 +3906,18 @@ public final class AppTransport {
             // Force Stop let the run go while it was still getting ready (counting the project, keeping the
             // pictures): its prompt never reached the chat, so it goes back to the box rather than vanish.
             guard isCurrentRun(vm, generation) else {
-                if !resumingGoal { returnToBox(goal != nil ? "/goal \(text)" : text, attachments: attachments, in: vm) }
+                if !resumingGoal {
+                    returnToBox(loopUntil?.command ?? (goal != nil ? "/goal \(text)" : text), attachments: attachments, in: vm)
+                }
                 throw CancellationError()
             }
             // What stopped the work before it was done, nil when it finished (a goal only when it completed).
             let cutShort: String?
-            if let goal {
+            if let loopUntil {
+                try await runLoopUntil(vm, request: loopUntil, generation: generation)
+                cutShort = nil
+                offerGoalScreenshot(vm, goal: loopUntil.task, since: vm.workBegan ?? began, generation: generation)
+            } else if let goal {
                 switch try await runGoal(vm, goal: goal, resuming: resumingGoal, generation: generation) {
                 case .complete: cutShort = nil
                 case .blocked(let why): cutShort = "Paused — the agent needs you: \(why)"
@@ -3915,11 +3958,12 @@ public final class AppTransport {
             // (And not after a Stop, also when only the picture was missing. Taking that picture later doesn't make up for the
             // Stop, nor for a check that failed.)
             let finished = cutShort == nil
-            if finished, !takesPicture, !Task.isCancelled, goal != nil || vm.turnPhase?.lastValidationFailure == nil {
+            if finished, !takesPicture, !Task.isCancelled, continuousTask != nil || vm.turnPhase?.lastValidationFailure == nil {
                 autoMergeAfterTurn(vm)
             }
             // The chat's name may want to follow what the turn did.
-            chatTurnFinished(vm, editsBefore: editsBefore, goal: goal, goalCompleted: goal != nil && finished,
+            chatTurnFinished(vm, editsBefore: editsBefore, goal: continuousTask,
+                             goalCompleted: continuousTask != nil && finished,
                              planCompleted: !planDoneBefore && Self.stepListDone(vm.todos))
         } catch is CancellationError {
             endedByItself = false
@@ -3941,7 +3985,7 @@ public final class AppTransport {
                 log.recordItem(sessionID, kind: "notice", text: "Stopped.", toolName: nil, argSummary: nil, output: nil, isError: false)
                 return
             }
-            let message = PlanCatalog.explainChatError(error, route: config.activeProvider) ?? Self.describe(error)
+            let message = PlanCatalog.explainChatError(error, route: config.provider(for: sessionID)) ?? Self.describe(error)
             Log.session.error("chat \(sessionID, privacy: .public): turn failed: \(message, privacy: .private)")
             phasesAbandon(vm, reason: message, completed: false)
             vm.endStreaming()
@@ -3949,7 +3993,7 @@ public final class AppTransport {
             log.recordItem(sessionID, kind: "error", text: message, toolName: nil, argSummary: nil, output: nil, isError: true)
             noteUnseenError(vm)
             banner = message
-            awsSignInProfile = Self.expiredAWSProfile(for: error, route: config.activeProvider)
+            awsSignInProfile = Self.expiredAWSProfile(for: error, route: config.provider(for: sessionID))
         }
     }
 
@@ -3999,6 +4043,139 @@ public final class AppTransport {
               case LLMError.rejected(let status, _, _, let permanent) = error,
               permanent, status == 401 || status == 403 else { return nil }
         return profile
+    }
+
+    /// `/loopuntil`: keep making and checking improvements until an absolute wall-clock deadline. Unlike a goal, the
+    /// model's completion/blocked markers never finish it. The deadline also cancels the round already in flight.
+    private func runLoopUntil(_ vm: SessionVM, request: LoopUntilRequest, generation: Int) async throws {
+        guard isCurrentRun(vm, generation) else { throw CancellationError() }
+        let startedAt = loopNow()
+        var state = SessionVM.GoalState(text: request.task, round: 1, started: startedAt, deadline: request.deadline)
+        vm.goal = state
+        defer {
+            if isCurrentRun(vm, generation) {
+                vm.goal = nil
+                vm.activity = nil
+                vm.retry = nil
+                vm.clearReasoning()
+                vm.endStreaming()
+            }
+        }
+        func notice(_ text: String, error: Bool = false) {
+            vm.note(text, role: error ? .error : .notice)
+            log.recordItem(vm.id, kind: error ? "error" : "notice", text: text, toolName: nil,
+                           argSummary: nil, output: nil, isError: error)
+        }
+        notice("🔁 Improving until \(request.deadline.formatted(date: .omitted, time: .shortened)) "
+               + "(\(request.timeExpression)). The model saying it is done does not end the loop; ⌘. stops it.")
+
+        var round = 1
+        var kickedOff = false
+        var hitLimit = false
+        var lastError: String?
+        var circles: CircleWatch?
+        var errorsInARow = 0
+        var emptyInARow = 0
+        while loopNow() < request.deadline {
+            if Task.isCancelled { throw CancellationError() }
+            guard sessions.contains(where: { $0 === vm }), isCurrentRun(vm, generation) else { throw CancellationError() }
+            if let route = config.interactiveOnlyRoute(for: vm.id) {
+                // A route changed mid-loop can't silently become unattended work under an interactive-only plan.
+                throw LoopUntilRouteError(reason: Self.interactiveOnlyGoalMessage(route)
+                    .replacingOccurrences(of: "/goal", with: "/loopuntil"))
+            }
+            let now = loopNow()
+            let modelText = kickedOff
+                ? LoopUntilProtocol.continuation(request, round: round, now: now,
+                                                 hitIterationLimit: hitLimit, error: lastError)
+                : LoopUntilProtocol.kickoff(request)
+            let displayText = kickedOff
+                ? "↻ loop round \(round) · \(LoopUntilProtocol.remaining(request.deadline, now: now)) left"
+                : request.command
+            do {
+                let result = try await timedTurn(vm, generation: generation, modelText: modelText,
+                                                 displayText: displayText, attachments: [], circles: circles,
+                                                 plan: kickedOff ? .carriesOn : .setsAside, deadline: request.deadline)
+                // The timer cancelled the current engine run and its partial transcript was salvaged by `turn`.
+                guard let result else { break }
+                kickedOff = true
+                hitLimit = result.hitIterationLimit
+                circles = result.hitIterationLimit ? result.circles : nil
+                lastError = nil
+                errorsInARow = 0
+                if result.lastReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    emptyInARow += 1
+                } else {
+                    emptyInARow = 0
+                }
+                if emptyInARow >= 2 {
+                    let wait = min(max(0, goalErrorBackoff(emptyInARow - 1)),
+                                   max(0, request.deadline.timeIntervalSince(loopNow())))
+                    if wait > 0 { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+                }
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                if loopNow() >= request.deadline { break }
+                if error is CancellationError { throw CancellationError() }
+                if !kickedOff, transcripts[vm.id]?.contains(where: { $0.role == .user && $0.content == modelText }) == true {
+                    kickedOff = true
+                }
+                errorsInARow += 1
+                lastError = Self.describe(error)
+                let wait = min(max(0.02, goalErrorBackoff(errorsInARow)),
+                               max(0, request.deadline.timeIntervalSince(loopNow())))
+                notice("Loop round \(round) failed: \(lastError ?? "unknown error")\n"
+                       + "Trying again until the requested time (\(Int(wait))s pause).", error: true)
+                if case LLMError.overflow = error { _ = await compactSession(vm, focus: nil) }
+                if wait > 0 { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+            }
+            round += 1
+            state.round = round
+            vm.goal = state
+        }
+        let completed = max(0, round - 1)
+        notice("🔁 Time is up after \(completed) round\(completed == 1 ? "" : "s") — the loop stopped at the requested deadline. "
+               + "This is a time limit, not a claim that every improvement is complete.")
+    }
+
+    /// Run one round with a timer that cancels only that round's worker. The parent task is still the user's Stop:
+    /// a deadline is a normal end, while Stop throws CancellationError through `runTurn`.
+    private func timedTurn(_ vm: SessionVM, generation: Int, modelText: String, displayText: String,
+                           attachments: [MessageAttachment], circles: CircleWatch?, plan: SessionVM.PlanPart,
+                           deadline: Date) async throws -> RunResult? {
+        let worker = Task { @MainActor [self] in
+            try await turn(vm, generation: generation, modelText: modelText, displayText: displayText,
+                           attachments: attachments, circles: circles, plan: plan)
+        }
+        let timer = Task { @MainActor in
+            // Chunk very long deadlines: UInt64 nanoseconds cannot represent centuries, and a wake/sleep still checks
+            // the wall clock rather than assuming the timer fired on time.
+            while loopNow() < deadline {
+                let wait = min(3_600, max(0, deadline.timeIntervalSince(loopNow())))
+                do { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+                catch { return }
+            }
+            worker.cancel()
+        }
+        return try await withTaskCancellationHandler {
+            do {
+                let result = try await worker.value
+                timer.cancel()
+                return loopNow() >= deadline ? nil : result
+            } catch {
+                timer.cancel()
+                if !Task.isCancelled, loopNow() >= deadline { return nil }
+                throw error
+            }
+        } onCancel: {
+            worker.cancel()
+            timer.cancel()
+        }
+    }
+
+    private struct LoopUntilRouteError: LocalizedError {
+        let reason: String
+        var errorDescription: String? { reason }
     }
 
     /// How a goal loop ends. There is no round cap: only the model's verdict,
@@ -4089,7 +4266,7 @@ public final class AppTransport {
             guard sessions.contains(where: { $0 === vm }), isCurrentRun(vm, generation) else { return .stopped }
             // The primary became an interactive-only plan while the goal ran (the user switched it): no more
             // unattended rounds on it.
-            if let route = config.interactiveOnlyMain {
+            if let route = config.interactiveOnlyRoute(for: vm.id) {
                 let why = auto ? Self.interactiveOnlyQueueMessage(route) : Self.interactiveOnlyGoalMessage(route)
                 notice(why, error: true)
                 checkpointEnd = (.blocked, why)
@@ -4400,7 +4577,8 @@ public final class AppTransport {
                     runTasks[sessionID] = nil
                     return
                 }
-                await runTurn(vm, text: pending.text, attachments: pending.attachments, goal: pending.goal, modelText: pending.modelText)
+                await runTurn(vm, text: pending.text, attachments: pending.attachments, goal: pending.goal,
+                              loopUntil: pending.loopUntil, modelText: pending.modelText)
             }
         }
     }
@@ -4482,7 +4660,8 @@ public final class AppTransport {
         vm.worktreeSetup = nil
         vm.worktreeOptOut = true
         forgetWaitingSend(vm.id)
-        runTasks[vm.id] = Task { await runTurn(vm, text: pending.text, attachments: pending.attachments, goal: pending.goal, modelText: pending.modelText) }
+        runTasks[vm.id] = Task { await runTurn(vm, text: pending.text, attachments: pending.attachments, goal: pending.goal,
+                              loopUntil: pending.loopUntil, modelText: pending.modelText) }
     }
 
     func retryWorktreeSend(_ vm: SessionVM) {
@@ -4636,14 +4815,14 @@ public final class AppTransport {
         // Re-read what the server serves right now: the Spark can swap models
         // between turns, and the window/model id must follow.
         // A thread with a Guardian person goes to that person, whatever the main model is.
-        let route = vm.person != nil ? personRoute(for: vm) : await resolveRoute()
+        let route = vm.person != nil ? personRoute(for: vm) : await resolveRoute(sessionID: sessionID)
         let prepared = await preparedTurn
         guard isCurrentRun(vm, generation) else { throw CancellationError() }
         guard let profile = route else { throw LLMError.noModel }
         // Remembered for the turn's whole run: the Active Agents list says which model this chat is on even if
         // its engine is forgotten mid-run (the main model changing, an idle eviction). See `runRoute`.
         noteRunRoute(vm, generation, profile)
-        let window = vm.person != nil ? (profile.contextWindow ?? contextLimit()) : contextLimit()
+        let window = vm.person != nil ? (profile.contextWindow ?? contextLimit(for: sessionID)) : contextLimit(for: sessionID)
         let thinking = vm.thinking
         let skillState = prepared.skills
         // These routes run on Guardian's side, so this app's tools don't reach them. Once per chat.
@@ -4655,7 +4834,7 @@ public final class AppTransport {
         }
         let unattended = isUnattended(vm)
         // Guardian holds a chat-only route's conversation, so it has nothing to fail over to.
-        let backups = profile.isGuardianChatOnly ? [] : backupProfiles(unattended: unattended)
+        let backups = profile.isGuardianChatOnly ? [] : backupProfiles(unattended: unattended, excluding: profile.routeID)
         let key = EngineKey(profile: profile, window: window, thinking: thinking, preset: vm.preset,
                             skills: skillState.signature, computerTools: config.computerToolsEnabled,
                             browser: config.browserToolsEnabled && ludworksBrowser != nil,
@@ -4748,7 +4927,7 @@ public final class AppTransport {
             // smaller than we budgeted — learn it so the gauge and future
             // compaction use the true number.
             if case LLMError.overflow(let limit, _) = error, limit > 0,
-               let provider = config.activeProvider {
+               let provider = config.provider(for: sessionID) {
                 let ceiling = min(limit, overflowCeiling[provider.routeID] ?? limit)
                 if overflowCeiling[provider.routeID] != ceiling {
                     overflowCeiling[provider.routeID] = ceiling
@@ -5247,7 +5426,7 @@ public final class AppTransport {
     /// chat's `/skill new` run, when it is one: the route is remembered for that run (see `runRoute`), and only
     /// for it — a chat already working on a turn keeps the turn's own route.
     public func generateSkill(goal: String, from vm: SessionVM?, improving: String? = nil, run: Int? = nil) async throws -> GeneratedSkill {
-        guard let profile = await resolveRoute() else { throw LLMError.noModel }
+        guard let profile = await resolveRoute(sessionID: vm?.id) else { throw LLMError.noModel }
         if let vm, let run { noteRunRoute(vm, run, profile) }
         if let vm, transcripts[vm.id] == nil { hydrate(vm) }
         let conversation = vm.flatMap { transcripts[$0.id] } ?? []
@@ -5625,7 +5804,7 @@ public final class AppTransport {
         // The route as it is set up now (its privacy — and so whether the shield masks — and its key), not the copy
         // the chat's engine was built with: a route made masked since the last turn is masked here too. A route
         // that is gone falls back to the active one, where the chat's next turn would go.
-        var route = config.activeProvider.map(effective)
+        var route = config.provider(for: vm.id).map(effective)
         if let last = engineKeys[vm.id]?.profile,
            let stored = config.providers.first(where: { $0.routeID == last.routeID || effective($0).routeID == last.routeID }) {
             var resolved = stored
@@ -5977,7 +6156,7 @@ public final class AppTransport {
     /// The model a chat is running on: what its turn is running on (`runningModel`), else a retry's backup, else
     /// the active route's. For the sidebar's Active Agents list.
     public func modelInUse(for sessionID: String) -> String? {
-        runningModel(for: sessionID) ?? (retryRoute[sessionID] ?? activeStoredRoute.map(effective))?.model
+        runningModel(for: sessionID) ?? (retryRoute[sessionID] ?? config.storedRoute(for: sessionID).map(effective))?.model
     }
 
     /// The model the session's turn is running on right now, if a turn is in flight: the route the turn resolved
@@ -5996,8 +6175,15 @@ public final class AppTransport {
         // The run's own record first (it survives `resetRouteCache` forgetting the engine), then the engine's,
         // then a retry's; a running chat with none of those yet is answered with the active route's.
         guard let profile = runRoute[sessionID]?.profile ?? engineKeys[sessionID]?.profile
-              ?? retryRoute[sessionID] ?? activeStoredRoute.map(effective) else { return nil }
+              ?? retryRoute[sessionID] ?? config.storedRoute(for: sessionID).map(effective) else { return nil }
         return effective(profile).model
+    }
+
+    /// Active Agents: the nickname of the route this specific chat is actually running on, then its live model id.
+    public func routeLabelInUse(for sessionID: String) -> String? {
+        guard let profile = runRoute[sessionID]?.profile ?? engineKeys[sessionID]?.profile
+                ?? retryRoute[sessionID] ?? config.storedRoute(for: sessionID) else { return nil }
+        return profile.displayLabel(resolvedModel: effective(profile).model).combined
     }
 
     public func note(_ message: String) { banner = message }
@@ -6012,17 +6198,17 @@ public final class AppTransport {
 
     // MARK: - Context window
 
-    /// The active model's context budget, in tokens.
-    ///
-    /// Precedence: a user-set override in the provider config wins, then a
-    /// value learned by probing the server, then the well-known model tables,
-    /// then a conservative default. Read-only — the view calls this; side
-    /// effects (the probe) live in `ensureContextProbe`, called from the
-    /// session lifecycle, so evaluating a SwiftUI body never fires a request.
+    /// The selected chat's context budget, in tokens. Other entry points pass a session id explicitly so a
+    /// background chat never measures itself against whichever chat happens to be on screen.
     @MainActor
-    public func contextLimit() -> Int {
+    public func contextLimit() -> Int { contextLimit(for: selectedID) }
+
+    /// Precedence: a user-set override wins, then a value learned by probing the server, then the model table,
+    /// then a conservative default. Read-only; `ensureContextProbe` owns the network side effect.
+    @MainActor
+    public func contextLimit(for sessionID: String?) -> Int {
         _ = routeRevision
-        guard let provider = activeStoredRoute else { return FallbackContextWindow.defaultLimit }
+        guard let provider = config.storedRoute(for: sessionID) else { return FallbackContextWindow.defaultLimit }
         if let override = provider.contextWindow, override > 0 { return override }
         let learned: Int
         if let probed = probedContext[provider.routeID] {
@@ -6038,9 +6224,9 @@ public final class AppTransport {
 
     /// Where the current window figure came from, for `/context` and the gauge tooltip.
     @MainActor
-    public func contextSource() -> String {
+    public func contextSource(for sessionID: String? = nil) -> String {
         _ = routeRevision
-        guard let provider = activeStoredRoute else { return "default" }
+        guard let provider = config.storedRoute(for: sessionID) else { return "default" }
         if let override = provider.contextWindow, override > 0 { return "set manually in Settings" }
         if probedContext[provider.routeID] != nil { return "detected from the server" }
         if FallbackContextWindow.limit(for: effective(provider).model) != nil { return "from the built-in model table (server did not report one)" }
@@ -6050,7 +6236,32 @@ public final class AppTransport {
     /// The model id actually in use for the active route (follows a swap).
     @MainActor
     public var activeModelID: String? {
-        activeStoredRoute.map(effective)?.model
+        config.storedRoute(for: selectedID).map(effective)?.model
+    }
+
+    /// The user's nickname-first label for this chat's next turn, with the live model only as secondary detail.
+    public func routeLabel(for sessionID: String?) -> String {
+        guard let route = config.storedRoute(for: sessionID) else { return "No model" }
+        return route.displayLabel(resolvedModel: effective(route).model).title
+    }
+
+    /// Select a route for one session. A running turn keeps its client and retry route; the choice applies next turn.
+    @discardableResult
+    public func selectRoute(_ routeID: String, for sessionID: String) -> Bool {
+        guard let vm = sessions.first(where: { $0.id == sessionID }) else { return false }
+        guard config.selectRoute(routeID, for: sessionID) else { return false }
+        if !vm.running {
+            engines[sessionID] = nil
+            engineKeys[sessionID] = nil
+            retryRoute[sessionID] = nil
+        }
+        routeRevision &+= 1
+        if let route = config.storedRoute(for: sessionID) {
+            vm.note("This chat will use **\(route.displayLabel(resolvedModel: effective(route).model).combined)**"
+                    + (vm.running ? " on its next turn; the current turn stays on its existing model." : "."))
+        }
+        ensureContextProbe(for: sessionID)
+        return true
     }
 
     /// The active route as stored, without its key. What the composer reads on every redraw (the model, the window,
@@ -6082,7 +6293,24 @@ public final class AppTransport {
     @MainActor
     @discardableResult
     func resolveRoute(force: Bool = false) async -> ProviderProfile? {
-        guard let provider = config.activeProvider else { return nil }
+        await resolveRoute(force: force, sessionID: Optional<String>.none)
+    }
+
+    @MainActor
+    @discardableResult
+    func resolveRoute(force: Bool = false, sessionID: String?, pinnedRouteID: String? = nil) async -> ProviderProfile? {
+        let provider: ProviderProfile?
+        if let pinnedRouteID, let stored = config.providers.first(where: { $0.routeID == pinnedRouteID }) {
+            var resolved = stored
+            let key = config.apiKey(for: stored)
+            resolved.apiKey = key.isEmpty ? nil : key
+            provider = resolved
+        } else if pinnedRouteID != nil {
+            provider = nil
+        } else {
+            provider = config.provider(for: sessionID)
+        }
+        guard let provider else { return nil }
         let routeID = provider.routeID
         let fresh = routeInfo[routeID].map { Date().timeIntervalSince($0.at) < 15 } ?? false
         if force || !fresh {
@@ -6112,20 +6340,24 @@ public final class AppTransport {
         // it would send the person's conversation, with this app's tools, to another model. (Before the probe, so
         // its retries don't ask the main route's server anything either.)
         if sessions.first(where: { $0.id == sessionID })?.person != nil { return nil }
-        guard let profile = await resolveRoute(force: true) else { return nil }
+        guard let vm = sessions.first(where: { $0.id == sessionID }),
+              let pinned = runRouteIDs[sessionID], pinned.generation == vm.runGeneration else { return nil }
+        guard let profile = await resolveRoute(force: true, sessionID: sessionID,
+                                               pinnedRouteID: pinned.routeID) else { return nil }
         // Compare with the route the run is on now (a retry may have moved it).
         guard profile != (retryRoute[sessionID] ?? engineKeys[sessionID]?.profile) else { return nil }
         retryRoute[sessionID] = profile
         let unattended = sessions.first(where: { $0.id == sessionID }).map(isUnattended) ?? false
-        return (mainClient(profile, backups: backupProfiles(unattended: unattended), sessionID: sessionID), profile.model)
+        return (mainClient(profile, backups: backupProfiles(unattended: unattended, excluding: profile.routeID),
+                           sessionID: sessionID), profile.model)
     }
 
     // MARK: - Backups
 
     /// The routes that take over when the main model fails before answering, with their keys. Unattended work
     /// leaves out the ones whose plans allow interactive use only.
-    func backupProfiles(unattended: Bool = false) -> [ProviderProfile] {
-        config.backupRoutes.filter { !unattended || !$0.isInteractiveOnly }.map { route in
+    func backupProfiles(unattended: Bool = false, excluding routeID: String? = nil) -> [ProviderProfile] {
+        config.backupRoutes.filter { $0.routeID != routeID && (!unattended || !$0.isInteractiveOnly) }.map { route in
             var profile = route
             let key = config.apiKey(for: route)
             profile.apiKey = key.isEmpty ? nil : key
@@ -6184,14 +6416,16 @@ public final class AppTransport {
     /// learned value. Safe to call repeatedly: one in flight at a time, and a
     /// recent answer is reused.
     @MainActor
-    public func ensureContextProbe() {
-        guard let provider = config.activeProvider else { return }
+    public func ensureContextProbe() { ensureContextProbe(for: selectedID) }
+
+    public func ensureContextProbe(for sessionID: String?) {
+        guard let provider = config.provider(for: sessionID) else { return }
         let routeID = provider.routeID
         guard !probingContext.contains(routeID) else { return }
         if let info = routeInfo[routeID], Date().timeIntervalSince(info.at) < 60 { return }
         probingContext.insert(routeID)
         Task { [weak self] in
-            await self?.resolveRoute(force: true)
+            await self?.resolveRoute(force: true, sessionID: sessionID)
             self?.probingContext.remove(routeID)
         }
     }
@@ -6288,7 +6522,7 @@ public final class AppTransport {
     /// when under the trigger or when there's nothing old enough to fold.
     @MainActor
     public func compactTranscript(sessionID: String, used: Int, messages: [LLMMessage]) async -> [LLMMessage] {
-        let limit = engineKeys[sessionID]?.window ?? contextLimit()
+        let limit = engineKeys[sessionID]?.window ?? contextLimit(for: sessionID)
         guard let plan = Compaction.plan(usedTokens: used, limit: limit, transcript: messages) else {
             return messages
         }
@@ -6314,8 +6548,8 @@ public final class AppTransport {
     /// under the trigger.
     @MainActor
     private func summarize(sessionID: String, plan: Compaction.Plan) async -> String? {
-        await resolveRoute()
-        guard let profile = engineKeys[sessionID]?.profile ?? config.activeProvider.map(effective) else { return nil }
+        await resolveRoute(sessionID: sessionID)
+        guard let profile = engineKeys[sessionID]?.profile ?? config.provider(for: sessionID).map(effective) else { return nil }
         return await Compaction.summarize(client: ProviderClients.make(profile), plan: plan, model: profile.model)
     }
 

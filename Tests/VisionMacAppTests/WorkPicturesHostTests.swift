@@ -43,6 +43,8 @@ final class WorkPicturesHostTests: XCTestCase {
         config.preset = PermissionPreset.fullAccess.rawValue
         config.chatNaming = .off
         config.gitAutoSync = false
+        // Deterministic on developer Macs with Ludworks Browser installed too; browser trace parsing is tested as data.
+        config.browserToolsEnabled = false
         transport = makeTransport()
     }
 
@@ -344,7 +346,8 @@ final class WorkPicturesHostTests: XCTestCase {
         transport.mayRecordScreen = { true }
         XCTAssertFalse(transport.freeMeans(for: vm).screen)
         XCTAssertTrue(transport.freeMeans(for: vm).files)
-        XCTAssertNil(transport.showingMeans(for: vm), "picture files alone aren't worth a rule")
+        XCTAssertNil(transport.showingMeans(for: vm),
+                     "picture files alone aren't worth a rule (mode \(config.workPictures), preset \(vm.preset), route \(String(describing: config.storedRoute(for: vm.id)?.name)))")
         transport.grants(for: vm.id).grant(.observe)
         XCTAssertTrue(transport.freeMeans(for: vm).screen)
         XCTAssertEqual(transport.showingMeans(for: vm)?.screen, true)
@@ -359,10 +362,11 @@ final class WorkPicturesHostTests: XCTestCase {
         XCTAssertTrue(transport.mayActUnasked(vm))
         transport.mayRecordScreen = { true }
         config.workPictures = .ask
-        XCTAssertNil(transport.showingMeans(for: vm))
+        XCTAssertNil(transport.showingMeans(for: vm), "mode became \(config.workPictures), preset \(vm.preset)")
         config.workPictures = .automatic
         config.computerToolsEnabled = false
-        XCTAssertFalse(transport.freeMeans(for: vm).any)
+        XCTAssertFalse(transport.freeMeans(for: vm).any,
+                       "computer tools \(config.computerToolsEnabled), mode \(config.workPictures), preset \(vm.preset), route \(String(describing: config.storedRoute(for: vm.id)?.name))")
     }
 
     func testAnAgentThatNeverShowsItIsNotAskedForever() async throws {

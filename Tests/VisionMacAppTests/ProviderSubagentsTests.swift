@@ -222,6 +222,47 @@ final class ProviderSubagentsTests: XCTestCase {
         XCTAssertNil(ProviderEditor.tidied(draft).subagentModel, "the same model again is the same as none")
     }
 
+    // MARK: Route identity and display names
+
+    func testSameProviderEndpointCanLeadWithEitherOfTwoModels() {
+        let first = hosted("My provider")
+        var second = first
+        second.model = "z-ai/glm-4.6-air"
+        let c = config([first, second])
+
+        XCTAssertEqual(c.providers.count, 2, "the same nickname and endpoint do not collapse different models")
+        XCTAssertEqual(Set(c.providers.map(\.routeID)).count, 2)
+        c.makeMain(second.routeID)
+        XCTAssertEqual(c.mainRoute, second)
+        XCTAssertEqual(c.activeProvider?.model, second.model)
+        c.makeMain(first.routeID)
+        XCTAssertEqual(c.mainRoute, first)
+        XCTAssertEqual(c.activeProvider?.model, first.model)
+
+        var sameModelAnotherNickname = first
+        sameModelAnotherNickname.name = "Overflow provider"
+        XCTAssertNotEqual(sameModelAnotherNickname.routeID, first.routeID, "the model id alone is not route identity")
+    }
+
+    func testModelLabelsPutTheNicknameFirstAndTheLiveModelSecond() {
+        var route = hosted("Work provider")
+        XCTAssertEqual(route.displayName, "Work provider")
+        var label = route.displayLabel()
+        XCTAssertEqual(label.title, "Work provider")
+        XCTAssertEqual(label.model, "z-ai/glm-4.6")
+        XCTAssertEqual(label.combined, "Work provider · z-ai/glm-4.6")
+
+        label = route.displayLabel(resolvedModel: "server/model-now-serving")
+        XCTAssertEqual(label.title, "Work provider")
+        XCTAssertEqual(label.model, "server/model-now-serving", "a live server id replaces the stale configured one")
+        XCTAssertEqual(route.routeID, hosted("Work provider").routeID, "presentation never changes route identity")
+
+        route.name = "z-ai/glm-4.6"
+        XCTAssertNil(route.displayLabel().model, "do not repeat a nickname that is already the model id")
+        route.name = "  "
+        XCTAssertEqual(route.displayLabel().title, "z-ai/glm-4.6", "an unnamed route still has a useful label")
+    }
+
     // MARK: Another model on the same provider
 
     func testAnotherModelDoesNotInheritWhatDescribesTheRoutesOwn() {

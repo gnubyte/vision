@@ -8,6 +8,7 @@ final class WorkspaceModeTests: XCTestCase {
         XCTAssertEqual(WorkspaceMode.chat.modeShowing(isAgent: true, inCode: false), .agent)
         XCTAssertEqual(WorkspaceMode.code.modeShowing(isAgent: true, inCode: false), .agent)
         XCTAssertEqual(WorkspaceMode.automations.modeShowing(isAgent: true, inCode: false), .agent)
+        XCTAssertEqual(WorkspaceMode.wanda.modeShowing(isAgent: true, inCode: false), .agent)
         XCTAssertNil(WorkspaceMode.agent.modeShowing(isAgent: true, inCode: false), "already there")
     }
 
@@ -16,6 +17,8 @@ final class WorkspaceModeTests: XCTestCase {
         XCTAssertEqual(WorkspaceMode.agent.modeShowing(isAgent: false, inCode: true), .code)
         XCTAssertEqual(WorkspaceMode.automations.modeShowing(isAgent: false, inCode: true), .code)
         XCTAssertEqual(WorkspaceMode.automations.modeShowing(isAgent: false, inCode: false), .chat)
+        XCTAssertEqual(WorkspaceMode.wanda.modeShowing(isAgent: false, inCode: true), .code)
+        XCTAssertEqual(WorkspaceMode.wanda.modeShowing(isAgent: false, inCode: false), .chat)
     }
 
     func testChatAndCodeModeKeepAnyChatTheyCanDraw() {
@@ -30,6 +33,8 @@ final class WorkspaceModeTests: XCTestCase {
         XCTAssertFalse(WorkspaceMode.code.cannotShow(isAgent: true))
         // Automations keeps its own screen: a chat selected meanwhile doesn't pull you out of it.
         XCTAssertFalse(WorkspaceMode.automations.cannotShow(isAgent: false))
+        // Wanda also keeps its own screen while a background chat is selected.
+        XCTAssertFalse(WorkspaceMode.wanda.cannotShow(isAgent: false))
         XCTAssertFalse(WorkspaceMode.agent.cannotShow(isAgent: true))
     }
 
@@ -61,10 +66,17 @@ final class WorkspaceModeTests: XCTestCase {
         XCTAssertEqual(WorkspaceMode.chat.opens(from: .automations, left: .chat("a"), chatsLeftAt: .chat("a")), .whatIsOpen)
     }
 
+    func testWandaKeepsNoNewChatBehindItAndRestoresTheChatSide() {
+        XCTAssertEqual(WorkspaceMode.wanda.opens(from: .chat, left: .newChat, chatsLeftAt: .newChat), .nothing)
+        XCTAssertEqual(WorkspaceMode.wanda.opens(from: .code, left: .chat("a"), chatsLeftAt: .chat("a")), .whatIsOpen)
+        XCTAssertEqual(WorkspaceMode.chat.opens(from: .wanda, left: nil, chatsLeftAt: .newChat), .newChat(plain: false))
+        XCTAssertEqual(WorkspaceMode.chat.opens(from: .wanda, left: .chat("a"), chatsLeftAt: .chat("a")), .whatIsOpen)
+    }
+
     /// A new chat without a project, left in Chat mode with a project open: what was typed there is in no other box, so
     /// that is the kind that comes back, whatever was on screen in between (in code mode, a new chat in the project).
     func testAChatWithoutAProjectComesBackAsOne() {
-        for between in [WorkspaceMode.code, .agent, .automations] {
+        for between in [WorkspaceMode.code, .agent, .wanda, .automations] {
             XCTAssertEqual(WorkspaceMode.chat.opens(from: between, left: .newChat, chatsLeftAt: .newChat, plainInChat: true),
                            .newChat(plain: true), "back from \(between)")
         }

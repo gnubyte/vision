@@ -31,9 +31,11 @@ struct PendingWorktreeSend {
     /// What the user typed, which names the branch.
     var prompt: String
     /// Set for a `/goal`: the turn keeps at it round after round.
-    var goal: String?
+    var goal: String? = nil
+    /// Set for `/loopuntil`: the absolute deadline and task survive worktree creation.
+    var loopUntil: LoopUntilRequest? = nil
     /// What goes back in the composer when the message is taken back.
-    var draft: String { goal != nil ? "/goal " + prompt : prompt }
+    var draft: String { loopUntil?.command ?? (goal != nil ? "/goal " + prompt : prompt) }
     /// What names the branch: the words, without the lines a chip or a recalled picture adds ("Attached file: /…"),
     /// so a message of only an attachment gets the default name rather than one made of a local path.
     var branchPrompt: String {

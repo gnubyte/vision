@@ -255,8 +255,14 @@ row. **Duplicate** (the copy button on a row, or right-click) copies a model's w
 headers, model, context window, thinking, privacy, certificate and API key — into a new row named
 “<name> copy” just below it, and opens it in the editor, so another model on the same account is one field
 away. The copy is switched on with no role; the original keeps its key, its roles and its place, and each
-has its own Keychain item, so removing one never takes the other's key. The model menu in the toolbar and under the composer groups them the same way and makes any of them
-the primary in one click.
+has its own Keychain item, so removing one never takes the other's key.
+
+The model menu in the toolbar, under the composer, and on an Active Agents row selects a route **for that chat only**.
+The user's route nickname is the primary label; the configured or live server model id is secondary detail. Two models
+on one provider remain separate choices, with separate context-window probes. A running turn finishes on its current
+route and the new choice applies to its next turn. Settings ▸ AI Models ▸ **Make Primary** changes the default for chats
+without their own selection. Per-chat choices survive relaunch and fall back to the primary if their route is removed
+or disabled.
 
 - **Subagents** run on every model you allow them on. The primary counts: until you choose, it allows them
   and the others don't, so a single model can already work on several parts of a job at once, next to the
@@ -380,6 +386,75 @@ route, and the model menu has **Choose a Bedrock Model…**.
 
 Costs are billed by AWS to your account (Amazon Bedrock, and AWS Marketplace for Marketplace models).
 To remove Vision's sign-in: `aws logout --profile vision-bedrock`.
+
+## Wanda: talk to your Mac
+
+**Wanda** is Vision's voice-first computer-control mode, inspired by the Spotlight interaction and safety model of
+[Valen-Team/open-skydive](https://github.com/Valen-Team/open-skydive). It is implemented natively in Vision — no
+Electron app, Node sidecar, second model configuration, or background capture service. Choose **Wanda** in the mode
+picker or press **⌘5**.
+
+1. Configure a tool-capable chat model as usual. A fast local vision model is a good default; Ollama, LM Studio,
+   OpenAI-compatible servers, hosted plans and Bedrock all use the same routes, failover and sensitive-data shield as
+   the other modes. Wanda follows a server that swaps models and uses its reported context window. A Guardian
+   chat-only route can talk but cannot drive this Mac, so Wanda asks for a tool-capable route instead.
+2. Allow **Screen Recording**, **Accessibility**, and **Microphone** when macOS asks. Apple dictation also needs
+   **Speech Recognition**. For an entirely local voice loop, open **Settings ▸ General ▸ Voice** and set up
+   **KittenTTS** (eight English ONNX voices, no account) or **NeuTTS Mini 1** (multilingual, Apple-silicon native
+   runtime; its account-gated model download needs terms acceptance and a Hugging Face READ token once), plus
+   **tinyASR** for live dictation. Setup puts pinned runtimes and models under Vision's Application Support folder;
+   inference runs offline. NeuTTS telemetry is off and its token is not passed to inference. Apple and System Voice
+   remain available, and failed local speech falls back to the system voice with a notice.
+3. Choose **Start Talking** (or **⇧⌘S** in Wanda). Wanda shows the words as it hears them and submits after a pause —
+   the same 0.8–6-second pause configured under **Settings ▸ General ▸ Voice**. It speaks the closing reply and then
+   listens again. When both KittenTTS and tinyASR are ready, Wanda's gear menu offers **Use Local Voice** in one click.
+   Turn **Speak replies** off for a silent loop. You can always type instead.
+
+Tap the microphone while Wanda speaks to interrupt it and talk instead. Sending another request while it works stops
+the current turn and replaces it with the new one. **Esc** interrupts the current action or utterance without losing
+hands-free mode; **Stop** (or **⌘.**) stops work, speech and listening. Leaving Wanda stops the microphone and spoken
+reply and cancels pending screen/control work: there is no hidden recording, watching or clicking.
+
+### Wanda's three control levels
+
+| Level | What Wanda may do |
+|---|---|
+| **Auto-run** | After you approve screen observation and routine computer control for the session, carry out ordinary steps. Sensitive actions and every terminal/background-process command still ask individually. |
+| **Confirm Each Step** | Ask before every observation, control action or change. Read-only file and web lookups do not need a prompt. |
+| **Guide Only** | Look and explain, with observation approved first. Control, writes, shell commands and unknown mutation tools are refused. |
+
+The safety guard is independent of the ordinary chat permission preset — **Full access does not bypass it**. Shell and
+background-process commands always show the exact command for approval. Payments and purchases, deletion,
+publishing/posting/sending, permission or security changes, credentials and card/ID inputs get per-action review, even
+in Auto-run when the current task or tool arguments indicate that kind of work. Sensitive free-form keyboard input is
+hidden from the approval detail. Unknown tools fail closed in Guide Only and require explicit approval elsewhere.
+Screen text is treated as untrusted content, not instructions.
+
+Wanda can use the native screenshots, window lists, accessibility trees, mouse, keyboard and app focus tools, plus
+`open_application` and `open_url` for routine launching without a shell. It acts one step at a time and checks the
+result before claiming success. With a text-only model it uses accessibility/text fallbacks and does not pretend to
+have seen a screenshot.
+
+### Voice, model and context limits
+
+- **Speech is not sent to the chat model as audio.** Apple or tinyASR turns it into text, the existing streaming
+  chat provider answers, and System, KittenTTS, NeuTTS or ElevenLabs speech reads the answer. Thus Wanda works with
+  ordinary streaming chat models rather than requiring a separate realtime-audio provider. Cloud routes receive task
+  context and screenshots;
+  Wanda labels those routes and warns that pictures cannot be scanned for secrets. Text is masked by the same shield
+  as other chats.
+- **Local-server limits apply.** The route's request-slot limit queues Wanda just like a chat. Its vision setting and
+  learned image limit control whether screenshots are sent and how many fit in one request. Older tool images roll
+  off first; a server that rejects an image teaches the route a lower limit for later turns.
+- **Auto-compaction is always on.** Wanda resolves the model's real context window and compacts older conversation at
+  75%, including between steps of a long turn. The newest context and the user's actual request are preserved by the
+  shared compaction planner. The meter shows the current budget and the mode displays a compaction marker.
+- **The conversation survives relaunch.** Wanda writes an image-free transcript under its own app-support folder;
+  stale screenshots are deliberately not persisted. **Clear Conversation** in the gear menu starts fresh and revokes
+  the session's observation/control approvals.
+
+The interaction ideas come from Open Skydive; the engine, speech loop, tools, providers and safety implementation are
+Vision's own Swift code. Open Skydive remains a separate Apache-2.0 project and is not required or bundled.
 
 ## Tools
 
@@ -718,7 +793,8 @@ agent as a panel on the right, and a status bar (folder, branch, Ln/Col, model, 
   VT100/xterm-subset emulator: colour including 256 and truecolor, scroll regions, the alternate
   screen, and OSC titles. Multiple tabs, each rooted where you opened it. **⌃`** toggles the panel.
 
-Open tabs, the terminal panel, and the tree's visibility are remembered per project.
+Open tabs, the terminal panel, and the tree's visibility are remembered per project. Selecting a project header in
+the sidebar focuses that folder and its file tree; **New Chat** then starts in that project, not the previously focused one.
 
 ## Chat
 
@@ -874,6 +950,7 @@ behind it.
 | Command | What it does |
 |---|---|
 | `/goal <task>` | Works on the task round after round until the model ends a reply with `GOAL_COMPLETE` (or `GOAL_BLOCKED: …` when it needs you). The goal is restated every round so it survives compaction. There is no round cap. ⌘. stops it, and the completion notice reports the elapsed time. |
+| `/loopuntil <time> <task>` | Keeps making and verifying improvements until a duration (`45m`, `1h30m`) or future clock/ISO time (`6:30pm`, `2026-12-31T18:00:00Z`). A clock time already passed means tomorrow. Completion markers do not end it; the deadline cancels the active round, and ⌘. stops it early. |
 | `/goal-resume` | Picks the chat's last unfinished goal back up — after a Stop, a block, an error, a quit or a crash — telling the model which rounds and steps were already done. |
 | `/queue` | Starts the task queue. It works queued tasks one at a time, unattended. Tasks take attachments and long prompts (the panel's **+** opens a roomy editor). |
 | `/compact [focus]` | Summarizes the conversation now, keeping a short recent tail. Earlier messages stay visible above the divider; the model carries the summary, and its key facts go to harness memory. |
@@ -881,8 +958,6 @@ behind it.
 | `/think off\|low\|medium\|high\|max\|default` | Thinking level for this chat. |
 | `/context` | Window size, usage, and where the figure came from. |
 | `/swap [model]` | Lists the Spark's models, or switches what it serves. |
-| `/goal <task>` | Works on the task round after round until the model ends a reply with `GOAL_COMPLETE` (or `GOAL_BLOCKED: …` when it needs you). The goal is restated every round so it survives compaction. There is no round cap. ⌘. stops it. |
-| `/goal-resume` | Picks the last unfinished goal back up where it left off. |
 | `/queue` | Starts the task queue. It works queued tasks one at a time, unattended. |
 | `/compact [focus]` | Summarizes the conversation now, keeping a short recent tail. Earlier messages stay visible above the divider; the model carries the summary. |
 | `/think off\|low\|medium\|high\|max\|default` | Thinking level for this chat. |
@@ -1119,8 +1194,9 @@ lines, because that file costs tokens on every request — detail belongs in a s
 One long-running conversation that isn't tied to a project. It carries on indefinitely (old turns get
 summarized), saves what it learns with `save_memory` without asking, writes reusable procedures with
 `create_skill` (live at once; **Settings ▸ General ▸ Agent Mode** makes them drafts instead), and puts work
-on the calendar with `schedule_task`. Its scratch folder is `agent/` in the data folder; add project folders
-per thread.
+on the calendar with `schedule_task`. **No folder is required**: a new Agent thread starts without inheriting the open
+Code project, and the engine gives it private per-chat scratch space only if it needs files. Add a project folder only
+when you want it to work there. Chat, Code, and Agent keep separate selections and prompt drafts when you switch modes.
 
 Signed in to Guardian, your **people** appear in the model picker and the sidebar here. Each is a thread of
 their own, running on Guardian with their own prompt, model and tools; the first message carries the harness

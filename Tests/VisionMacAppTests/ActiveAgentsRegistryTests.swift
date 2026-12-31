@@ -123,7 +123,7 @@ final class ActiveAgentsRegistryTests: XCTestCase {
         XCTAssertEqual(registry.count, 0)
         try await waitUntil { registry.count == 1 }
         XCTAssertEqual(registry.agents.first?.sessionID, vm.id)
-        XCTAssertEqual(registry.agents.first?.model, "stub-model")
+        XCTAssertEqual(registry.agents.first?.model, "stub · stub-model")
 
         vm.running = false
         try await waitUntil { registry.count == 0 }
@@ -144,17 +144,17 @@ final class ActiveAgentsRegistryTests: XCTestCase {
 
     // MARK: A running chat keeps its own model when the main model changes
 
-    /// Picking a model for another chat makes it the app-wide main route and forgets every chat's engine
-    /// (`makeMain` + `resetRouteCache`, what `ModelPicker` does). A chat already running a turn must still be
-    /// listed with the model its turn is on, not the new main model it isn't running on.
+    /// Changing the app-wide primary in Settings and rebuilding route caches must not relabel an existing turn.
+    /// Chat-local model picks use `selectRoute` instead and are covered separately.
     func testARunningChatKeepsItsOwnModelWhenTheMainModelChanges() async throws {
         OpenAIClient.protocolClassesForTesting = [FakeModelServer.self]
         defer { OpenAIClient.protocolClassesForTesting = nil }
         // The first chat's turn stays in flight (a slow reply), so it is still listed when the main model changes.
         FakeModelServer.reset { _, _ in .slow(30, "Done.\nGOAL_COMPLETE") }
         let config = transport.config
-        config.store(.init(kind: .openAICompat, name: "second", baseURL: "http://second.test/v1",
-                           model: "second-model"))
+        let second = ProviderProfile(kind: .openAICompat, name: "second", baseURL: "http://second.test/v1",
+                                     model: "second-model")
+        config.store(second)
 
         // A code-mode chat, mid-turn on the stub model (its engine built with it while it was the main route).
         let vm = transport.newSession(cwd: nil, select: false)
@@ -167,16 +167,16 @@ final class ActiveAgentsRegistryTests: XCTestCase {
         // The turn's route is resolved (and remembered for the run) shortly after it starts; wait for it to show.
         try await waitUntil { self.transport.runningModel(for: vm.id) != nil }
         try await waitUntil { registry.count == 1 }
-        XCTAssertEqual(registry.agents.first?.model, "stub-model")
+        XCTAssertEqual(registry.agents.first?.model, "stub · stub-model")
 
         // Now the main model changes to the other chat's pick (the way the picker does it). The running chat's
         // engine is forgotten with every other chat's, but its turn's route is remembered: it keeps its own model.
-        config.makeMain("second")
+        config.makeMain(second.routeID)
         transport.resetRouteCache()
         XCTAssertEqual(transport.runningModel(for: vm.id), "stub-model",
                        "the ongoing turn keeps the model it is running on")
         XCTAssertEqual(transport.modelInUse(for: vm.id), "stub-model")
-        try await waitUntil { registry.agents.first?.model == "stub-model" }
+        try await waitUntil { registry.agents.first?.model == "stub · stub-model" }
         transport.stopAll()
     }
 
@@ -189,12 +189,13 @@ final class ActiveAgentsRegistryTests: XCTestCase {
         defer { OpenAIClient.protocolClassesForTesting = nil }
         FakeModelServer.reset { _, _ in .slow(30, "Done.\nGOAL_COMPLETE") }
         let config = transport.config
-        config.store(.init(kind: .openAICompat, name: "second", baseURL: "http://second.test/v1",
-                           model: "second-model"))
+        let second = ProviderProfile(kind: .openAICompat, name: "second", baseURL: "http://second.test/v1",
+                                     model: "second-model")
+        config.store(second)
         let vm = transport.newSession(cwd: nil, select: false)
         XCTAssertTrue(transport.send("hello", sessionID: vm.id))
         try await waitUntil { self.transport.runningModel(for: vm.id) != nil }
-        config.makeMain("second")
+        config.makeMain(second.routeID)
         transport.resetRouteCache()
         XCTAssertEqual(transport.modelInUse(for: vm.id), "stub-model")
         transport.stopAll()
@@ -203,5 +204,79 @@ final class ActiveAgentsRegistryTests: XCTestCase {
         try await waitUntil { !vm.running }
         XCTAssertEqual(transport.modelInUse(for: vm.id), transport.activeModelID)
         XCTAssertEqual(transport.activeModelID, "stub-model")
+    }
+
+    func testTwoChatsUseDifferentModelsFromTheSameProviderAndChoicePersists() async throws {
+        OpenAIClient.protocolClassesForTesting = [FakeModelServer.self]
+        defer { OpenAIClient.protocolClassesForTesting = nil }
+        FakeModelServer.reset { _, _ in .text("ok") }
+        FakeModelServer.models = #"{"data":[{"id":"stub-model","max_model_len":8192},{"id":"other-model","max_model_len":16384}]}"#
+        let config = transport.config
+        let other = ProviderProfile(kind: .openAICompat, name: "My Qwen", baseURL: "http://stub.test/v1", model: "other-model")
+        config.store(other)
+        let first = transport.newSession(cwd: nil)
+        let second = transport.newSession(cwd: nil)
+        XCTAssertTrue(transport.selectRoute(other.routeID, for: second.id))
+        XCTAssertEqual(config.activeRoute, ProviderProfile.routeID(name: "stub", model: "stub-model"),
+                       "the primary and the first chat do not change")
+        XCTAssertEqual(config.storedRoute(for: first.id)?.model, "stub-model")
+        XCTAssertEqual(config.storedRoute(for: second.id)?.model, "other-model")
+        XCTAssertEqual(transport.routeLabel(for: second.id), "My Qwen")
+
+        transport.send("from first", sessionID: first.id)
+        try await waitUntil { FakeModelServer.seen.contains { $0.lastUser == "from first" } && !first.running }
+        transport.send("from second", sessionID: second.id)
+        try await waitUntil { FakeModelServer.seen.contains { $0.lastUser == "from second" } && !second.running }
+        XCTAssertEqual(FakeModelServer.seen.first { $0.lastUser == "from first" }?.model, "stub-model")
+        XCTAssertEqual(FakeModelServer.seen.first { $0.lastUser == "from second" }?.model, "other-model")
+        XCTAssertEqual(transport.contextLimit(for: first.id), 8_192)
+        XCTAssertEqual(transport.contextLimit(for: second.id), 16_384)
+
+        let reopened = AppConfig(defaults: UserDefaults(suiteName: defaultsSuite)!, secrets: MemorySecretStore())
+        XCTAssertEqual(reopened.storedRoute(for: second.id)?.routeID, other.routeID)
+        config.setEnabled(other.routeID, false)
+        XCTAssertEqual(config.storedRoute(for: second.id)?.routeID, ProviderProfile.routeID(name: "stub", model: "stub-model"),
+                       "a disabled override falls back safely")
+    }
+
+    func testSelectingOneRunningChatsNextRouteDoesNotResetAnotherChatsClient() async throws {
+        OpenAIClient.protocolClassesForTesting = [FakeModelServer.self]
+        defer { OpenAIClient.protocolClassesForTesting = nil }
+        FakeModelServer.reset { _, _ in .slow(30, "done") }
+        let other = ProviderProfile(kind: .openAICompat, name: "Other", baseURL: "http://other.test/v1", model: "other-model")
+        transport.config.store(other)
+        let running = transport.newSession(cwd: nil)
+        let selected = transport.newSession(cwd: nil)
+        transport.send("keep running", sessionID: running.id)
+        try await waitUntil { self.transport.runningModel(for: running.id) == "stub-model" }
+        XCTAssertTrue(transport.selectRoute(other.routeID, for: selected.id))
+        XCTAssertEqual(transport.runningModel(for: running.id), "stub-model")
+        XCTAssertEqual(transport.config.activeRoute, ProviderProfile.routeID(name: "stub", model: "stub-model"))
+        transport.stopAll()
+    }
+
+    func testNextTurnRouteChoiceCannotRerouteTheCurrentTurnAfterFailure() async throws {
+        OpenAIClient.protocolClassesForTesting = [FakeModelServer.self]
+        defer { OpenAIClient.protocolClassesForTesting = nil }
+        let other = ProviderProfile(kind: .openAICompat, name: "Other", baseURL: "http://other.test/v1", model: "other-model")
+        transport.config.store(other)
+        transport.retryPolicy = RetryPolicy(delay: { _ in 0.05 })
+        FakeModelServer.reset { seen, _ in
+            if seen.host == "stub.test" && FakeModelServer.seen.filter({ $0.host == "stub.test" }).count == 1 {
+                return .http(500, "temporary")
+            }
+            return .text("Recovered on the original route.")
+        }
+        let vm = transport.newSession(cwd: nil)
+        transport.send("stay on this run's route", sessionID: vm.id)
+        try await waitUntil { FakeModelServer.seen.contains { $0.host == "stub.test" } }
+        // Change this chat's next-turn route while the current request is recovering. This is not permission to move
+        // the existing transcript to another server.
+        XCTAssertTrue(transport.selectRoute(other.routeID, for: vm.id))
+        try await waitUntil { !vm.running && vm.entries.contains { $0.message?.text == "Recovered on the original route." } }
+        let chatRequests = FakeModelServer.seen.filter { $0.lastUser.contains("stay on this run's route") || $0.host == "other.test" }
+        XCTAssertTrue(chatRequests.allSatisfy { $0.host == "stub.test" })
+        XCTAssertFalse(FakeModelServer.seen.contains { $0.host == "other.test" })
+        XCTAssertEqual(transport.config.storedRoute(for: vm.id)?.routeID, other.routeID)
     }
 }

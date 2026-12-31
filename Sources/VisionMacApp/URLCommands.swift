@@ -242,13 +242,15 @@ final class URLCommandHandler: NSObject {
             let trusted = VisionURLCommand.senderMayStartWithoutAsking(senderBundleID)
             if !trusted {
                 // Where it will really run: with no project named, code mode works in the open project.
-                let plan = AgentLaunchPlan.make(request, currentProject: model.project?.path, agentFolder: "")
+                let plan = AgentLaunchPlan.make(request, currentProject: model.project?.path)
                 // And that is where it runs: the open project can change while the alert waits (the app following a
                 // chat into its new worktree), so the folder shown is pinned into the request.
                 if request.projectPath == nil, !plan.isAgentThread, plan.bucket == .code, let cwd = plan.cwd {
                     request.projectPath = cwd
                 }
-                let place = plan.isAgentThread ? "in an Agent thread (its own folder)"
+                let place = plan.isAgentThread
+                    ? plan.cwd.map { "in an Agent thread with \(URL(fileURLWithPath: $0).lastPathComponent) (\($0))" }
+                        ?? "in an Agent thread (no folder required)"
                     : plan.cwd.map { "in \(URL(fileURLWithPath: $0).lastPathComponent) (\($0))" } ?? "without a project"
                 guard await confirm(request, place: place, senderName: senderName) else { return }
             }

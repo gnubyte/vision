@@ -26,7 +26,7 @@ enum AgentLauncher {
 
 /// Where a launched agent's chat lives, worked out from the request alone (no app state), so it can be tested.
 struct AgentLaunchPlan: Equatable {
-    /// The chat's folder: a project, the agent's own folder, or nil (a chat without a project).
+    /// The explicitly chosen project/folder, or nil for a session without one.
     var cwd: String?
     /// Which history a project chat is listed in.
     var bucket: SessionVM.HistoryBucket
@@ -35,13 +35,15 @@ struct AgentLaunchPlan: Equatable {
     /// What is sent: the prompt, or `/goal <prompt>`.
     var text: String
 
-    static func make(_ request: AgentLaunchRequest, currentProject: String?, agentFolder: String) -> AgentLaunchPlan {
+    static func make(_ request: AgentLaunchRequest, currentProject: String?) -> AgentLaunchPlan {
         let text = request.asGoal ? "/goal \(request.prompt)" : request.prompt
         // No mode named: code when there is a project to work in (the one asked for, else the open one).
         let mode = request.mode ?? (request.projectPath ?? currentProject != nil ? .code : .chat)
         switch mode {
         case .agent:
-            return AgentLaunchPlan(cwd: agentFolder, bucket: .chat, isAgentThread: true, text: text)
+            // Agent mode never inherits the open Code project. A folder on the request was explicitly chosen and is
+            // honored; without one the thread stays folderless.
+            return AgentLaunchPlan(cwd: request.projectPath, bucket: .chat, isAgentThread: true, text: text)
         case .code:
             // Code mode with no project to work in is a chat without one.
             guard let folder = request.projectPath ?? currentProject else {
@@ -51,6 +53,12 @@ struct AgentLaunchPlan: Equatable {
         case .chat:
             return AgentLaunchPlan(cwd: request.projectPath, bucket: .chat, isAgentThread: false, text: text)
         }
+    }
+
+    /// Source compatibility for the URL-confirmation caller. The old shared Agent folder is deliberately ignored;
+    /// explicit folders now travel on the request itself.
+    static func make(_ request: AgentLaunchRequest, currentProject: String?, agentFolder: String) -> AgentLaunchPlan {
+        make(request, currentProject: currentProject)
     }
 }
 
@@ -99,16 +107,12 @@ extension AppModel {
         guard config.isConfigured else {
             return .failed("\(AppIdentity.name) has no model set up yet — open it and finish setting up first.")
         }
-        let agentFolder = AppPaths.support.appendingPathComponent("agent", isDirectory: true)
-        let plan = AgentLaunchPlan.make(request, currentProject: project?.path, agentFolder: agentFolder.path)
+        let plan = AgentLaunchPlan.make(request, currentProject: project?.path)
+        let session: SessionVM
         if plan.isAgentThread {
-            try? FileManager.default.createDirectory(at: agentFolder, withIntermediateDirectories: true)
-        }
-        let session = transport.newSession(cwd: plan.cwd, select: false)
-        if plan.isAgentThread {
-            session.isAgent = true
-            transport.log.updateMeta(session.id) { $0.kind = "agent" }
+            session = transport.newAgentSession(cwd: plan.cwd, select: false)
         } else {
+            session = transport.newSession(cwd: plan.cwd, select: false)
             transport.setBucket(plan.bucket, of: session)
         }
         // A refused send leaves a note in the new chat saying why (the server is switching models, …).

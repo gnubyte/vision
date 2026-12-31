@@ -548,6 +548,15 @@ public final class SessionVM: Identifiable {
         public var text: String
         public var round: Int
         public var started: Date = .now
+        /// Non-nil only for `/loopuntil`: the banner and Active Agents describe a timed loop, not a model-ended goal.
+        public var deadline: Date?
+
+        public init(text: String, round: Int, started: Date = .now, deadline: Date? = nil) {
+            self.text = text
+            self.round = round
+            self.started = started
+            self.deadline = deadline
+        }
     }
 
     public struct RetryState: Hashable, Sendable {

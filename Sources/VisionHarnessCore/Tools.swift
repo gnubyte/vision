@@ -407,6 +407,13 @@ public struct ToolRegistry: Sendable {
         return ToolRegistry(tools: tools)
     }
 
+    /// The file/web subset Wanda wraps in its independent safety guard. Kept here because the concrete tool
+    /// initializers are core-internal; the app chooses the control modes and adds machine/process actions.
+    public static func wandaFileTools() -> [any ToolExecutor] {
+        [ReadFileTool(), WriteFileTool(), EditTool(), ListDirectoryTool(), ReadManyFilesTool(),
+         GlobTool(), GrepTool(), RunShellCommandTool(), WebFetchTool()]
+    }
+
     /// Tools for background subagents (the `agent` tool starts them with
     /// run_in_background). Added by the app next to a `BackgroundAgents` pool.
     public static func backgroundAgentTools() -> [any ToolExecutor] {

@@ -30,6 +30,17 @@ enum DictationTarget {
     case textView(NSTextView)
     /// A closure, given everything heard so far each time it changes; `final` is true once, when listening stops.
     case handler(@MainActor (_ text: String, _ final: Bool) -> Void)
+    /// A hands-free conversation: a pause submits the utterance through `submit`, independently of the ordinary
+    /// composer's "send on silence" preference. Wanda uses this; the two closures have the same ownership rules.
+    case conversation(@MainActor (_ text: String, _ final: Bool) -> Void,
+                      submit: @MainActor () -> Void)
+}
+
+enum DictationEngine: String, CaseIterable, Sendable {
+    case apple
+    case tinyASR = "tinyasr"
+
+    var label: String { self == .apple ? "Apple" : "tinyASR" }
 }
 
 /// The voice-input settings, in UserDefaults (Settings ▸ General ▸ Voice).
@@ -39,6 +50,12 @@ enum DictationSettings {
     static let sendOnSilenceKey = "Vision.dictation.sendOnSilence"
     static let silenceSecondsKey = "Vision.dictation.silenceSeconds"
     static let voiceSendKey = "Vision.dictation.voiceSend"
+    static let engineKey = "Vision.dictation.engine"
+
+    static var engine: DictationEngine { engine(in: .standard) }
+    static func engine(in defaults: UserDefaults) -> DictationEngine {
+        DictationEngine(rawValue: defaults.string(forKey: engineKey) ?? "") ?? .apple
+    }
 
     static var localeIdentifier: String { UserDefaults.standard.string(forKey: localeKey) ?? "" }
     static var preferOnDevice: Bool { UserDefaults.standard.object(forKey: preferOnDeviceKey) as? Bool ?? true }
@@ -79,6 +96,9 @@ final class DictationController {
     private(set) var sendsByItself = false
 
     var isActive: Bool { phase != .idle }
+    /// Whether the active target is Wanda's hands-free conversation rather than an ordinary composer or menu-bar
+    /// handler. Wanda uses this to avoid cancelling somebody else's dictation while its own view disappears.
+    var isConversationActive: Bool { isActive && target is ConversationSink }
 
     /// Opens a new chat for `.newChat`; installed by the app (it needs the AppModel).
     @ObservationIgnored var openNewChat: (@MainActor () -> Void)?
@@ -87,6 +107,8 @@ final class DictationController {
     @ObservationIgnored private var target: Sink?
     @ObservationIgnored private var transcript = DictationTranscript()
     @ObservationIgnored private var recognizer: SFSpeechRecognizer?
+    @ObservationIgnored private var localASR: LocalASRClient?
+    @ObservationIgnored private let localAudioQueue = DispatchQueue(label: "vision.dictation.tinyasr", qos: .userInitiated)
     @ObservationIgnored private let audio = DictationAudio()
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var requests: [Int: SFSpeechAudioBufferRecognitionRequest] = [:]
@@ -148,19 +170,24 @@ final class DictationController {
     private func begin(_ requested: DictationTarget, attempt: Int) async {
         // Still this start, not stopped (or stopped and started again) while it waited.
         var current: Bool { phase == .starting && self.attempt == attempt }
-        // The permissions first: each asks once, then answers from System Settings.
-        if let problem = await Self.authorize() {
+        let engine = DictationSettings.engine
+        // tinyASR needs the microphone only: it never asks for or uses Apple's Speech Recognition permission.
+        if let problem = await Self.authorize(requireSpeech: engine == .apple) {
             if current { fail(problem.message, permission: problem.permission) }
             return
         }
         guard current else { return }
-        guard let recognizer = Self.makeRecognizer() else {
-            fail("Voice input doesn't support \(Self.languageName(DictationSettings.locale)). Pick another language in Settings ▸ General ▸ Voice.")
-            return
-        }
-        guard recognizer.isAvailable else {
-            fail("Speech recognition isn't available right now — it may need a network connection for \(Self.languageName(recognizer.locale)).")
-            return
+        var recognizer: SFSpeechRecognizer?
+        if engine == .apple {
+            recognizer = Self.makeRecognizer()
+            guard let recognizer else {
+                fail("Voice input doesn't support \(Self.languageName(DictationSettings.locale)). Pick another language in Settings ▸ General ▸ Voice.")
+                return
+            }
+            guard recognizer.isAvailable else {
+                fail("Speech recognition isn't available right now — it may need a network connection for \(Self.languageName(recognizer.locale)).")
+                return
+            }
         }
         guard let sink = await resolve(requested) else {
             if current { fail("Click in the prompt first: there's nowhere to type what you say.") }
@@ -168,18 +195,45 @@ final class DictationController {
         }
         guard current else { return }   // stopped while finding the prompt
         self.recognizer = recognizer
-        onDevice = recognizer.supportsOnDeviceRecognition && DictationSettings.preferOnDevice
+        onDevice = engine == .tinyASR || (recognizer?.supportsOnDeviceRecognition == true && DictationSettings.preferOnDevice)
         target = sink
         transcript = DictationTranscript()
         heard = ""
         generation = 0
         recentFailures = []
-        sendsByItself = sink.canSubmit && (DictationSettings.sendOnSilence || DictationSettings.voiceSend)
+        sendsByItself = sink.canSubmit && (DictationSettings.sendOnSilence || DictationSettings.voiceSend || sink.sendsOnSilence)
+
+        var local: LocalASRClient?
+        if engine == .tinyASR {
+            do {
+                let language = DictationSettings.localeIdentifier.isEmpty ? DictationSettings.locale.identifier : DictationSettings.localeIdentifier
+                let command = try LocalVoiceCommands.asr(root: LocalVoiceCommands.defaultRoot, language: language)
+                let client = LocalASRClient(command: command, onText: { [weak self] text, final in
+                    Task { @MainActor in self?.receivedLocal(text, final: final) }
+                }, onError: { [weak self] message in
+                    Task { @MainActor in self?.localFailed(message) }
+                })
+                local = client
+                localASR = client
+                try await client.start()
+                guard current else { client.cancel(); return }
+            } catch {
+                if current {
+                    fail("tinyASR couldn't start: \(error.localizedDescription). Run its setup in Settings ▸ General ▸ Voice, or choose Apple dictation.")
+                }
+                return
+            }
+        }
 
         do {
-            try await audio.start { [weak self] level in
-                Task { @MainActor in self?.meter(level) }
+            var pcmHandler: (@Sendable (Data) -> Void)?
+            if let local {
+                let queue = localAudioQueue
+                pcmHandler = { data in queue.async { local.push(data) } }
             }
+            try await audio.start(onLevel: { [weak self] level in
+                Task { @MainActor in self?.meter(level) }
+            }, onPCM: pcmHandler)
         } catch {
             guard current else { return }
             target = nil
@@ -194,7 +248,7 @@ final class DictationController {
         startedAt = .now
         lastHeardAt = .now
         phase = .listening
-        startTask()
+        if local == nil { startTask() }
         installMonitors()
     }
 
@@ -213,8 +267,34 @@ final class DictationController {
         recognizer = nil
 
         let sink = target
-        target = nil
         var text = transcript.text
+        if let local = localASR {
+            if startedAt == nil {
+                // Stop while the model was still loading: no need to wait for a final recognition pass.
+                local.cancel()
+            } else {
+                // Arm the timeout before draining: a Python reader that stopped consuming must not strand Stop
+                // behind a blocked FileHandle.write on the audio queue.
+                let timeout = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    local.cancel()
+                }
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    localAudioQueue.async { continuation.resume() }
+                }
+                do {
+                    let final = try await local.finish()
+                    transcript.apply(final, generation: max(1, generation), isFinal: true)
+                    text = transcript.text
+                    heard = text
+                } catch {
+                    errorMessage = "tinyASR couldn't finish the last words: \(error.localizedDescription). The words already shown are kept."
+                }
+                timeout.cancel()
+            }
+            localASR = nil
+        }
+        target = nil
         let wantsSend = sendPending
         sendPending = false
         if let sink, sink.canSubmit, DictationSettings.voiceSend, let stripped = VoiceCommand.strippingSend(from: text) {
@@ -243,6 +323,8 @@ final class DictationController {
         for task in tasks.values { task.cancel() }
         tasks = [:]
         requests = [:]
+        localASR?.cancel()
+        localASR = nil
         target?.finish(transcript.text)
         target = nil
         level = 0
@@ -253,6 +335,23 @@ final class DictationController {
     }
 
     // MARK: Recognition tasks
+
+    private func receivedLocal(_ text: String, final: Bool) {
+        guard localASR != nil, phase == .listening || phase == .finishing else { return }
+        let before = transcript.text
+        // tinyASR sends the whole session transcript on every update, not a sequence of independent tasks.
+        transcript.apply(text, generation: max(1, generation), isFinal: final)
+        heard = transcript.text
+        if heard != before {
+            lastHeardAt = .now
+            target?.show(heard)
+        }
+    }
+
+    private func localFailed(_ message: String) {
+        guard phase == .listening else { return }
+        fail("tinyASR stopped: \(message). Your microphone is off; choose Apple dictation or run tinyASR setup again.")
+    }
 
     /// A new recognition task, fed by the microphone from now on. The one before it (if any) is told its audio has
     /// ended and finishes on its own; its last words still land in the transcript in their place.
@@ -393,7 +492,8 @@ final class DictationController {
             return
         }
         // "Send when I stop talking".
-        if canSubmit, DictationSettings.sendOnSilence, !transcript.isEmpty, quiet > DictationSettings.silenceSeconds {
+        if canSubmit, DictationSettings.sendOnSilence || target?.sendsOnSilence == true,
+           !transcript.isEmpty, quiet > DictationSettings.silenceSeconds {
             stop(send: true)
             return
         }
@@ -415,21 +515,23 @@ final class DictationController {
     struct Problem { let message: String; let permission: PrivacyPermission? }
 
     /// Speech Recognition and the microphone, asked for if they haven't been yet. Nil when both are allowed.
-    static func authorize() async -> Problem? {
+    static func authorize(requireSpeech: Bool = true) async -> Problem? {
         let info = Bundle.main.infoDictionary ?? [:]
         guard info["NSSpeechRecognitionUsageDescription"] != nil, info["NSMicrophoneUsageDescription"] != nil else {
             return Problem(message: "Voice input works in the built app (./bundle.sh): macOS won't let a bare executable use the microphone.",
                            permission: nil)
         }
-        var speech = SFSpeechRecognizer.authorizationStatus()
-        if speech == .notDetermined {
-            speech = await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { @Sendable status in continuation.resume(returning: status) }
+        if requireSpeech {
+            var speech = SFSpeechRecognizer.authorizationStatus()
+            if speech == .notDetermined {
+                speech = await withCheckedContinuation { continuation in
+                    SFSpeechRecognizer.requestAuthorization { @Sendable status in continuation.resume(returning: status) }
+                }
             }
-        }
-        guard speech == .authorized else {
-            return Problem(message: "\(AppIdentity.name) isn't allowed to use Speech Recognition. Turn it on in System Settings ▸ Privacy & Security ▸ Speech Recognition.",
-                           permission: .speechRecognition)
+            guard speech == .authorized else {
+                return Problem(message: "\(AppIdentity.name) isn't allowed to use Speech Recognition. Turn it on in System Settings ▸ Privacy & Security ▸ Speech Recognition.",
+                               permission: .speechRecognition)
+            }
         }
         var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
         if microphone == .notDetermined {
@@ -459,6 +561,8 @@ final class DictationController {
         switch requested {
         case .handler(let handler):
             return HandlerSink(handler)
+        case .conversation(let handler, let submit):
+            return ConversationSink(handler, submit: submit)
         case .textView(let textView):
             return TextViewSink(textView)
         case .focusedComposer:
@@ -527,7 +631,13 @@ private protocol Sink: AnyObject {
     /// Listening stopped; `text` is final.
     func finish(_ text: String)
     var canSubmit: Bool { get }
+    /// Wanda always sends at a pause; ordinary composers opt in through Voice settings.
+    var sendsOnSilence: Bool { get }
     func submit()
+}
+
+private extension Sink {
+    var sendsOnSilence: Bool { false }
 }
 
 @MainActor
@@ -538,6 +648,21 @@ private final class HandlerSink: Sink {
     func finish(_ text: String) { handler(text, true) }
     var canSubmit: Bool { false }
     func submit() {}
+}
+
+@MainActor
+private final class ConversationSink: Sink {
+    let handler: @MainActor (String, Bool) -> Void
+    let send: @MainActor () -> Void
+    init(_ handler: @escaping @MainActor (String, Bool) -> Void, submit: @escaping @MainActor () -> Void) {
+        self.handler = handler
+        send = submit
+    }
+    func show(_ text: String) { handler(text, false) }
+    func finish(_ text: String) { handler(text, true) }
+    var canSubmit: Bool { true }
+    var sendsOnSilence: Bool { true }
+    func submit() { DispatchQueue.main.async { self.send() } }
 }
 
 /// Types into a text view at the caret, replacing its own words as they're revised. If the person edits the text
@@ -612,6 +737,9 @@ final class DictationAudio: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var onLevel: (@Sendable (Float) -> Void)?
+    private var onPCM: (@Sendable (Data) -> Void)?
+    private var converter: AVAudioConverter?
+    private var pcmFormat: AVAudioFormat?
     private var lastLevel: CFAbsoluteTime = 0
 
     /// From now on, buffers go to `request`.
@@ -628,8 +756,12 @@ final class DictationAudio: @unchecked Sendable {
         return lock.withLock { engine.map { $0 === object } ?? false }
     }
 
-    func start(onLevel: @escaping @Sendable (Float) -> Void) async throws {
-        lock.withLock { self.onLevel = onLevel }
+    func start(onLevel: @escaping @Sendable (Float) -> Void,
+               onPCM: (@Sendable (Data) -> Void)? = nil) async throws {
+        lock.withLock {
+            self.onLevel = onLevel
+            self.onPCM = onPCM
+        }
         try await onQueue { try self.startEngine() }
     }
 
@@ -645,6 +777,9 @@ final class DictationAudio: @unchecked Sendable {
         lock.withLock {
             request = nil
             onLevel = nil
+            onPCM = nil
+            converter = nil
+            pcmFormat = nil
         }
     }
 
@@ -673,6 +808,18 @@ final class DictationAudio: @unchecked Sendable {
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw Failure(message: "The microphone isn't giving any sound. Check the input in System Settings ▸ Sound.")
         }
+        let wantsPCM = lock.withLock { onPCM != nil }
+        if wantsPCM {
+            guard let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
+                                                channels: 1, interleaved: false),
+                  let converter = AVAudioConverter(from: format, to: pcmFormat) else {
+                throw Failure(message: "This microphone's format can't be converted for tinyASR.")
+            }
+            lock.withLock {
+                self.pcmFormat = pcmFormat
+                self.converter = converter
+            }
+        }
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             self?.take(buffer)
         }
@@ -698,8 +845,14 @@ final class DictationAudio: @unchecked Sendable {
 
     /// One buffer from the tap (the audio thread): into the request, and a level for the meter now and then.
     private func take(_ buffer: AVAudioPCMBuffer) {
-        let (request, onLevel) = lock.withLock { (self.request, self.onLevel) }
+        let (request, onLevel, onPCM, converter, pcmFormat) = lock.withLock {
+            (self.request, self.onLevel, self.onPCM, self.converter, self.pcmFormat)
+        }
         request?.append(buffer)
+        if let onPCM, let converter, let pcmFormat, buffer.frameLength > 0,
+           let data = Self.convert(buffer, using: converter, to: pcmFormat), !data.isEmpty {
+            onPCM(data)
+        }
         guard let onLevel, let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
         let now = CFAbsoluteTimeGetCurrent()
         guard now - lastLevel > 0.066 else { return }
@@ -710,5 +863,28 @@ final class DictationAudio: @unchecked Sendable {
         let rms = (sum / Float(count)).squareRoot()
         let decibels = 20 * log10(max(rms, 0.000_01))
         onLevel(min(max((decibels + 50) / 45, 0), 1))
+    }
+
+    /// Microphone float samples → 16 kHz mono float32 little-endian PCM. The output is capped below tinyASR's
+    /// 30-second message limit; ordinary taps are about 20–100 ms.
+    static func convert(_ input: AVAudioPCMBuffer, using converter: AVAudioConverter,
+                        to format: AVAudioFormat) -> Data? {
+        let ratio = format.sampleRate / input.format.sampleRate
+        let capacity = min(16_000 * 30, AVAudioFrameCount(ceil(Double(input.frameLength) * ratio)) + 1_024)
+        guard capacity > 0, let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+        var supplied = false
+        var conversionError: NSError?
+        let status = converter.convert(to: output, error: &conversionError) { _, status in
+            if supplied {
+                status.pointee = .endOfStream
+                return nil
+            }
+            supplied = true
+            status.pointee = .haveData
+            return input
+        }
+        guard conversionError == nil, status != .error, output.frameLength > 0,
+              let samples = output.floatChannelData?[0] else { return nil }
+        return Data(bytes: samples, count: Int(output.frameLength) * MemoryLayout<Float>.size)
     }
 }

@@ -38,7 +38,7 @@ extension AppTransport {
     /// Which ways of taking a picture this chat's agent has.
     func captureMeans(for vm: SessionVM) -> GoalScreenshot.Means {
         // A person's thread, or a model that runs on Guardian's side, has none of this Mac's tools.
-        guard vm.person == nil, config.activeProvider?.isGuardianChatOnly != true else {
+        guard vm.person == nil, config.storedRoute(for: vm.id)?.isGuardianChatOnly != true else {
             return .init(screen: false, browser: false, device: false)
         }
         return .init(screen: config.computerToolsEnabled,
@@ -163,7 +163,7 @@ extension AppTransport {
         let run = ShotRun(generation: vm.runGeneration &+ 1, lent: lent)
         shotRuns[vm.id] = run
         let request = GoalScreenshot.request(goal: offer.goal, means: means, moves: offer.moves, acts: mayAct(vm),
-                                             sees: visionOn(for: config.activeProvider))
+                                             sees: visionOn(for: config.storedRoute(for: vm.id)))
         vm.screenshotOffer = nil   // taken up (it comes back if nothing is captured)
         runTasks[vm.id] = Task {
             await runTurn(vm, text: GoalScreenshot.bubble(moves: offer.moves), modelText: request)

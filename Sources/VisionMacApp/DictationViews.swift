@@ -144,27 +144,45 @@ struct VoiceSettingsSection: View {
     @AppStorage(DictationSettings.sendOnSilenceKey) private var sendOnSilence = false
     @AppStorage(DictationSettings.silenceSecondsKey) private var silenceSeconds = 2.0
     @AppStorage(DictationSettings.voiceSendKey) private var voiceSend = false
+    @AppStorage(DictationSettings.engineKey) private var dictationEngine = DictationEngine.apple.rawValue
     @AppStorage(ReadAloudSettings.readRepliesKey) private var readReplies = false
     @AppStorage(ReadAloudSettings.rateKey) private var rate = 0.5
     @AppStorage(ReadAloudSettings.engineKey) private var engine = SpeechVoiceEngine.system.rawValue
+    @AppStorage(ReadAloudSettings.neuTTSLanguageKey) private var neuLanguage = "en"
     /// The languages Speech recognizes, by name; loaded off the main thread when the section appears.
     @State private var languages: [(id: String, name: String)] = []
     @State private var onDeviceSupported: Bool?
 
     var body: some View {
         Section {
+            Picker("Dictation", selection: $dictationEngine) {
+                ForEach(DictationEngine.allCases, id: \.self) { option in
+                    Text(option.label).tag(option.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+            if dictationEngine == DictationEngine.tinyASR.rawValue {
+                LocalVoiceSetupView(engine: .tinyasr, language: locale)
+            }
             Picker("Language", selection: $locale) {
                 Text("System (\(DictationController.languageName(Locale.current)))").tag("")
                 ForEach(languages, id: \.id) { language in
                     Text(language.name).tag(language.id)
                 }
             }
-            Toggle(isOn: $preferOnDevice) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Recognize speech on this Mac when possible")
-                    Text(onDeviceNote)
-                        .font(.caption).foregroundStyle(.secondary)
+            if dictationEngine == DictationEngine.apple.rawValue {
+                Toggle(isOn: $preferOnDevice) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Recognize speech on this Mac when possible")
+                        Text(onDeviceNote)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
+            } else {
+                Label("Recognition stays on this Mac; no Apple Speech permission or network recognition is used.", systemImage: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Toggle(isOn: $sendOnSilence) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -207,6 +225,13 @@ struct VoiceSettingsSection: View {
             .pickerStyle(.segmented)
             if engine == SpeechVoiceEngine.elevenLabs.rawValue {
                 ElevenLabsVoiceSettings()
+            } else if engine == SpeechVoiceEngine.kittenTTS.rawValue {
+                LocalVoicePicker(engine: .kitten)
+                LocalVoiceSetupView(engine: .kitten, language: "en")
+            } else if engine == SpeechVoiceEngine.neuTTS.rawValue {
+                LocalVoicePicker(engine: .neutts)
+                NeuTTSTokenSettings()
+                LocalVoiceSetupView(engine: .neutts, language: neuLanguage)
             }
         } header: {
             Text("Voice")
@@ -238,17 +263,144 @@ struct VoiceSettingsSection: View {
     }
 }
 
+// MARK: - Built-in local voices
+
+private struct LocalVoicePicker: View {
+    let engine: LocalVoiceEngine
+    @AppStorage private var voice: String
+    @AppStorage(ReadAloudSettings.neuTTSLanguageKey) private var neuLanguage = "en"
+
+    init(engine: LocalVoiceEngine) {
+        self.engine = engine
+        _voice = AppStorage(wrappedValue: engine == .kitten ? "Leo" : "arthur",
+                            engine == .kitten ? ReadAloudSettings.kittenVoiceKey : ReadAloudSettings.neuTTSVoiceKey)
+    }
+
+    var body: some View {
+        let options = LocalSpeechVoice.options(for: engine)
+        Picker("Local voice", selection: $voice) {
+            ForEach(options) { option in Text(option.label).tag(option.id) }
+        }
+        .onChange(of: voice) { _, value in
+            if engine == .neutts, let selected = options.first(where: { $0.id == value }) {
+                neuLanguage = selected.language
+            }
+        }
+    }
+}
+
+private struct NeuTTSTokenSettings: View {
+    @State private var draft = ""
+    @State private var saved = false
+    @State private var message: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("NeuTTS Mini’s model download is account-gated. Accept its terms once; setup uses a Hugging Face READ token. The token is stored in the Keychain, and inference never receives it.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Link("Open NeuTTS Mini terms", destination: URL(string: "https://huggingface.co/neuphonic/neutts-mini-1")!)
+                .font(.caption)
+            HStack {
+                SecureField(saved ? "Replace saved read token" : "hf_…", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                Button("Save") {
+                    if let problem = LocalVoiceSecrets.tokenProblem(draft) {
+                        message = problem
+                    } else {
+                        LocalVoiceSecrets.setToken(draft, store: AppSecrets.keychain)
+                        draft = ""
+                        saved = true
+                        message = "Saved in the Keychain."
+                    }
+                }
+                .disabled(draft.isEmpty)
+            }
+            if saved {
+                Button("Remove Saved Token") {
+                    LocalVoiceSecrets.setToken(nil, store: AppSecrets.keychain)
+                    saved = false
+                    message = "Removed. Existing model files still work offline."
+                }
+                .font(.caption)
+            }
+            if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
+        }
+        .onAppear { saved = LocalVoiceSecrets.token(store: AppSecrets.keychain) != nil }
+    }
+}
+
+private struct LocalVoiceSetupView: View {
+    let engine: LocalVoiceEngine
+    let language: String
+    @State private var manager = LocalVoiceManager.shared
+
+    var body: some View {
+        let state = manager.state(for: engine)
+        VStack(alignment: .leading, spacing: 6) {
+            Label(state.ready ? "\(engine.label) is ready" : "\(engine.label) needs setup",
+                  systemImage: state.ready ? "checkmark.circle.fill" : "arrow.down.circle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(state.ready ? Theme.successTint : .secondary)
+            Text(engine.summary).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(state.detail).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                if state.installing {
+                    Button("Stop Setup") { manager.cancelSetup() }
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button(state.ready ? "Check / Repair Setup" : "Run Setup") {
+                        manager.setup(engine, language: language.isEmpty ? Locale.current.identifier : language)
+                    }
+                    .disabled(manager.isInstalling)
+                    Button("Check Again") { Task { await manager.refresh(engine, language: language) } }
+                        .disabled(state.checking || manager.isInstalling)
+                }
+                if engine == .tinyasr {
+                    Button(DictationController.shared.isActive ? "Stop Dictation" : "Test Dictation") {
+                        DictationController.shared.toggle()
+                    }
+                    .disabled(!state.ready && !DictationController.shared.isActive)
+                } else {
+                    Button("Test Voice") { SpeechReader.shared.speak("Hello. \(engine.label) is running locally on this Mac.") }
+                        .disabled(!state.ready || manager.isInstalling)
+                }
+                Button("Files") { manager.revealFiles() }.buttonStyle(.plain).foregroundStyle(.tint)
+            }
+            .font(.caption)
+            if state.checking { ProgressView().controlSize(.small) }
+            if !state.log.isEmpty {
+                DisclosureGroup("Setup log") {
+                    Text(state.log.suffix(12).joined(separator: "\n"))
+                        .font(Theme.mono(9)).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.caption)
+            }
+        }
+        .padding(8)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 6))
+        .task(id: language) { await manager.refresh(engine, language: language.isEmpty ? Locale.current.identifier : language) }
+    }
+}
+
 // MARK: - Edit menu
 
 /// Edit ▸ Start Voice Input (⇧⌘S) and Stop Speaking. (macOS adds its own Start Dictation… to the Edit menu; this
 /// is Vision's, which types into the prompt and can send it.)
 struct VoiceMenuItems: View {
+    let model: AppModel
     @State private var dictation = DictationController.shared
     @State private var reader = SpeechReader.shared
 
     var body: some View {
         Divider()
-        Button(dictation.isActive ? "Stop Voice Input" : "Start Voice Input") { dictation.toggle() }
+        Button(dictation.isActive ? "Stop Voice Input" : model.mode == .wanda ? "Start Talking to Wanda" : "Start Voice Input") {
+            if model.mode == .wanda { model.wanda.toggleHandsFree() } else { dictation.toggle() }
+        }
             .keyboardShortcut("s", modifiers: [.command, .shift])
         Button("Stop Speaking") { reader.stop() }
             .disabled(!reader.isSpeaking)

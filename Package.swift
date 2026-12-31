@@ -14,7 +14,8 @@ let package = Package(
         // builds the platform-neutral part of this target's sources as well.
         .target(name: "VisionHarnessCore"),
         // The native SwiftUI app — it IS the harness.
-        .executableTarget(name: "VisionMacApp", dependencies: ["VisionHarnessCore"]),
+        .executableTarget(name: "VisionMacApp", dependencies: ["VisionHarnessCore"],
+                          exclude: ["LocalVoiceRuntime.py"]),
         // Engine tests (tools, permissions, Qwen XML parser, loop).
         .testTarget(name: "VisionHarnessCoreTests", dependencies: ["VisionHarnessCore"]),
         // The harness end to end: the task queue runner, /goal, retries —

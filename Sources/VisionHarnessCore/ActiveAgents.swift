@@ -173,7 +173,7 @@ public enum ActiveAgents {
     /// What a chat's turn is doing, in a few words: the most telling thing it knows, first match wins.
     /// `turnPhase` is the plan card's phase (nil when the turn isn't planned); `goalRound` is the `/goal` round.
     public static func phase(waitingForPermission: Bool = false, stopping: Bool = false, retryAttempt: Int? = nil,
-                             activity: String? = nil, goalRound: Int? = nil,
+                             activity: String? = nil, goalRound: Int? = nil, loopRound: Int? = nil,
                              turnPhase: TurnPhaseState.Phase? = nil, runningTool: String? = nil,
                              thinking: Bool = false) -> String {
         if waitingForPermission { return "Waiting for your permission" }
@@ -181,7 +181,8 @@ public enum ActiveAgents {
         if let retryAttempt { return "Retrying (attempt \(retryAttempt))" }
         if let activity = activity?.trimmingCharacters(in: .whitespacesAndNewlines), !activity.isEmpty { return activity }
         var parts: [String] = []
-        if let goalRound { parts.append("Goal round \(goalRound)") }
+        if let loopRound { parts.append("Loop round \(loopRound)") }
+        else if let goalRound { parts.append("Goal round \(goalRound)") }
         if let turnPhase, turnPhase != .results { parts.append(turnPhase.label) }
         if let runningTool, !runningTool.isEmpty {
             parts.append("Running \(runningTool)")

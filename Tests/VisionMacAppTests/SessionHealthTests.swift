@@ -440,16 +440,22 @@ final class SessionHealthHostTests: XCTestCase {
         XCTAssertFalse(onScreen.entries.isEmpty)
     }
 
-    func testAPersonsThreadIsNeverMovedToTheMainModelOnRetry() async {
+    func testAPersonsThreadIsNeverMovedToTheMainModelOnRetry() async throws {
         let person = transport.newSession(cwd: nil)
         person.person = GuardianPerson(id: "p1", displayName: "Ann")
         let reroutedPerson = await transport.rerouteForRetry(sessionID: person.id)
         XCTAssertNil(reroutedPerson, "the person's conversation stays with the person")
 
-        // An ordinary chat whose route changed still moves (the user fixed the provider mid-outage).
+        // A real run may follow a model swap on its *same* configured server. A pending next-turn route selection is
+        // deliberately not such a swap (covered in ActiveAgentsRegistryTests).
+        FakeModelServer.reset { _, _ in .slow(5, "done") }
         let chat = transport.newSession(cwd: nil)
+        transport.send("keep running", sessionID: chat.id)
+        try await waitUntil("the running route") { transport.runningModel(for: chat.id) == "stub-model" }
+        FakeModelServer.models = #"{"data":[{"id":"replacement-model","max_model_len":200000}]}"#
         let reroutedChat = await transport.rerouteForRetry(sessionID: chat.id)
-        XCTAssertNotNil(reroutedChat)
+        XCTAssertEqual(reroutedChat?.model, "replacement-model")
+        transport.stopAll()
     }
 
     func testTheComposersReadsDontTouchTheKeychain() {

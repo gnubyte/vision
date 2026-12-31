@@ -150,6 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ProcessManager.shared.stopAll()
         // Conversation writes are coalesced; get the last ones on disk.
         MainActor.assumeIsolated {
+            AgentLauncher.model?.wanda.stopAll()
             ConversationLog.shared.flush(wait: true)
             Snapshot.cleanUp()
             // "Reset & Re-request" is quitting to reopen: start the copy that asks again.
@@ -218,7 +219,7 @@ struct AppCommands: Commands {
         }
 
         // ⇧⌘S: voice input, and stopping a reply being read aloud (DictationViews.swift).
-        CommandGroup(after: .textEditing) { VoiceMenuItems() }
+        CommandGroup(after: .textEditing) { VoiceMenuItems(model: model) }
 
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") { model.showSettings = true }
@@ -227,19 +228,28 @@ struct AppCommands: Commands {
 
         CommandMenu("Session") {
             Button("Stop Turn") {
-                let running = model.selectedSession.flatMap { $0.running ? $0.id : nil }
-                model.stopSelected()
-                SpeechReader.shared.stop(hushing: running)
+                if model.mode == .wanda {
+                    model.wanda.stopAll()
+                } else {
+                    let running = model.selectedSession.flatMap { $0.running ? $0.id : nil }
+                    model.stopSelected()
+                    SpeechReader.shared.stop(hushing: running)
+                }
             }
                 .keyboardShortcut(".", modifiers: .command)
-                .disabled(!(model.selectedSession?.running ?? false) && !SpeechReader.shared.isSpeaking)
-            Button("Stop All Agents") { model.stopAll() }
+                .disabled(model.mode == .wanda
+                          ? !(model.wanda.running || model.wanda.handsFree || SpeechReader.shared.isSpeaking)
+                          : !(model.selectedSession?.running ?? false) && !SpeechReader.shared.isSpeaking)
+            Button("Stop All Agents") {
+                model.wanda.stopAll()
+                model.stopAll()
+            }
                 .keyboardShortcut(".", modifiers: [.command, .shift])
-                .disabled(!model.transport.anyWorkRunning)
+                .disabled(!model.transport.anyWorkRunning && !model.wanda.running && !model.wanda.handsFree)
             // ⌘Z in the prompt brings the text back.
             Button("Clear Prompt") { model.clearPrompt() }
                 .keyboardShortcut(.delete, modifiers: [.command, .option])
-                .disabled(model.selectedSession == nil || model.mode == .automations)
+                .disabled(model.selectedSession == nil || model.mode == .automations || model.mode == .wanda)
             Divider()
             Button("Memory & Skills…") { model.showMemoryAndSkills = true }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
@@ -265,6 +275,8 @@ struct AppCommands: Commands {
             Divider()
             Button("Chat Mode") { model.mode = .chat }
                 .keyboardShortcut("1", modifiers: .command)
+            Button("Wanda Mode") { model.mode = .wanda }
+                .keyboardShortcut("5", modifiers: .command)
             Button("Code Mode") { model.mode = .code }
                 .keyboardShortcut("2", modifiers: .command)
             Button("Agent Mode") { model.mode = .agent }
@@ -341,11 +353,11 @@ struct RootView: View {
         } detail: {
             GeometryReader { proxy in
                 // The plan and the task queue share the right edge: the queue, while it is open, is in front.
-                let planOpen = model.config.planPanelOpen && !model.showQueuePanel
+                let planOpen = model.config.planPanelOpen && !model.showQueuePanel && model.mode != .wanda
                 // Beside the work when there is room for both; over it when the window is too small — never
                 // squeezing the chat until its edges are cut off.
                 // The changed files follow the selected chat: not shown over the automations screen.
-                let changedOpen = model.showChangedFiles && model.mode != .automations
+                let changedOpen = model.showChangedFiles && model.mode != .automations && model.mode != .wanda
                 let deviceOnly: CGFloat = model.showDevicePane ? DevicePane.width + 1 : 0
                 // The changed files sit beside the work when it keeps its minimum width, else over its edge.
                 let changedBeside = changedOpen
@@ -499,6 +511,8 @@ struct RootView: View {
                     }
                 }
             }
+        case .wanda:
+            WandaView()
         case .code:
             CodeModeView()
         case .agent:
@@ -528,7 +542,7 @@ struct RootView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .help("Chat (⌘1), Code (⌘2), Agent (⌘3) or Automations (⌘4)")
+            .help("Chat (⌘1), Code (⌘2), Agent (⌘3), Automations (⌘4) or Wanda (⌘5)")
         }
 
         ToolbarItem(placement: .principal) {
@@ -581,7 +595,7 @@ struct RootView: View {
         }
 
         ToolbarItem {
-            PresetMenu()
+            if model.mode != .wanda { PresetMenu() }
         }
 
         // Keep computer awake: click to turn it on or off; the menu keeps the display on too.
@@ -728,13 +742,16 @@ private struct ModelMenu: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        ModelPickerButton {
-            Label(model.selectedSession?.person?.displayName ?? model.config.activeProvider?.friendlyModel ?? "No model",
-                  systemImage: model.selectedSession?.person != nil ? "person.fill" : "cpu")
+        let session = model.selectedSession
+        let route = model.config.storedRoute(for: session?.id)
+        ModelPickerButton(sessionID: session?.id) {
+            Label(session?.person?.displayName ?? route?.displayName ?? "No model",
+                  systemImage: session?.person != nil ? "person.fill" : "cpu")
                 .labelStyle(.titleAndIcon)
         }
         .fixedSize()
-        .help(model.config.activeProvider.map { "Primary: \($0.displayName)" } ?? "No model configured")
+        .help(route.map { "This chat: \($0.displayLabel(resolvedModel: model.transport.effective($0).model).combined)" }
+              ?? "No model configured")
     }
 }
 

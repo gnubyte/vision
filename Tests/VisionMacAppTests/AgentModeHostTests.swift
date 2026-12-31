@@ -58,10 +58,11 @@ final class AgentModeHostTests: XCTestCase {
     }
 
     private func agentThread() -> SessionVM {
-        let vm = transport.newSession(cwd: folder("agent-home").path)
-        vm.isAgent = true
-        transport.log.updateMeta(vm.id) { $0.kind = "agent" }
-        return vm
+        makeAgent(cwd: folder("agent-home").path)
+    }
+
+    private func makeAgent(cwd: String?) -> SessionVM {
+        transport.newAgentSession(cwd: cwd)
     }
 
     private func toolOutput(_ name: String, in vm: SessionVM) -> String? {
@@ -108,6 +109,29 @@ final class AgentModeHostTests: XCTestCase {
     }
 
     // MARK: Folders
+
+    func testFolderlessAgentDoesNotInheritThePreviousCodeProject() async throws {
+        let code = folder("previous-code")
+        try "ONLY-THE-CODE-PROJECT"
+            .write(to: code.appendingPathComponent("AGENTS.md"), atomically: true, encoding: .utf8)
+        _ = transport.newSession(cwd: code.path)
+        transport.adoptProject(code)
+        FakeModelServer.reset { _, _ in .text("Finished.") }
+
+        let agent = makeAgent(cwd: nil)
+        XCTAssertNil(agent.cwd)
+        XCTAssertTrue(agent.isAgent)
+        XCTAssertEqual(agent.historyBucket, .chat)
+        XCTAssertNil(transport.log.session(agent.id)?.cwd)
+        try await send("talk without a folder", in: agent)
+
+        let seen = try XCTUnwrap(FakeModelServer.seen.last)
+        let prompt = systemPrompt(of: seen)
+        XCTAssertTrue(prompt.contains(AppTransport.agentPrompt))
+        XCTAssertFalse(prompt.contains("ONLY-THE-CODE-PROJECT"))
+        XCTAssertFalse(prompt.contains(code.path), "the previous Code root must not become the Agent's workspace")
+        XCTAssertNil(agent.cwd, "an internal per-chat scratch folder does not make a folder mandatory in the UI")
+    }
 
     func testAFolderAddedToOneChatReachesThatChatOnly() async throws {
         let extra = folder("beta")

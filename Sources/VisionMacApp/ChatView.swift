@@ -751,9 +751,9 @@ private struct ChatComposer: View {
     private var controlsRow: some View {
         // The meter's figures, worked out once for whichever of its forms fits (it used to be asked three times per
         // keystroke, each walking the draft).
-        let limit = transport.contextLimit()
+        let limit = transport.contextLimit(for: session.id)
         let used = transport.contextUsed(for: session, draft: "") + ContextGauge.draftTokens(draft)
-        let gaugeHelp = ContextGauge.helpText(used: used, limit: limit, transport: transport, usage: session.lastUsage)
+        let gaugeHelp = ContextGauge.helpText(used: used, limit: limit, transport: transport, usage: session.lastUsage, sessionID: session.id)
         return HStack(spacing: 8) {
             attachMenu
             DictationMicButton()
@@ -2660,10 +2660,10 @@ struct ContextGaugeView: View {
 
     var body: some View {
         let transport = model.transport
-        let limit = transport.contextLimit()
+        let limit = transport.contextLimit(for: session.id)
         let used = transport.contextUsed(for: session, draft: "") + ContextGauge.draftTokens(draft)
         ContextGauge(used: used, limit: limit,
-                     help: ContextGauge.helpText(used: used, limit: limit, transport: transport, usage: nil),
+                     help: ContextGauge.helpText(used: used, limit: limit, transport: transport, usage: nil, sessionID: session.id),
                      compact: compact)
             // A model change (or the first look) asks the server what window it serves; the meter follows the answer.
             .task(id: transport.activeModelID ?? "") { transport.ensureContextProbe() }
@@ -2688,12 +2688,13 @@ struct ContextGauge: View {
 
     /// The tooltip: the figures in full, where the window size comes from, and the last turn's tokens in and out.
     @MainActor
-    static func helpText(used: Int, limit: Int, transport: AppTransport, usage: LLMUsage?) -> String {
+    static func helpText(used: Int, limit: Int, transport: AppTransport, usage: LLMUsage?,
+                         sessionID: String? = nil) -> String {
         let name = transport.activeModelID ?? "this model"
         let left = max(limit - used, 0)
         let percent = ContextGaugeView.percent(used: used, limit: limit)
         var text = "Context window for \(name): \(used.formatted()) of \(limit.formatted()) tokens in use (\(percent)), "
-            + "\(left.formatted()) left. Where the window size comes from: \(transport.contextSource()). "
+            + "\(left.formatted()) left. Where the window size comes from: \(transport.contextSource(for: sessionID)). "
             + "Amber from 70%, red from 90%; the conversation is compacted automatically at "
             + "\(Int(Compaction.triggerFraction * 100))%. Type /compact to free space now, /context for the figures."
         if let usage {
@@ -2837,21 +2838,30 @@ private struct GoalBanner: View {
     let session: SessionVM
 
     var body: some View {
+        // The shared progress clock refreshes the remaining-time label once a second while work runs.
+        let now = ProgressClock.shared.now
         HStack(spacing: 8) {
-            Image(systemName: "target")
+            Image(systemName: goal.deadline == nil ? "target" : "repeat")
                 .foregroundStyle(Theme.accent)
-            Text("Goal · round \(goal.round)")
+            Text("\(goal.deadline == nil ? "Goal" : "Loop") · round \(goal.round)")
                 .font(.system(size: 11, weight: .semibold))
             Text(goal.text)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer()
+            if let deadline = goal.deadline {
+                Text("\(LoopUntilProtocol.remaining(deadline, now: now)) left")
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
             Text("⌘. to stop")
                 .font(Theme.stampFont)
                 .foregroundStyle(.tertiary)
         }
         .statusStrip(tint: Theme.accent)
+        .help(goal.deadline.map { "Continuous improvement until \($0.formatted(date: .abbreviated, time: .standard)). The model cannot end it early." }
+              ?? "Keep working until the model declares the goal complete")
     }
 }
 
@@ -2890,7 +2900,7 @@ private struct ThinkingMenu: View {
     let session: SessionVM
 
     var body: some View {
-        let fallback = model.config.activeProvider?.thinking
+        let fallback = model.config.storedRoute(for: session.id)?.thinking
         let current = session.thinking ?? fallback
         Menu {
             Button {
@@ -3064,7 +3074,7 @@ private struct ChatStarterView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(session.projectName ?? session.title)
                         .font(.title3.weight(.semibold))
-                    Text(model.config.activeProvider.map { "Running on \($0.displayName)" }
+                    Text(model.config.storedRoute(for: session.id).map { "Running on \($0.displayName)" }
                          ?? "No model configured")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -3170,10 +3180,12 @@ private struct ModelMenu: View {
 
     var body: some View {
         let spark = model.spark
-        let current = model.transport.activeModelID ?? model.config.activeProvider?.model ?? "No model"
-        let displayed = GuardianLocalModel.modelName(from: current)
-        let limit = model.transport.contextLimit()
-        ModelPickerButton {
+        let route = model.config.storedRoute(for: session.id)
+        let current = model.transport.modelInUse(for: session.id) ?? route?.model ?? "No model"
+        let label = route?.displayLabel(resolvedModel: current)
+        let displayed = label?.title ?? GuardianLocalModel.modelName(from: current)
+        let limit = model.transport.contextLimit(for: session.id)
+        ModelPickerButton(sessionID: session.id) {
             HStack(spacing: 4) {
                 if let person = session.person {
                     PersonAvatar(person: person, size: 14)

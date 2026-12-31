@@ -446,7 +446,12 @@ private struct ProjectHeader: View {
 
     var body: some View {
         HStack(spacing: SidebarLayout.chevronSpacing) {
-            Button(action: toggle) {
+            Button {
+                // Selecting a project is also focusing it: New Chat and the Code file tree must not stay in the
+                // previously opened project. Reopening the same root is a no-op for editors and terminals.
+                if let url { model.openProject(url, activateSession: false) }
+                toggle()
+            } label: {
                 HStack(spacing: SidebarLayout.chevronSpacing) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .bold))

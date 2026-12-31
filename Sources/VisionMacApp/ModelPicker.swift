@@ -6,6 +6,8 @@ import VisionHarnessCore
 /// filter by where the model comes from.
 struct ModelPickerButton<Label: View>: View {
     @Environment(AppModel.self) private var model
+    /// Which chat this changes; nil means the currently visible chat.
+    var sessionID: String? = nil
     @ViewBuilder let label: () -> Label
     @State private var showing = false
 
@@ -17,7 +19,7 @@ struct ModelPickerButton<Label: View>: View {
         }
         .buttonStyle(.plain)
         .popover(isPresented: $showing, arrowEdge: .bottom) {
-            ModelPickerPopover(dismiss: { showing = false })
+            ModelPickerPopover(sessionID: sessionID, dismiss: { showing = false })
                 .environment(model)
         }
     }
@@ -39,13 +41,26 @@ private struct PickerEntry: Identifiable {
 
 struct ModelPickerPopover: View {
     @Environment(AppModel.self) private var model
+    /// Explicit for an Active Agents row; nil follows the visible chat.
+    let sessionID: String?
     let dismiss: () -> Void
+
+    init(sessionID: String? = nil, dismiss: @escaping () -> Void) {
+        self.sessionID = sessionID
+        self.dismiss = dismiss
+    }
+
     @State private var search = ""
     /// `search`, once typing pauses, so a long list doesn't refilter per key.
     @State private var query = ""
     @State private var source: ModelSource?
     @State private var showSubagents = false
     @FocusState private var searchFocused: Bool
+
+    private var targetSession: SessionVM? {
+        if let sessionID { return model.transport.sessions.first { $0.id == sessionID } }
+        return model.selectedSession
+    }
 
     var body: some View {
         let entries = allEntries
@@ -96,6 +111,12 @@ struct ModelPickerPopover: View {
             }
             .frame(height: 300)
 
+            if let targetSession {
+                Text("Only “\(targetSession.title)” changes. A running turn finishes on its current model; this choice applies next turn.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Divider()
             footer
         }
@@ -270,23 +291,41 @@ struct ModelPickerPopover: View {
 
     private var routeEntries: [PickerEntry] {
         let config = model.config
-        let inPersonThread = model.selectedSession?.person != nil
+        let target = targetSession
+        // A row deleted with its popover open must never turn a stale click into a global primary change.
+        if sessionID != nil && target == nil { return [] }
+        let inPersonThread = target?.person != nil
+        let currentID = config.storedRoute(for: target?.id)?.routeID
         return config.providers.filter(\.isEnabled).map { provider in
-            PickerEntry(id: provider.routeID, title: provider.friendlyModel,
-                        subtitle: subtitle(for: provider), source: source(of: provider),
-                        icon: provider.isPrivateRoute ? "lock.fill" : "shield.lefthalf.filled",
-                        isCurrent: provider.routeID == config.activeRoute && !inPersonThread) {
-                if inPersonThread { model.openMainAgentThread() }
-                guard provider.routeID != config.activeRoute else { return }
-                config.makeMain(provider.routeID)
-                model.transport.resetRouteCache()
+            // The saved route id stays the identity even when a server reports a different live model id. Two models
+            // on one provider remain two rows because routeID includes both the user's nickname and configured model.
+            let label = provider.displayLabel(resolvedModel: model.transport.effective(provider).model)
+            return PickerEntry(id: provider.routeID, title: label.title,
+                               subtitle: subtitle(for: provider, label: label), source: source(of: provider),
+                               icon: provider.isPrivateRoute ? "lock.fill" : "shield.lefthalf.filled",
+                               isCurrent: provider.routeID == currentID && !inPersonThread) {
+                if inPersonThread {
+                    // A Guardian person's conversation stays with that person; choosing a model opens the ordinary
+                    // Agent thread rather than silently sending the person's transcript elsewhere.
+                    if target?.id == model.selectedSession?.id { model.openMainAgentThread() }
+                    return
+                }
+                guard let target else {
+                    if provider.routeID != config.activeRoute {
+                        config.makeMain(provider.routeID)
+                        model.transport.resetRouteCache()
+                    }
+                    return
+                }
+                guard provider.routeID != currentID else { return }
+                _ = model.transport.selectRoute(provider.routeID, for: target.id)
             }
         }
     }
 
-    private func subtitle(for provider: ProviderProfile) -> String {
+    private func subtitle(for provider: ProviderProfile, label: RouteDisplayLabel) -> String {
         let config = model.config
-        var parts = [provider.name]
+        var parts = label.model.map { [$0] } ?? []
         if provider.isGuardianChatOnly { parts.append("chat only, no tools here") }
         if config.subagentRoutes.contains(where: { $0.routeID == provider.routeID }) { parts.append("subagents") }
         if provider.routeID != config.activeRoute, config.backupRoutes.contains(where: { $0.routeID == provider.routeID }) {
