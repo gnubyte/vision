@@ -84,13 +84,14 @@ final class WandaEchoAudioTests: XCTestCase {
 
     private func signal(count: Int, frequency: Double, seed: UInt32) -> [Float] {
         var state = seed
-        return (0..<count).map { index in
+        return (0..<count).map { index -> Float in
             state = state &* 1_664_525 &+ 1_013_904_223
-            let noise = Float((state >> 8) & 0xff) / 255 - 0.5
-            let time = Double(index) / 16_000
-            return Float(0.11 * sin(2 * Double.pi * frequency * time)
-                         + 0.055 * sin(2 * Double.pi * frequency * 2.03 * time)
-                         + 0.035 * sin(2 * Double.pi * frequency * 3.91 * time)) + noise * 0.012
+            let noise = Float((state >> 8) & 0xff) / 255.0 - 0.5
+            let time = Double(index) / 16_000.0
+            let fundamental = 0.11 * sin(2.0 * Double.pi * frequency * time)
+            let second = 0.055 * sin(2.0 * Double.pi * frequency * 2.03 * time)
+            let third = 0.035 * sin(2.0 * Double.pi * frequency * 3.91 * time)
+            return Float(fundamental + second + third) + noise * 0.012
         }
     }
 
