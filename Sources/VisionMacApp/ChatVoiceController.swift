@@ -70,8 +70,17 @@ final class ChatVoiceController {
     private(set) var isMuted = false
     private(set) var activity: String?
 
-    init(dictation: any ChatVoiceDictating = DictationController.shared,
-         speech: any ChatVoiceSpeechReading = SpeechReader.shared,
+    /// Production construction stays explicit: older Swift compilers can crash lowering a MainActor singleton whose
+    /// default arguments include protocol existentials and an actor-isolated closure. Tests retain injection below.
+    init() {
+        dictation = DictationController.shared
+        speech = SpeechReader.shared
+        fullDuplexOverride = nil
+        now = Date.init
+    }
+
+    init(dictation: any ChatVoiceDictating,
+         speech: any ChatVoiceSpeechReading,
          fullDuplexOverride: Bool? = nil,
          now: @escaping @MainActor () -> Date = Date.init) {
         self.dictation = dictation
