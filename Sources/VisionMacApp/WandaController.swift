@@ -129,8 +129,14 @@ final class WandaController {
     }
 
     private var echoReference: String? {
-        WandaConversation.echoReference(current: SpeechReader.shared.spokenText,
-                                        recent: recentSpoken?.text, endedAt: recentSpoken?.endedAt)
+        var recent = recentSpoken
+        if let playback = SpeechReader.shared.recentSpeechForEchoTail,
+           recent == nil || playback.endedAt > recent!.endedAt {
+            recent = playback
+        }
+        return WandaConversation.echoReference(
+            current: SpeechReader.shared.isPlaybackAudible ? SpeechReader.shared.spokenText : nil,
+            recent: recent?.text, endedAt: recent?.endedAt)
     }
 
     var statusLine: String {
@@ -375,8 +381,14 @@ final class WandaController {
 
     private func heardSpeech(_ text: String, final: Bool) {
         guard handsFree, visible else { return }
+        // PCM evidence is latched per utterance, so it remains valid even if this ASR callback arrives after playback
+        // ended or a new chunk began. Text remains a fallback for uncertain/attenuated acoustic matches.
+        if DictationController.shared.audioSpeechDecision == .echo {
+            if final { heard = "" }
+            return
+        }
         let spoken = echoReference
-        if SpeechReader.shared.isSpeaking, WandaConversation.isEcho(text, spoken: spoken) {
+        if SpeechReader.shared.isPlaybackAudible, WandaConversation.isEcho(text, spoken: spoken) {
             if final { heard = "" }
             return
         }
@@ -391,7 +403,7 @@ final class WandaController {
         // Open Skydive freezes dispatch on speech onset, not only after the final transcript. Do the same here: a new
         // two-word partial stops further clicks/model work, then the checkpoint supplies the replacement instruction.
         if !final, WandaConversation.shouldInterrupt(partial: text, spoken: spoken,
-                                                      busy: running || SpeechReader.shared.isSpeaking) {
+                                                      busy: running || SpeechReader.shared.isPlaybackAudible) {
             // The newest speech supersedes both the active run and any older queued replacement. An explicit stop
             // must never allow that older request to start again during cancellation.
             queuedPrompt = nil
@@ -409,6 +421,10 @@ final class WandaController {
         // A checkpoint callback may already have been queued when Stop/Hide removed ownership of the microphone.
         // It is not permission to start a fresh model run afterward.
         guard handsFree, visible, !isMuted else { return }
+        guard DictationController.shared.audioSpeechDecision != .echo else {
+            heard = ""
+            return
+        }
         heard = ""
         let phrases = WandaInput.parseWakePhrases(config.wandaWakePhrases)
         let match = WandaInput.hasWakePhrase(raw, phrases: phrases)

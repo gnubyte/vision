@@ -40,6 +40,8 @@ enum Snapshot {
         case modelsSingle = "settings-models-single"
         /// Code mode with no file open: the editor pane is away and the agent has the room.
         case codeAgent = "code-agent"
+        /// A hands-free Wanda call attached to the visible Code chat, with mute and End Call controls.
+        case codeCall = "code-call"
         /// The prompt history, opened on the main chat, with one prompt unfolded.
         case history = "prompt-history"
         /// A brand-new chat: the starter and the composer, before anything is asked.
@@ -428,6 +430,17 @@ enum Snapshot {
             setSidebarCollapsed(true, in: window)
             for buffer in model.code.buffers { model.code.closeBuffer(buffer.id) }
             model.code.terminalVisible = false
+        case .codeCall:
+            model.config.planPanelOpen = false
+            model.config.editorPane = .hidden
+            model.code.terminalVisible = false
+            UserDefaults.standard.set(DictationEngine.tinyASR.rawValue, forKey: DictationSettings.engineKey)
+            UserDefaults.standard.set(SpeechVoiceEngine.pocketTTS.rawValue, forKey: ReadAloudSettings.engineKey)
+            showMainChat(chatID, model)
+            model.mode = .code
+            if let session = model.transport.sessions.first(where: { $0.id == chatID }) {
+                model.chatVoice.stageForSnapshot(in: session, heard: "Summarize the next change in one sentence.")
+            }
         case .history:
             model.mode = .chat
             model.config.planPanelOpen = false
@@ -782,6 +795,9 @@ enum Snapshot {
         case .code, .codeAgent, .codeFocus:
             model.mode = .chat
             setSidebarCollapsed(false, in: window)
+        case .codeCall:
+            model.chatVoice.stop()
+            model.mode = .chat
         case .codeVSCode:
             model.config.windowLayout = .focus
             model.mode = .chat

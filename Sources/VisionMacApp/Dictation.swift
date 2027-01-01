@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import QuartzCore
 @preconcurrency import AVFoundation
 @preconcurrency import Speech
 import VisionHarnessCore
@@ -141,11 +142,19 @@ final class DictationController {
     @ObservationIgnored private var checkpointInFlight = false
     @ObservationIgnored private var checkpointSerial = 0
     @ObservationIgnored private var checkpointTextOverride: String?
+    /// A natural playback completion flushes only that echo session; its checkpoint must never reach the model.
+    @ObservationIgnored private var discardNextCheckpoint = false
     @ObservationIgnored private var endOfTurnReady = false
     /// Changes whenever a local recognizer session or mute boundary starts. Callbacks from older epochs are discarded.
     @ObservationIgnored private var asrEpoch = 0
     /// Mic mute drops PCM locally while keeping the warm recognizer and conversation alive.
     @ObservationIgnored private(set) var isMuted = false
+    /// Audio-reference decision for the current utterance, updated before each PCM push. During finish/submit the
+    /// immutable decision captured at that checkpoint boundary takes precedence over any newer global audio state.
+    @ObservationIgnored private var submissionSpeechDecision: WandaAudioSpeechDecision?
+    @ObservationIgnored var audioSpeechDecision: WandaAudioSpeechDecision {
+        submissionSpeechDecision ?? WandaEchoAudio.shared.currentSpeechDecision
+    }
     /// Counts starts, so a start that is still asking for permission when it's stopped and started again gives up
     /// rather than running alongside the new one.
     @ObservationIgnored private var attempt = 0
@@ -183,6 +192,8 @@ final class DictationController {
         errorMessage = nil
         errorPermission = nil
         phase = .starting
+        discardNextCheckpoint = false
+        WandaEchoAudio.shared.reset()
         attempt += 1
         let attempt = attempt
         // A reply being read aloud would be heard as speech.
@@ -203,7 +214,9 @@ final class DictationController {
         endOfTurnReady = false
         checkpointInFlight = false
         checkpointTextOverride = nil
+        discardNextCheckpoint = false
         checkpointSerial += 1
+        WandaEchoAudio.shared.resetSpeechDecision()
         level = 0
         if muted {
             for task in tasks.values { task.cancel() }
@@ -222,13 +235,43 @@ final class DictationController {
     /// Release-to-talk sends immediately even if ambient noise kept the automatic quiet gate open.
     func checkpointNow() {
         guard phase == .listening, target?.continuous == true, !isMuted,
+              audioSpeechDecision != .echo || WandaEchoAudio.shared.hasUserEvidenceForCheckpoint,
               !transcript.isEmpty, !checkpointInFlight else { return }
         checkpointInFlight = true
         checkpointSerial += 1
         let serial = checkpointSerial
         endOfTurnReady = false
         let client = localASR
-        localAudioQueue.async { client?.checkpoint() }
+        localAudioQueue.async {
+            WandaEchoAudio.shared.captureCheckpointDecision(for: serial)
+            client?.checkpoint()
+        }
+        armCheckpointTimeout(serial: serial)
+    }
+
+    /// Flush a naturally completed playback utterance out of tinyASR so its delayed checkpoint cannot become a user
+    /// request. A newer independent utterance is never discarded, even if it begins before this checkpoint returns.
+    func flushCompletedSpeechEcho(ifEchoOf spoken: String) {
+        guard phase == .listening, target?.continuous == true, !isMuted, localASR != nil,
+              !WandaEchoAudio.shared.hasUserEvidenceForCheckpoint else { return }
+        let current = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard audioSpeechDecision == .echo || current.isEmpty || WandaConversation.isEcho(current, spoken: spoken) else { return }
+        discardNextCheckpoint = true
+        checkpointTextOverride = nil
+        endOfTurnReady = false
+        transcript = DictationTranscript()
+        heard = ""
+        target?.show("")
+        lastHeardAt = .now
+        guard !checkpointInFlight else { return }
+        checkpointInFlight = true
+        checkpointSerial += 1
+        let serial = checkpointSerial
+        let client = localASR
+        localAudioQueue.async {
+            WandaEchoAudio.shared.captureCheckpointDecision(for: serial)
+            client?.checkpoint()
+        }
         armCheckpointTimeout(serial: serial)
     }
 
@@ -349,13 +392,21 @@ final class DictationController {
             if let local {
                 let queue = localAudioQueue
                 // DictationAudio drops muted samples at the tap. Keep live PCM on the same FIFO queue as checkpoint
-                // so a release/pause can never overtake the final microphone frames.
-                pcmHandler = { data in queue.async { local.push(data) } }
+                // so a release/pause can never overtake the final microphone frames. The tap supplies a capture-time
+                // estimate; matching and any backpressure stay off the real-time thread and the main actor.
+                pcmHandler = { data in
+                    let firstSampleAt = CACurrentMediaTime() - Double(data.count / 4) / 16_000
+                    queue.async { [weak self] in
+                        let filtered = WandaEchoAudio.shared.filterMicrophone(data, at: firstSampleAt)
+                        local.push(filtered.audio)
+                        Task { @MainActor in self?.noteAudioDecision(filtered.match) }
+                    }
+                }
             }
             try await audio.start(onLevel: { [weak self] level in
                 Task { @MainActor in self?.meter(level) }
             // Raw tinyASR stays intelligible on this Mac; Voice Processing made both speaker and user speech
-            // unrecognizable. Full-duplex echo is handled by Wanda's current/recent-speech textual guards instead.
+            // unrecognizable. Playback-reference suppression and Wanda's textual fallback handle residual echo.
             // Playback uses SpeechReader's independent AVAudioPlayer, not a graph player node. The microphone stays
             // raw and available for barge-in; no disconnected AVAudioPlayerNode is ever scheduled.
             }, onPCM: pcmHandler, voiceProcessing: false, conversationPlayback: false)
@@ -486,16 +537,27 @@ final class DictationController {
 
     private func receivedCheckpoint(_ text: String, epoch: Int) {
         guard epoch == asrEpoch else { return }
+        // Wanda reads this immutable boundary decision synchronously from finish/submit below; only then may the
+        // next utterance start. Later PCM/playback cannot change what this checkpoint was when it was queued.
+        let boundaryDecision = WandaEchoAudio.shared.consumeCheckpointDecision(for: checkpointSerial)
+            ?? WandaEchoAudio.shared.currentSpeechDecision
+        let discard = discardNextCheckpoint && boundaryDecision != .user
+        discardNextCheckpoint = false
         checkpointInFlight = false
         endOfTurnReady = false
         guard !isMuted, phase == .listening, target?.continuous == true else { return }
+        submissionSpeechDecision = boundaryDecision
+        defer {
+            submissionSpeechDecision = nil
+            WandaEchoAudio.shared.resetSpeechDecision()
+        }
         let final = (checkpointTextOverride ?? text).trimmingCharacters(in: .whitespacesAndNewlines)
         checkpointTextOverride = nil
         transcript = DictationTranscript()
         heard = ""
         lastHeardAt = .now
         target?.show("")
-        guard !final.isEmpty else { return }
+        guard !discard, !final.isEmpty else { return }
         target?.finish(final)
         target?.submit()
     }
@@ -569,11 +631,19 @@ final class DictationController {
 
     // MARK: The meter, the clock, pauses
 
+    private func noteAudioDecision(_ match: WandaEchoMatch) {
+        guard phase == .listening || phase == .finishing else { return }
+        if match.hasUserAudio { lastAudioActivityAt = .now }
+        // The utterance latch itself was updated under WandaEchoAudio's lock before local.push. This main-actor
+        // callback only maintains the checkpoint activity clock; it cannot race the decision used at submission.
+    }
+
     private func meter(_ value: Float) {
         guard phase == .listening, !isMuted else { return }
-        // Rise quickly, fall gently, so the meter reads as a voice rather than flicker.
+        // Rise quickly, fall gently, so the meter reads as a voice rather than flicker. The raw level remains visual;
+        // only non-echo audio advances the checkpoint activity clock.
         let target = Double(value)
-        if self.target?.continuous == true, target > 0.08 { lastAudioActivityAt = .now }
+        if self.target?.continuous == true, target > 0.08, audioSpeechDecision != .echo { lastAudioActivityAt = .now }
         level = target > level ? target : level * 0.75 + target * 0.25
     }
 
@@ -667,6 +737,7 @@ final class DictationController {
             // tinyASR's English end-of-turn head commits at about 480 ms. Other models use their native 1.6–3 s
             // sentence boundary; the conservative fallback avoids duplicating words that have not committed yet.
             if !checkpointInFlight,
+               audioSpeechDecision != .echo || WandaEchoAudio.shared.hasUserEvidenceForCheckpoint,
                WandaConversation.shouldCheckpoint(hasText: !transcript.isEmpty, endOfTurnReady: endOfTurnReady,
                                                   audioQuiet: audioQuiet, transcriptQuiet: quiet) {
                 checkpointInFlight = true
@@ -676,7 +747,10 @@ final class DictationController {
                 let client = localASR
                 // Preserve audio order and keep a blocked pipe write off the main actor: every earlier PCM push is
                 // already on this serial queue, so the native session cannot reset before those samples arrive.
-                localAudioQueue.async { client?.checkpoint() }
+                localAudioQueue.async {
+            WandaEchoAudio.shared.captureCheckpointDecision(for: serial)
+            client?.checkpoint()
+        }
                 self.armCheckpointTimeout(serial: serial)
             }
             return

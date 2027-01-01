@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import QuartzCore
 @preconcurrency import AVFoundation
 import VisionHarnessCore
 
@@ -122,9 +123,19 @@ final class SpeechReader {
     private(set) var speaking: String?
     /// Plain text used by Wanda's residual-echo filter while full-duplex recognition stays active.
     private(set) var spokenText: String?
+    /// Every naturally completed player utterance remains available through the late-ASR checkpoint window.
+    @ObservationIgnored private var recentSpokenText: String?
+    @ObservationIgnored private var recentSpokenEndedAt: Date?
+    /// True only after AVAudioPlayer has actually started. Synthesis time is not audible playback and must neither
+    /// arm echo suppression nor let an ambient ASR partial cancel a reply before its reference exists.
+    private(set) var isPlaybackAudible = false
     private(set) var lastSynthesisFirstAudioMilliseconds: Double?
 
     var isSpeaking: Bool { speaking != nil }
+    var recentSpeechForEchoTail: (text: String, endedAt: Date)? {
+        guard let recentSpokenText, let recentSpokenEndedAt else { return nil }
+        return (recentSpokenText, recentSpokenEndedAt)
+    }
 
     @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
     @ObservationIgnored private let delegate = Delegate()
@@ -139,6 +150,8 @@ final class SpeechReader {
     @ObservationIgnored var keys = IntegrationKeys(store: AppSecrets.keychain)
     /// Says why the system voice took over (the app's banner).
     @ObservationIgnored var onNotice: (@MainActor (String) -> Void)?
+    /// Session-scoped Code-call ownership, kept separate from whichever dictation target happens to be active.
+    @ObservationIgnored var chatVoiceActivity: (String) -> Bool = { ChatVoiceController.shared.isActive(for: $0) }
     /// The request on its way to ElevenLabs; cancelled by `stop()`.
     @ObservationIgnored private var fetching: Task<Data, any Error>?
     /// Which reading the request belongs to: a stop or a newer reading changes it, and the late audio is dropped.
@@ -154,14 +167,19 @@ final class SpeechReader {
         delegate.onDone = { [weak self] utterance in
             guard let self, self.current == utterance else { return }
             self.current = nil
+            self.rememberRecentSpeechForEchoTail()
             self.speaking = nil
             self.spokenText = nil
+            self.isPlaybackAudible = false
         }
         playerDelegate.onDone = { [weak self] finished in
             guard let self, let player = self.player, ObjectIdentifier(player) == finished else { return }
+            WandaEchoAudio.shared.finishPlayback()
             self.player = nil
+            self.isPlaybackAudible = false
             // A full-duplex reply may have several synthesized chunks. Finishing chunk N must not clear chunk N+1.
             guard self.localWork == nil else { return }
+            self.rememberRecentSpeechForEchoTail()
             self.speaking = nil
             self.spokenText = nil
             self.reading = nil
@@ -262,9 +280,14 @@ final class SpeechReader {
                     try? FileManager.default.removeItem(at: url)
                     guard let self, self.reading == id else { return }
                     self.play(data, orRead: text, source: engine.label, applyRate: false)
+                    // Chunks are sequential in the speaker, not merely in synthesis. Keep spokenText and the acoustic
+                    // reference alive until the final player delegate callback, then finish this reading.
+                    await self.waitForPlayback(reading: id)
+                    guard self.reading == id else { return }
                 }
                 guard let self, self.reading == id else { return }
                 self.localWork = nil
+                self.rememberRecentSpeechForEchoTail()
                 self.speaking = nil
                 self.spokenText = nil
                 self.reading = nil
@@ -347,8 +370,19 @@ final class SpeechReader {
         }
     }
 
+    /// A player delegate clears `player` at the real end of sound. Polling on the main actor yields to SwiftUI and
+    /// stop/delegate callbacks; it never blocks the UI or assumes synthesis completion means playback completion.
+    private func waitForPlayback(reading id: UUID) async {
+        while reading == id, player != nil, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+    }
+
     private func play(_ audio: Data, orRead text: String, source: String = "ElevenLabs", applyRate: Bool = true) {
         do {
+            isPlaybackAudible = false
+            self.player?.stop()
+            WandaEchoAudio.shared.finishPlayback()
             let player = try AVAudioPlayer(data: audio)
             player.delegate = playerDelegate
             player.enableRate = true
@@ -357,6 +391,11 @@ final class SpeechReader {
             player.rate = applyRate ? Float(min(max(Double(ReadAloudSettings.rate) / 0.5, 0.7), 1.3)) : 1
             self.player = player
             guard player.play() else { throw IntegrationError("the audio wouldn't play") }
+            // This is the actual speaker timeline, not a synthesis callback. Only the continuous tinyASR queue
+            // consumes playback references, so local WAVs can always register without gating on a transient UI state.
+            let startedAt = CACurrentMediaTime() - player.currentTime
+            WandaEchoAudio.shared.registerPlayback(wav: audio, startedAt: startedAt)
+            isPlaybackAudible = true
         } catch {
             player = nil
             fallBack(text, because: "\(source) audio couldn't be played (\(error.localizedDescription))")
@@ -381,12 +420,25 @@ final class SpeechReader {
         speakWithSystemVoice(text)
     }
 
+    /// Keep every naturally completed utterance available to late ASR checkpoints, including Voice settings' test and
+    /// multi-chunk replies. Intentional Stop clears this so a cancelled sentence cannot become a request either.
+    private func rememberRecentSpeechForEchoTail() {
+        guard let text = spokenText?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
+        recentSpokenText = text
+        recentSpokenEndedAt = Date()
+        DictationController.shared.flushCompletedSpeechEcho(ifEchoOf: text)
+    }
+
     /// Read it, or stop if it's the one being read.
     func toggle(_ markdown: String) {
         if speaking == markdown { stop() } else { speak(markdown) }
     }
 
     func stop() {
+        WandaEchoAudio.shared.finishPlayback()
+        recentSpokenText = nil
+        recentSpokenEndedAt = nil
+        isPlaybackAudible = false
         guard speaking != nil || synthesizer.isSpeaking || player != nil || fetching != nil || localWork != nil else { return }
         speaking = nil
         spokenText = nil
@@ -411,13 +463,29 @@ final class SpeechReader {
         if let sessionID { hushed[sessionID] = .now }
     }
 
+    /// The audible portion for a completed chat reply. A call explicitly opts its own chat into concise speech even
+    /// when global Read Replies is off; an unrelated continuous dictation cannot opt another chat in.
+    static func audibleReply(_ reply: String, sessionID: String, readReplies: Bool,
+                             isCallActive: (String) -> Bool) -> String? {
+        let inCall = isCallActive(sessionID)
+        guard readReplies || inCall, !reply.isEmpty else { return nil }
+        let audible = inCall ? WandaSpeech.spokenSummary(reply) : reply
+        return audible.isEmpty ? nil : audible
+    }
+
     /// A turn in the chat on screen ended: with "Read replies aloud" on, read its last answer.
     func turnEnded(in session: SessionVM) {
         let stoppedAt = hushed.removeValue(forKey: session.id)
-        guard stoppedAt.map({ $0.timeIntervalSinceNow < -30 }) ?? true, ReadAloudSettings.readReplies,
+        let inCall = chatVoiceActivity(session.id)
+        guard stoppedAt.map({ $0.timeIntervalSinceNow < -30 }) ?? true,
+              ReadAloudSettings.readReplies || inCall,
               let reply = session.entries.last(where: { $0.message != nil })?.message,
               reply.role == .assistant, !reply.text.isEmpty else { return }
-        speak(reply.text)
+        // A call is a conversation, not a screen-reader: keep the full text in chat and speak the sensible opening.
+        guard let audible = Self.audibleReply(reply.text, sessionID: session.id,
+                                              readReplies: ReadAloudSettings.readReplies,
+                                              isCallActive: chatVoiceActivity) else { return }
+        speak(audible)
     }
 
     /// The synthesizer's callbacks, which arrive on its own thread.

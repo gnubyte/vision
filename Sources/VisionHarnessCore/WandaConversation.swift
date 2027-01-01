@@ -49,7 +49,44 @@ public enum WandaConversation {
         // look like an echo merely because its words occurred somewhere much earlier.
         let recent = words(output).suffix(48)
         let overlap = incoming.filter { recent.contains($0) }.count
-        return incoming.count >= 2 && Double(overlap) / Double(incoming.count) >= 0.86
+        if incoming.count >= 2 && Double(overlap) / Double(incoming.count) >= 0.86 { return true }
+        // Acoustic playback often produces a one-letter misrecognition ("TTX" for "TTS"). Match an ordered, bounded
+        // window with at most one small token error instead of letting that exact self-fragment become a request.
+        return fuzzyWindowMatch(incoming, in: Array(recent))
+    }
+
+    private static func fuzzyWindowMatch(_ incoming: [String], in output: [String]) -> Bool {
+        guard incoming.count >= 2, incoming.count <= 8, output.count >= incoming.count else { return false }
+        let allowedEdits = incoming.count <= 4 ? 1 : 2
+        for start in 0...(output.count - incoming.count) {
+            var edits = 0
+            for (index, heard) in incoming.enumerated() {
+                let expected = output[start + index]
+                if heard == expected { continue }
+                guard heard.count >= 3, expected.count >= 3 else { edits = allowedEdits + 1; break }
+                let distance = editDistance(heard, expected)
+                let tokenLimit = max(heard.count, expected.count) >= 6 ? 2 : 1
+                if distance > tokenLimit { edits = allowedEdits + 1; break }
+                edits += distance
+                if edits > allowedEdits { break }
+            }
+            if edits <= allowedEdits { return true }
+        }
+        return false
+    }
+
+    private static func editDistance(_ a: String, _ b: String) -> Int {
+        if a == b { return 0 }
+        let left = Array(a), right = Array(b)
+        var previous = Array(0...right.count)
+        for (i, x) in left.enumerated() {
+            var current = [i + 1] + Array(repeating: 0, count: right.count)
+            for (j, y) in right.enumerated() {
+                current[j + 1] = min(min(previous[j + 1] + 1, current[j] + 1), previous[j] + (x == y ? 0 : 1))
+            }
+            previous = current
+        }
+        return previous[right.count]
     }
 
     /// Keep the just-finished reply available through the pending-ASR-checkpoint window. Otherwise the final echoed

@@ -17,6 +17,9 @@ final class WandaConversationTests: XCTestCase {
         XCTAssertTrue(WandaConversation.isEcho("I have opened Notes", spoken: spoken))
         XCTAssertFalse(WandaConversation.isEcho("no open Safari instead", spoken: spoken))
         XCTAssertFalse(WandaConversation.isEcho("stop", spoken: nil))
+        XCTAssertTrue(WandaConversation.isEcho("Hello, Pocket TTX", spoken: "Hello. Pocket TTS is running locally."))
+        XCTAssertFalse(WandaConversation.isEcho("Pocket notes instead", spoken: "Hello. Pocket TTS is running locally."))
+        XCTAssertFalse(WandaConversation.isEcho("show the card totals", spoken: "show the cart total"))
     }
 
     func testFinalCheckpointEchoIsIgnoredInsteadOfSubmitted() {

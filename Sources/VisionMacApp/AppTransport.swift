@@ -19,10 +19,10 @@ public final class AppTransport {
         didSet {
             guard oldValue != selectedID else { return }
             if let oldValue, !letGoIfUnused(oldValue) { log.flush(oldValue) }
-            if selectedID != nil {
-                nothingOpenOnPurpose = false
-                onSelectionChanged?()
-            }
+            if selectedID != nil { nothingOpenOnPurpose = false }
+            // Queue auto-follow, archive restore and explicit deselection are selection changes too. A chat-scoped
+            // microphone must not remain attached to the previous chat merely because no AppModel.select call ran.
+            onSelectionChanged?()
         }
     }
     /// Nothing is selected because the user went from a new chat to a screen without one (see `leaveNothingOpen`), and

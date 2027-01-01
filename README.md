@@ -430,6 +430,19 @@ Leaving Wanda stops the microphone and spoken reply and cancels pending screen/c
 recording, watching or clicking. Full-duplex local speech failures stay quiet and keep listening rather than routing
 an uncancelled system voice back into the microphone.
 
+**Echo safety uses the actual playback signal.** Each local WAV registers a time-aligned acoustic reference when its
+player starts. Microphone frames are compared across timing, gain and room-distortion tolerances on the serial ASR
+queue; confirmed echo becomes equal-duration silence (never a time-compressing dropped frame), while sustained
+independent speech still barges in. The utterance decision is latched before each PCM push, natural playback completion
+flushes only that echo session, and recent text plus a bounded fuzzy match covers small residual ASR mistakes. Synthesis
+time is not treated as audible playback, and no audio or transcript is logged for this processing.
+
+**Wanda in a Code chat.** The phone button beside the composer's microphone starts a call in the current project chat,
+not Wanda's separate session. Voice turns use the same chat history, project folder, model route, permission policy and
+tools as typed prompts; running turns accept steering exactly like composer messages. The call speaks concise replies
+and budgeted tool progress, with barge-in, **Mute Mic**, and **End Call**. Switching chats or modes, Stop All, or quitting
+ends the call and releases its microphone and playback.
+
 ### Wanda's three control levels
 
 | Level | What Wanda may do |

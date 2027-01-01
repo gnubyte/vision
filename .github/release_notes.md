@@ -18,6 +18,13 @@ The Mac app is ad-hoc-signed, not notarized, for Apple Silicon (arm64), macOS
 xattr -d com.apple.quarantine /Applications/Vision.app
 ```
 
+## What's new in 0.30.0 — echo-safe Wanda calls in Code chats
+
+- **Wanda no longer hears itself as you.** Local speech registers its actual PCM playback signal, and Vision compares microphone audio against it across speaker delay, volume, and room distortion. Confirmed echo becomes equal-duration silence before tinyASR, with sustained independent speech still allowed to interrupt. The decision is latched before each audio push, natural playback completion flushes only that echo session, and delayed checkpoints plus small ASR misrecognitions cannot start a feedback loop.
+- **Start a Wanda call in the current Code chat.** The phone button beside the composer opens a hands-free conversation in the same project chat—not Wanda's separate session. Voice prompts use the chat's history, folder, model route, permissions, and tools; running turns accept steering exactly like typed messages. Hear concise replies and rate-limited tool progress while it works.
+- **Call controls stay clear.** Use **Mute Mic** without stopping model work or playback, **End Call** to release audio, or switch chats/modes to end it safely. Synthesis time is not treated as audible playback, and pending checkpoints cannot send into a deleted or previous chat.
+- **Verified on this MacBook's real speakers.** Self-playback creates no model request, independent speech creates the correct interruption, and delayed replies do not loop. New PCM, lifecycle, transport, and UI regressions join the full Mac/core test suite.
+
 ## What's new in 0.29.1 — whole-app freeze hotfix
 
 - **Speech can no longer freeze Vision.** Pocket request writes and cancellation now use an ordered background writer, so spoken progress, replacement replies, and Stop remain responsive even if the helper's pipe stalls. A per-cancellation watchdog restarts a stuck helper without killing newer speech.

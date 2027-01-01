@@ -703,6 +703,7 @@ private struct ChatComposer: View {
             }
             // Voice input (⇧⌘S) listening, or why it couldn't (Dictation.swift).
             DictationBar()
+            if model.mode == .code { ChatVoiceCallBar(session: session) }
 
             // The card: the prompt on top, and inside it a row with how it runs and the send button.
             VStack(alignment: .leading, spacing: 4) {
@@ -758,6 +759,7 @@ private struct ChatComposer: View {
             attachMenu
             DictationMicButton()
                 .disabled(!composerEnabled)
+            if model.mode == .code { ChatVoiceCallButton(session: session) }
             // The controls scroll rather than truncate when the window is narrow.
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {

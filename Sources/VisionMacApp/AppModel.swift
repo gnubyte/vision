@@ -174,6 +174,8 @@ final class AppModel {
     let transport: AppTransport
     /// Wanda's independent voice and computer-control runtime (its safety policy is not the chats' permission preset).
     let wanda: WandaController
+    /// A hands-free call attached to the visible Code chat, using that chat's own route, history and tools.
+    let chatVoice = ChatVoiceController.shared
     /// The DGX Spark's model switcher.
     let spark: SparkController
     /// File tree, open editors, and terminals for the current project.
@@ -279,6 +281,7 @@ final class AppModel {
         transport = AppTransport(config: config)
         spark = SparkController(config: config, transport: transport)
         wanda = WandaController(config: config, transport: transport, spark: spark)
+        chatVoice.configure(transport: transport)
         // AppKit keyboard monitors are installed by the root view after launch, not while the model is initializing.
         // A new chat nobody used goes when the user leaves it (see AppTransport+NewChats).
         transport.letsUnusedChatsGo = true
@@ -427,7 +430,14 @@ final class AppModel {
         // mode's screen can't draw: on to the mode that does, once the change is complete (a new Agent thread is
         // selected a moment before it is marked one).
         transport.onSelectionChanged = { [weak self] in
-            Task { @MainActor in self?.followSelectionIntoItsMode() }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.chatVoice.activeSessionID != nil,
+                   self.chatVoice.activeSessionID != self.transport.selectedID {
+                    self.chatVoice.stop()
+                }
+                self.followSelectionIntoItsMode()
+            }
         }
         // New chats an earlier run left behind and nobody used go, in the background.
         transport.removeLeftoverNewChats()
@@ -765,6 +775,7 @@ final class AppModel {
            let target = mode.modeShowing(isAgent: session.isAgent, inCode: session.historyBucket == .code) {
             moveMode(to: target)
         }
+        if chatVoice.activeSessionID != nil, chatVoice.activeSessionID != id { chatVoice.stop() }
         transport.selectedID = id
         if let session = transport.selected {
             // A long chat's timeline loads off the main thread and arrives when ready; chats opened long ago let
@@ -864,6 +875,7 @@ final class AppModel {
 
     private func modeChanged(from old: WorkspaceMode) {
         guard old != mode else { return }
+        if mode != .code, chatVoice.activeSessionID != nil { chatVoice.stop() }
         let left = whereLeft
         if let left, let open = transport.selected {
             selectionMemory.record(left, isAgent: open.isAgent, from: old)
@@ -1045,7 +1057,7 @@ final class AppModel {
         transport.stopSession(session.id)
     }
 
-    func stopAll() { transport.stopAll() }
+    func stopAll() { chatVoice.stop(); SpeechReader.shared.stop(); transport.stopAll() }
 
     /// Jump to a chat by id (used by the queue's "Open chat").
     func openSession(_ id: String) {

@@ -154,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Conversation writes are coalesced; get the last ones on disk.
         MainActor.assumeIsolated {
             AgentLauncher.model?.wanda.stopAll()
+            AgentLauncher.model?.chatVoice.stop()
             ConversationLog.shared.flush(wait: true)
             Snapshot.cleanUp()
             // "Reset & Re-request" is quitting to reopen: start the copy that asks again.
