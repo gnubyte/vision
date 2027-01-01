@@ -30,8 +30,11 @@ public struct SwapperConnection: Codable, Sendable, Equatable, Identifiable {
     /// "token" or "login" (see `auth`).
     public var authKind: String
     public var username: String?
-    /// The certificate both the Swapper and its model front present (SHA-256, "3A:9F:…").
+    /// The Swapper's own certificate (SHA-256, "3A:9F:…"), and its model front's unless `apiFingerprint` says otherwise.
     public var pinnedFingerprint: String?
+    /// The certificate the model API's port presents when it isn't the Swapper's own (another site holding the port
+    /// with a certificate of its own): what the box's model routes pin. Nil: the same as `pinnedFingerprint`.
+    public var apiFingerprint: String?
     /// The model API, "https://<box>:11443/v1" — every route with this base URL is served by the box.
     public var apiBase: String?
     /// Routes made for this box (route ids).
@@ -60,6 +63,15 @@ public struct SwapperConnection: Codable, Sendable, Equatable, Identifiable {
 
     public var auth: Auth {
         authKind == "token" ? .token : .login(username: username ?? "")
+    }
+
+    /// The certificate this box's model routes pin: the model API's own when it differs, else the Swapper's.
+    public var routeFingerprint: String? { apiFingerprint ?? pinnedFingerprint }
+
+    /// Remember the model API's certificate: kept only when it isn't the Swapper's own (nil means "the same").
+    public mutating func noteAPIFingerprint(_ raw: String?) {
+        guard let fingerprint = CertificatePin.normalized(raw) else { return }
+        apiFingerprint = CertificatePin.matches(fingerprint, pinnedFingerprint) ? nil : fingerprint
     }
 
     /// "DGX Spark", "Strix Halo".
@@ -300,11 +312,29 @@ public enum SwapperConnect {
         return try await client.status()
     }
 
-    /// The connection a code describes.
-    public static func connection(for code: SwapperConnectionCode) -> SwapperConnection {
-        SwapperConnection(name: code.name, url: code.swapperURL.absoluteString, platform: code.platform,
-                          hostname: code.hostname, version: code.version, auth: .token,
-                          pinnedFingerprint: code.fingerprint, apiBase: code.apiBase.absoluteString)
+    /// The connection a code describes. The model route pins the certificate the code names for the model API
+    /// (`api_fingerprint`); a code from an older Swapper names only its own, so `presentedAPI` — what the model API's
+    /// port presented while the user was setting the box up (see `apiCertificate`) — stands in for it.
+    public static func connection(for code: SwapperConnectionCode, presentedAPI: String? = nil) -> SwapperConnection {
+        var connection = SwapperConnection(name: code.name, url: code.swapperURL.absoluteString, platform: code.platform,
+                                           hostname: code.hostname, version: code.version, auth: .token,
+                                           pinnedFingerprint: code.fingerprint, apiBase: code.apiBase.absoluteString)
+        connection.noteAPIFingerprint(code.apiFingerprint ?? presentedAPI)
+        return connection
+    }
+
+    /// The certificate the model API presents, read while the user sets a box up, for a Swapper too old to say
+    /// (`api_fingerprint`). Nil when the Swapper says, or when nothing answered.
+    public static func apiCertificate(apiBase: URL?, said: String?) async -> String? {
+        guard said == nil, let apiBase else { return nil }
+        return await CertificatePin.probe(apiBase.appendingPathComponent("models"))
+    }
+
+    /// The model API's certificate as a trusted Swapper (reached over its pinned certificate, with its token) reports
+    /// it now: how a box's routes follow the model port to a new certificate without anyone trusting it by hand.
+    /// Nil from a Swapper too old to say, or when it couldn't be asked.
+    public static func reportedAPICertificate(_ client: SparkSwapperClient) async -> String? {
+        CertificatePin.normalized((try? await client.connectInfo())?.apiFingerprint)
     }
 
     /// What signing in with an address and login came to.
@@ -335,21 +365,24 @@ public enum SwapperConnect {
         let host = url.host ?? address
         do {
             let info = try await client.connectInfo()
-            let connection = SwapperConnection(
+            var connection = SwapperConnection(
                 name: info.displayName,
                 url: url.absoluteString, platform: info.platform, hostname: info.hostname, version: info.version,
                 auth: .login(username: username),
                 pinnedFingerprint: CertificatePin.normalized(pinned) ?? CertificatePin.normalized(info.fingerprint),
                 apiBase: info.apiBase)
+            let presented = await apiCertificate(apiBase: URL(string: info.apiBase), said: info.apiFingerprint)
+            connection.noteAPIFingerprint(info.apiFingerprint ?? presented)
             return .connected(connection, secret: password, connect: info, credentials: nil)
         } catch SwapperError.unsupported {
             let credentials = try? await client.credentials()
             let session = try? await client.sessionInfo()
-            let connection = SwapperConnection(
+            var connection = SwapperConnection(
                 name: "\(SwapperPlatform.displayName(session?.platform)) (\(session?.hostname ?? host))",
                 url: url.absoluteString, platform: session?.platform, hostname: session?.hostname,
                 version: session?.version, auth: .login(username: username),
                 pinnedFingerprint: CertificatePin.normalized(pinned), apiBase: credentials?.apiBase)
+            connection.noteAPIFingerprint(await apiCertificate(apiBase: credentials?.apiBase.flatMap(URL.init(string:)), said: nil))
             return .connected(connection, secret: password, connect: nil, credentials: credentials)
         }
     }

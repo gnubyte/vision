@@ -281,7 +281,9 @@ final class SwapperGuideModel {
                 } else if let code {
                     let found = try await backend.check(code)
                     guard !disposed else { return }
-                    connection = SwapperConnect.connection(for: code)
+                    let presented = await SwapperConnect.apiCertificate(apiBase: code.apiBase, said: code.apiFingerprint)
+                    guard !disposed else { return }
+                    connection = SwapperConnect.connection(for: code, presentedAPI: presented)
                     secret = code.token
                     apiBase = code.apiBase.absoluteString
                     apiKey = code.apiKey
@@ -505,7 +507,7 @@ final class SwapperGuideModel {
         let served = selectedModel?.served_id ?? status?.activeModel?.served_id ?? "model"
         var route = ProviderProfile(kind: .openAICompat, name: connection.name, baseURL: apiBase,
                                     apiKey: apiKey, model: served, vision: selectedModel?.vision,
-                                    pinnedCertificate: connection.pinnedFingerprint, enabled: nil)
+                                    pinnedCertificate: connection.routeFingerprint, enabled: nil)
         route.isPrivate = AppConfig.privacy(isPrivate, for: route)
         return route
     }

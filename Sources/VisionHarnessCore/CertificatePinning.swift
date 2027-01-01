@@ -86,7 +86,7 @@ enum TrustDecision: Equatable {
 
 /// Trust handling for a URLSession: system trust and/or one pinned fingerprint (see `PinningMode`). It also
 /// remembers the fingerprint of each host's certificate, so an error can say which certificate was refused.
-final class PinningDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+final class PinningDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     let pinned: String?
     let mode: PinningMode
     private let lock = NSLock()
@@ -147,6 +147,20 @@ final class PinningDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        handle(challenge, completionHandler: completionHandler)
+    }
+
+    /// The same check for a challenge asked of one task. A streamed request (`URLSession.bytes(for:)`, every chat
+    /// reply) asks only this one on macOS 27.2: answered by the session-wide method alone, the pin was never
+    /// consulted, a pinned box's certificate failed with the system's own "pretending to be" error, and the
+    /// fingerprint wasn't noted, so the error couldn't say which certificate it was either.
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        handle(challenge, completionHandler: completionHandler)
+    }
+
+    private func handle(_ challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               let trust = challenge.protectionSpace.serverTrust else {
             completionHandler(.performDefaultHandling, nil)

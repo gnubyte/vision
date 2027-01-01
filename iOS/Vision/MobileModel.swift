@@ -159,7 +159,8 @@ final class MobileModel {
     func addBox(code text: String) async throws {
         let code = try SwapperConnectionCode.decode(text)
         let status = try await SwapperConnect.check(code)
-        let connection = SwapperConnect.connection(for: code)
+        let presented = await SwapperConnect.apiCertificate(apiBase: code.apiBase, said: code.apiFingerprint)
+        let connection = SwapperConnect.connection(for: code, presentedAPI: presented)
         keep(connection, secret: code.token, apiKey: code.apiKey)
         if let kept = connections.first(where: { SwapperConnection.sameAddress($0.url, connection.url) }) {
             statuses[kept.id] = status
@@ -203,9 +204,28 @@ final class MobileModel {
             statuses[id] = status
             boxErrors[id] = nil
             if !status.isSwitching { switching.remove(id) }
+            await followAPICertificate(id, client: client, version: status.version)
         } catch {
             boxErrors[id] = Self.describe(error)
         }
+    }
+
+    /// When each box's Swapper was last asked which certificate its model API presents.
+    @ObservationIgnored private var apiCertificateAsked: [String: (version: String?, at: Date)] = [:]
+
+    /// Ask a box's Swapper (trusted: its pinned certificate, its token) which certificate the model API's port presents
+    /// now, and pin that for its chats — another site that took the port with a certificate of its own no longer
+    /// leaves every message refused. Once a launch, when the Swapper's version changes, and every ten minutes.
+    private func followAPICertificate(_ id: String, client: SparkSwapperClient, version: String?) async {
+        if let asked = apiCertificateAsked[id], asked.version == version, Date().timeIntervalSince(asked.at) < 600 { return }
+        apiCertificateAsked[id] = (version, Date())
+        guard let reported = await SwapperConnect.reportedAPICertificate(client),
+              let index = connections.firstIndex(where: { $0.id == id }) else { return }
+        var changed = connections[index]
+        changed.noteAPIFingerprint(reported)
+        guard changed != connections[index] else { return }
+        connections[index] = changed
+        if !isDemo { SwapperConnectionStore.save(connections, defaults: defaults) }
     }
 
     func refreshAll() async {
@@ -341,7 +361,7 @@ final class MobileModel {
         return ProviderProfile(kind: .openAICompat, name: connection.name, baseURL: base,
                                apiKey: secrets.read(service: AppIdentity.KeychainService.provider, account: connection.id),
                                model: model.served_id, contextWindow: model.window, vision: model.vision,
-                               pinnedCertificate: connection.pinnedFingerprint)
+                               pinnedCertificate: connection.routeFingerprint)
     }
 
     func send(_ text: String, attachments items: [MessageAttachment], in chatID: String) {

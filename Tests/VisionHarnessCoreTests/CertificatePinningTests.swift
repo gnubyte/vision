@@ -63,6 +63,14 @@ final class CertificatePinningTests: XCTestCase {
 
     // MARK: The client
 
+    /// A streamed request (`URLSession.bytes(for:)`, every chat reply) asks only the task's trust challenge on macOS
+    /// 27.2: answering just the session-wide one left a pinned box's certificate to the system, which refused it.
+    func testTheTrustCheckAnswersATasksChallengeAsWellAsTheSessions() {
+        let delegate = PinningDelegate(pinned: nil)
+        XCTAssertTrue(delegate.responds(to: #selector(URLSessionDelegate.urlSession(_:didReceive:completionHandler:))))
+        XCTAssertTrue(delegate.responds(to: #selector(URLSessionTaskDelegate.urlSession(_:task:didReceive:completionHandler:))))
+    }
+
     func testAPinnedRouteGetsItsOwnSessionAndEqualPinsShareOne() {
         OpenAIClient.protocolClassesForTesting = [StubServer.self]
         let before = OpenAIClient.sessionCount

@@ -190,13 +190,48 @@ final class SparkController {
             existing.untrustedFingerprint = nil
             SwapperConnectionStore.setSecret(secret, for: connection, secrets: secrets)
             persist()
+            repinRoutes(existing)
             return existing
         }
         SwapperConnectionStore.setSecret(secret, for: connection, secrets: secrets)
         let box = SwapperBox(connection: connection)
         boxes.append(box)
         persist()
+        repinRoutes(box)
         return box
+    }
+
+    /// Point the box's model routes at the certificate its model API presents (`routeFingerprint`): after the box is
+    /// added again, or its Swapper reports that the model port's certificate changed.
+    func repinRoutes(_ box: SwapperBox) {
+        guard let pin = box.connection.routeFingerprint, let host = box.connection.host else { return }
+        for index in config.providers.indices {
+            let route = config.providers[index]
+            guard box.connection.serves(route), let url = URL(string: route.baseURL), url.scheme?.lowercased() == "https",
+                  url.host?.lowercased() == host, !CertificatePin.matches(route.pinnedCertificate, pin) else { continue }
+            config.providers[index].pinnedCertificate = pin
+        }
+    }
+
+    /// When each box's Swapper was last asked which certificate its model API presents (see `followAPICertificate`).
+    @ObservationIgnored private var apiCertificateAsked: [String: (version: String?, at: Date)] = [:]
+
+    /// Ask a box's Swapper — trusted, reached over its pinned certificate with its token — which certificate the
+    /// model API's port presents, and move the box's routes to it: another site that took the port with a certificate
+    /// of its own no longer leaves every route refusing the model API until someone trusts it by hand. Once a launch,
+    /// again when the Swapper's version changes, and every ten minutes; a Swapper too old to say changes nothing.
+    private func followAPICertificate(_ box: SwapperBox, version: String?) async {
+        if let asked = apiCertificateAsked[box.id], asked.version == version,
+           Date().timeIntervalSince(asked.at) < 600 { return }
+        apiCertificateAsked[box.id] = (version, Date())
+        guard let client = try? client(box), let reported = await SwapperConnect.reportedAPICertificate(client) else { return }
+        var changed = box.connection
+        changed.noteAPIFingerprint(reported)
+        if changed != box.connection {
+            box.connection = changed
+            persist()
+        }
+        repinRoutes(box)
     }
 
     func remove(_ box: SwapperBox) {
@@ -230,13 +265,8 @@ final class SparkController {
         box.lastError = nil
         box.client = nil
         persist()
-        let host = box.connection.host
-        for index in config.providers.indices {
-            let route = config.providers[index]
-            guard box.connection.serves(route), let url = URL(string: route.baseURL), url.scheme?.lowercased() == "https",
-                  url.host?.lowercased() == host, route.pinnedCertificate != fp else { continue }
-            config.providers[index].pinnedCertificate = fp
-        }
+        // The routes follow: to this certificate, or to the model API's own when the box said it differs.
+        repinRoutes(box)
         Task { await refresh(box) }
     }
 
@@ -295,6 +325,7 @@ final class SparkController {
             box.lastAnswered = Date()
             if box.untrustedFingerprint != nil { box.untrustedFingerprint = nil }
             noteFacts(s, of: box)
+            await followAPICertificate(box, version: s.version)
             // An install started elsewhere (the web page, before a relaunch): follow it too.
             if let install = s.install_job, install.isRunning, box.installWatch == nil {
                 box.installJob = install
