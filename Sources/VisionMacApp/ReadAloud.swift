@@ -151,7 +151,11 @@ final class SpeechReader {
     /// Says why the system voice took over (the app's banner).
     @ObservationIgnored var onNotice: (@MainActor (String) -> Void)?
     /// Session-scoped Code-call ownership, kept separate from whichever dictation target happens to be active.
-    @ObservationIgnored var chatVoiceActivity: (String) -> Bool = { ChatVoiceController.shared.isActive(for: $0) }
+    @ObservationIgnored var chatVoiceActivity: @MainActor (String) -> Bool = SpeechReader.isChatVoiceActive
+
+    private static func isChatVoiceActive(_ sessionID: String) -> Bool {
+        ChatVoiceController.shared.isActive(for: sessionID)
+    }
     /// The request on its way to ElevenLabs; cancelled by `stop()`.
     @ObservationIgnored private var fetching: Task<Data, any Error>?
     /// Which reading the request belongs to: a stop or a newer reading changes it, and the late audio is dropped.
